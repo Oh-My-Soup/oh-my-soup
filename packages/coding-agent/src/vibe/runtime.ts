@@ -37,6 +37,7 @@ import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-r
 import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
 import { getBundledAgent } from "../task/agents";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../task/executor";
+import { type PerCallModelGrants, parentModelGrantPattern } from "../task/model-approval";
 import { generateTaskName, sanitizeAgentId } from "../task/name-generator";
 import { AgentOutputManager } from "../task/output-manager";
 import { type AgentDefinition } from "../task/types";
@@ -50,6 +51,7 @@ import {
 	parseLifecycleEvent,
 	VIBE_LIFECYCLE_CUSTOM_TYPE,
 	VIBE_LIFECYCLE_VERSION,
+	VIBE_TOOL_NAMES,
 	type VibeLifecycleBase,
 	type VibeLifecycleEvent,
 	type VibeSpawnLifecycleEvent,
@@ -58,6 +60,12 @@ import {
 import { type VibeCli } from "@oh-my-soup/pi-tui/tools/vibe";
 
 import { cfgTaskAgentAccountPools, cfgTaskAgentModelOverrides, cfgTaskEnableLsp } from "../task/settings";
+import {
+	normalizeModelSelector,
+	perCallModelPatterns,
+	preflightPerCallModel,
+	StructuredSubagentError,
+} from "../task/structured-subagent";
 /**
  * CLI flavor → bundled agent type. This IS the model-tier mapping: `sonic`
  * carries `model: "@smol"` (the configured fast/low-latency role) and `task`
@@ -106,6 +114,8 @@ export interface VibeParentSession {
 	settings: ToolSession["settings"];
 	getActiveModelString?: () => string | undefined;
 	getModelString?: () => string | undefined;
+	getActiveModel?: ToolSession["getActiveModel"];
+	modelRegistry?: ToolSession["modelRegistry"];
 }
 
 interface VibeRestoreCandidate {
@@ -121,6 +131,8 @@ interface ResolvedVibeWorker {
 	modelOverride?: string | string[];
 	/** Pre-expansion role alias behind {@link modelOverride}, when the worker agent named one. */
 	modelRole?: string;
+	/** Strict-mode approval the worker's director-chosen model stays held to. */
+	perCallModelGrants?: PerCallModelGrants;
 }
 
 interface VibeTurn {
@@ -144,6 +156,8 @@ interface VibeRecord {
 	modelOverride?: string | string[];
 	/** Pre-expansion role alias behind {@link modelOverride}, when the worker agent named one. */
 	modelRole?: string;
+	/** Strict-mode approval for a director-chosen spawn model; first spawn only. */
+	perCallModelGrants?: PerCallModelGrants;
 	state: VibeSessionState;
 	createdAt: number;
 	lastActivityAt: number;
@@ -350,24 +364,51 @@ export class VibeSessionRegistry {
 		}
 	}
 
-	#resolveWorker(session: VibeParentSession, cli: VibeCli): ResolvedVibeWorker {
+	/**
+	 * `requestModel` is the director's per-spawn `model`: it outranks the cli
+	 * tier's model and is gated exactly like a `task` call's per-call model.
+	 */
+	#resolveWorker(session: VibeParentSession, cli: VibeCli, requestModel?: string | string[]): ResolvedVibeWorker {
 		const agentName = VIBE_CLI_AGENT[cli];
 		const agent = getBundledAgent(agentName);
 		if (!agent) {
 			throw new ToolError(`Bundled agent "${agentName}" for vibe cli "${cli}" is unavailable.`);
 		}
+		const model = normalizeModelSelector(requestModel);
 		const agentModelOverrides = cfgTaskAgentModelOverrides.get(session.settings);
+		// The task tool's own per-call gate: enablement, selector shape, strict-mode
+		// approval and override conflicts. Grants are set only in strict mode.
+		let perCallModelGrants: PerCallModelGrants | undefined;
+		if (model !== undefined) {
+			const parent = session.getActiveModel?.();
+			try {
+				perCallModelGrants = preflightPerCallModel(
+					{ session, invocationKind: "task" },
+					model,
+					agent,
+					Object.hasOwn(agentModelOverrides, agentName),
+					false,
+					// A richer parent route cannot grant a simpler selector.
+					parent ? parentModelGrantPattern(parent) : session.getActiveModelString?.(),
+				);
+			} catch (error) {
+				if (error instanceof StructuredSubagentError) throw new ToolError(error.message);
+				throw error;
+			}
+		}
 		// Same contract as the task spawn path: the expansion discards the role
 		// alias (`@task`, `@smol`), so patterns and role identity come from one
 		// call — the child's inherited retry-fallback chain is keyed off the role.
 		const { patterns, role } = resolveAgentModelSelection({
+			requestModel:
+				model !== undefined && !perCallModelGrants ? perCallModelPatterns(model, session.settings) : model,
 			settingsOverride: agentModelOverrides[agentName],
 			agentModel: agent.model,
 			settings: session.settings,
-			activeModelPattern: session.getActiveModelString?.(),
+			activeModelPattern: perCallModelGrants ? undefined : session.getActiveModelString?.(),
 			fallbackModelPattern: session.getModelString?.(),
 		});
-		return { agent, modelOverride: patterns, modelRole: role };
+		return { agent, modelOverride: patterns, modelRole: role, perCallModelGrants };
 	}
 
 	async #appendLifecycleEvent(
@@ -801,7 +842,10 @@ export class VibeSessionRegistry {
 	}
 
 	/** Spawn a persistent worker session and start its first turn in the background. */
-	async spawn(session: ToolSession, args: { cli: VibeCli; name?: string; prompt: string }): Promise<VibeSpawnOutcome> {
+	async spawn(
+		session: ToolSession,
+		args: { cli: VibeCli; name?: string; prompt: string; model?: string | string[] },
+	): Promise<VibeSpawnOutcome> {
 		const scope = this.ownerScope(session);
 		return this.#withTerminationLock(scope, () => this.#spawnLocked(session, scope, args));
 	}
@@ -809,13 +853,21 @@ export class VibeSessionRegistry {
 	async #spawnLocked(
 		session: ToolSession,
 		scope: VibeOwnerScope,
-		args: { cli: VibeCli; name?: string; prompt: string },
+		args: { cli: VibeCli; name?: string; prompt: string; model?: string | string[] },
 	): Promise<VibeSpawnOutcome> {
 		if (this.#terminatedScopes.has(scopeKey(scope, ""))) {
 			throw new ToolError("Vibe mode has exited; enter Vibe mode again before spawning a worker.");
 		}
 		const manager = this.#manager(session);
-		const { agent, modelOverride, modelRole } = this.#resolveWorker(session, args.cli);
+		// Approve against the operator's on-disk grants, as task preflight does.
+		if (normalizeModelSelector(args.model) !== undefined) {
+			await session.settings.reloadFromDisk({ includeParents: true });
+		}
+		const { agent, modelOverride, modelRole, perCallModelGrants } = this.#resolveWorker(
+			session,
+			args.cli,
+			args.model,
+		);
 		if (!session.agentOutputManager) {
 			session.agentOutputManager = new AgentOutputManager(session.getArtifactsDir ?? (() => null));
 		}
@@ -839,6 +891,7 @@ export class VibeSessionRegistry {
 			agent,
 			modelOverride,
 			modelRole,
+			perCallModelGrants,
 			state: "starting",
 			createdAt,
 			lastActivityAt: createdAt,
@@ -1274,7 +1327,12 @@ export class VibeSessionRegistry {
 		signal: AbortSignal,
 		onProgress: (progress: AgentProgress) => void,
 	): Promise<ExecutorOptions> {
-		const toolNames = session.getEnabledToolNames?.();
+		// The director runs on a narrowed read + vibe toolset; workers are full
+		// coding agents, so they inherit the pre-vibe grants instead.
+		const directorOnly = new Set<string>(VIBE_TOOL_NAMES);
+		const toolNames = (session.getVibeWorkerToolNames?.() ?? session.getEnabledToolNames?.())?.filter(
+			name => !directorOnly.has(name),
+		);
 		const sessionFile = session.getSessionFile();
 		const sessionArtifactsDir = sessionFile ? sessionFile.slice(0, -6) : null;
 		const artifactsDir = sessionArtifactsDir ?? path.join(os.tmpdir(), `oms-vibe-${Snowflake.next()}`);
@@ -1297,7 +1355,9 @@ export class VibeSessionRegistry {
 			detached: true,
 			modelOverride: record.modelOverride,
 			modelRole: record.modelRole,
-			parentActiveModelPattern: session.getActiveModelString?.(),
+			perCallModelGrants: record.perCallModelGrants,
+			// Strict per-call models never fall back to the parent's model.
+			parentActiveModelPattern: record.perCallModelGrants ? undefined : session.getActiveModelString?.(),
 			thinkingLevel: record.agent.thinkingLevel,
 			sessionFile,
 			persistArtifacts: Boolean(sessionFile),

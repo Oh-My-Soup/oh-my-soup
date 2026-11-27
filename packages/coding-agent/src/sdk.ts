@@ -2787,6 +2787,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				];
 				return enabled.filter(name => name !== "write" || toolSession.deviceOnlyWrite !== true);
 			},
+			getVibeWorkerToolNames: () => {
+				const names = session?.getVibeModeState()?.workerToolNames ?? toolSession.getEnabledToolNames?.() ?? [];
+				return names.filter(name => name !== "write" || toolSession.deviceOnlyWrite !== true);
+			},
 			getCustomTools: () => sdkCustomTools,
 			getToolSources: () => (session ? captureSubagentToolSources(session) : {}),
 			getAdvertisedEvalToolNames: () => session?.getAdvertisedEvalToolNames() ?? [],

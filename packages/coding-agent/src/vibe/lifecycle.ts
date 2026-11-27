@@ -10,6 +10,9 @@ import { type VibeCli } from "@oh-my-soup/pi-tui/tools/vibe";
  * drag the task executor and SDK into the render-utils module cycle.
  */
 
+/** Director-only tools installed while `/vibe` is active; workers never inherit them. */
+export const VIBE_TOOL_NAMES = ["vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list"] as const;
+
 /** Custom-entry type tag for persisted Vibe lifecycle events. */
 export const VIBE_LIFECYCLE_CUSTOM_TYPE = "vibe-session-lifecycle";
 /** Schema version for persisted Vibe lifecycle events. */

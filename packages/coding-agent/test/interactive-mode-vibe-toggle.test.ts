@@ -440,6 +440,34 @@ describe("InteractiveMode vibe mode toggle", () => {
 		).toHaveLength(2);
 	});
 
+	it("hands workers the pre-vibe toolset, never the director's narrowed vibe set", async () => {
+		// Regression: workers spawned with the director's live grants, so every
+		// worker got read + vibe_* instead of its full coding toolset.
+		const model = session.model;
+		if (!model) throw new Error("Expected active model");
+		const fullTools = ["read", "todo", "edit", "bash"];
+		const fullSession = new AgentSession({
+			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings: Settings.isolated({}),
+			modelRegistry,
+			toolRegistry: new Map(fullTools.map(name => [name, stubTool(name)])),
+			builtInToolNames: fullTools,
+			createVibeTools: () => VIBE_TOOL_NAMES.map(stubTool),
+		});
+		const fullMode = new InteractiveMode(fullSession, "test", undefined, undefined, undefined, new EventBus());
+
+		try {
+			await fullSession.setActiveToolsByName(fullTools);
+			await fullMode.handleVibeModeCommand();
+			expect(fullSession.getActiveToolNames()).not.toContain("edit");
+			expect(fullSession.getVibeModeState()?.workerToolNames?.toSorted()).toEqual(fullTools.toSorted());
+		} finally {
+			fullMode.stop();
+			await fullSession.dispose();
+		}
+	});
+
 	it("keeps a same-named non-built-in Todo tool unavailable in Vibe mode", async () => {
 		const model = session.model;
 		if (!model) throw new Error("Expected active model");
@@ -777,7 +805,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 		expect(String(exitError)).toContain("journal atomic publish failed");
 
 		expect(mode.vibeModeEnabled).toBe(true);
-		expect(session.getVibeModeState()).toEqual({ enabled: true });
+		expect(session.getVibeModeState()?.enabled).toBe(true);
 		expect(session.getActiveToolNames()).toEqual(activeTools);
 		expect(vibeModeEntryCount(session.sessionManager)).toBe(1);
 

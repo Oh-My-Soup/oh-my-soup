@@ -6,6 +6,7 @@ CLI flavor by task:
 
 `prompt`: first session instruction. Worker starts with NO context beyond it; include files, constraints, acceptance criteria.
 `name`: optional session label; otherwise generated.
+`model`: optional model selector overriding the flavor's default model for this session (e.g. a provider/model-id or role); omit to use the flavor's model. Fixed for the session's lifetime — to switch models, spawn a new session.
 
 Returns session id immediately. On worker completion, turn result—activity trace + worker response—delivered automatically. Do not wait unless blocked; direct other sessions.
 

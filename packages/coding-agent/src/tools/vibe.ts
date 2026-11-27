@@ -27,7 +27,7 @@ import { type VibeScreenSnapshot, type VibeWaitOutcome } from "@oh-my-soup/pi-tu
 import { VibeSessionRegistry } from "../vibe/runtime";
 import type { Tool, ToolSession } from "./index";
 
-export const VIBE_TOOL_NAMES = ["vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list"] as const;
+export { VIBE_TOOL_NAMES } from "../vibe/lifecycle";
 
 const vibeSpawnSchema = type({
 	cli: type("'fast' | 'good'").describe(
@@ -35,6 +35,9 @@ const vibeSpawnSchema = type({
 	),
 	"name?": type("string <= 48").describe("optional session name; generated when omitted"),
 	prompt: type("string > 0").describe("first instruction; the worker starts with no other context"),
+	"model?": type("string | string[]").describe(
+		"optional model selector (or ordered fallbacks) overriding the cli tier's model for this session",
+	),
 });
 
 const vibeSendSchema = type({

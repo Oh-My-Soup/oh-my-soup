@@ -427,6 +427,8 @@ export interface ToolSession {
 	getEvalBridgeToolNames?: () => readonly string[];
 	/** Full enabled capability grants, including mounted tools but excluding device-only write transport. */
 	getEnabledToolNames?: () => string[];
+	/** Grants a vibe worker spawns with: the pre-vibe set, never the director's vibe tools. */
+	getVibeWorkerToolNames?: () => string[];
 	/** SDK definitions rebound through the child's custom-tool wrappers, never parent-bound AgentTool instances. */
 	getCustomTools?: () => readonly (CustomTool | ToolDefinition)[];
 	/** Stable source identities for enabled grants, used to reject replacement sources on revival. */

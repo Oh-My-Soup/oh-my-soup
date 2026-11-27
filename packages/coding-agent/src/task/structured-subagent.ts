@@ -455,7 +455,7 @@ export function normalizeModelSelector<T>(model: T): T | undefined {
 }
 
 /** Permissive task/eval selectors accept bare role names; canonicalize only this caller-facing input. */
-function perCallModelPatterns(value: string | string[], settings: Settings): string[] {
+export function perCallModelPatterns(value: string | string[], settings: Settings): string[] {
 	return normalizeModelPatternList(value).map(pattern => {
 		if (pattern.startsWith("@") || pattern.includes("/") || pattern === "*") return pattern;
 		const alias = formatModelRoleAlias(pattern);
@@ -496,9 +496,14 @@ export function invalidModelSelectorReason(
 	return undefined;
 }
 
-/** Gate, validate and approve a per-call `model`; returns the grants the running child stays held to. */
-function preflightPerCallModel(
-	request: StructuredSubagentRequest,
+/**
+ * Gate, validate and approve a per-call `model`; returns the grants the running child stays held to.
+ * Shared with `vibe_spawn`, so it reads only the request fields both callers have.
+ */
+export function preflightPerCallModel(
+	request: Pick<StructuredSubagentRequest, "model" | "invocationKind"> & {
+		session: Pick<ToolSession, "settings" | "modelRegistry">;
+	},
 	selector: unknown,
 	agent: AgentDefinition,
 	hasModelOverride: boolean,
