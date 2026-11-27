@@ -75,6 +75,24 @@ describe("vibe worker spawn grants", () => {
 		expect(options.toolNames?.toSorted()).toEqual(["bash", "edit", "grep", "read"]);
 	});
 
+	it("sends grant provenance so workers can skip built-ins their runtime cannot host", async () => {
+		// Regression: without sources, a headless `ask` or disabled `lsp` grant
+		// read as an unknown capability and every worker died on turn 1.
+		const options = await spawnAndCaptureOptions(
+			makeParentSession(Settings.isolated(), {
+				getVibeWorkerToolNames: () => ["read", "ask", "lsp"],
+				getToolSources: () => ({
+					read: "builtin\0read",
+					ask: "builtin\0ask",
+					lsp: "builtin\0lsp",
+					vibe_spawn: "builtin\0vibe_spawn",
+				}),
+			}),
+		);
+
+		expect(options.toolSources).toEqual({ read: "builtin\0read", ask: "builtin\0ask", lsp: "builtin\0lsp" });
+	});
+
 	it("strips vibe tools even when the session exposes only its live grants", async () => {
 		const options = await spawnAndCaptureOptions(makeParentSession(Settings.isolated()));
 

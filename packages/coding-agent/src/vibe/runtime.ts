@@ -265,6 +265,13 @@ export class VibeTurnError extends Error {}
  * id and stable parent session id. Persisted lifecycle events rebuild idle
  * records after a process restart; live turn jobs remain process-local.
  */
+/** Parent tool provenance narrowed to the worker's grants, as task dispatch sends it. */
+function toolSourcesFor(session: ToolSession, toolNames: string[] | undefined): Record<string, string> | undefined {
+	const sources = session.getToolSources?.();
+	if (!sources || !toolNames) return undefined;
+	return Object.fromEntries(toolNames.flatMap(name => (sources[name] ? [[name, sources[name]]] : [])));
+}
+
 export class VibeSessionRegistry {
 	static #global: VibeSessionRegistry | undefined;
 
@@ -1371,6 +1378,11 @@ export class VibeSessionRegistry {
 			modelRegistry: session.modelRegistry,
 			settings: session.settings,
 			toolNames,
+			// Same grant provenance task dispatch sends: it lets the child skip
+			// built-ins its runtime cannot host (headless `ask`, disabled `lsp`)
+			// instead of refusing to start.
+			toolSources: toolSourcesFor(session, toolNames),
+			mountedToolNames: toolNames?.filter(name => session.xdev?.mountedNames.has(name) === true),
 			asyncJobManager: session.asyncJobManager,
 			inheritedSessionAgents: session.getSessionAgents?.(),
 			mcpManager: session.mcpManager ?? MCPManager.instance(),
