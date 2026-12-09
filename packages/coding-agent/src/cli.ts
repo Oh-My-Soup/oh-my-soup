@@ -201,6 +201,9 @@ async function runSmokeTest(): Promise<void> {
 	// Static imports would initialize the provider before profile bootstrap on
 	// every CLI launch; load it only for this distribution smoke.
 	const { embeddedAgyTransport } = await import("@oh-my-soup/pi-ai/providers/agy-embedded");
+	if (!embeddedAgyTransport && process.env.OMS_SMOKE_REQUIRE_AGY_TRANSPORT === "1") {
+		throw new Error("smoke-test: embedded Antigravity transport is missing");
+	}
 	if (embeddedAgyTransport) {
 		const { createAgyFetch } = await import("@oh-my-soup/pi-ai/providers/agy-fetch");
 		const helper = await createAgyFetch();

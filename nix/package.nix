@@ -5,6 +5,7 @@
   apple-sdk_27 ? null,
   bun,
   bun2nix,
+  cacert,
   callPackage,
   config,
   craneLib,
@@ -49,6 +50,9 @@ let
       apple-sdk_27
       ;
   };
+  agyTransportBuild = callPackage ./agy-transport.nix {
+    inherit source craneLib;
+  };
   inherit (nativeBuild) platform;
   bunRuntimeTemplate = callPackage ./bun-runtime.nix { inherit bun; };
   patchedDependencies = lib.mapAttrs (
@@ -92,7 +96,7 @@ stdenv.mkDerivation {
   inherit (packageJson) version;
   src = source;
 
-  passthru = { inherit nativeBuild; };
+  passthru = { inherit nativeBuild agyTransportBuild; };
   bunDeps = bun2nix.fetchBunDeps {
     bunNix = ./bun.nix;
     overrides = patchOverrides;
@@ -130,6 +134,8 @@ stdenv.mkDerivation {
 
   env = {
     SOURCE_DATE_EPOCH = "1";
+    OMS_AGY_TRANSPORT_BINARY = "${agyTransportBuild}/bin/agy-transport";
+    OMS_AGY_TRANSPORT_TRIPLE = agyTransportBuild.targetTriple;
   }
   // lib.optionalAttrs stdenv.hostPlatform.isDarwin { BUN_NO_CODESIGN_MACHO_BINARY = "1"; };
 
@@ -194,6 +200,12 @@ stdenv.mkDerivation {
       cat packages/natives/THIRD-PARTY-NOTICES.txt
     } > "$out/share/doc/oms/THIRD-PARTY-NOTICES.txt"
 
+    # The transport is zstd-compressed inside the executable, hiding its Nix
+    # references from the output scanner. Retain its runtime closure explicitly
+    # so the extracted helper still resolves after garbage collection.
+    mkdir -p "$out/nix-support"
+    printf '%s\n' "${agyTransportBuild}" > "$out/nix-support/embedded-agy-transport"
+
     ${lib.optionalString stdenv.hostPlatform.isLinux ''
       # The addon is gzip-compressed inside the compiled binary, so its linked
       # store paths are invisible to the output reference scanner.
@@ -251,13 +263,20 @@ stdenv.mkDerivation {
   '';
 
   doInstallCheck = true;
+  nativeInstallCheckInputs = [ cacert ];
   installCheckPhase = ''
     runHook preInstallCheck
     # Capture rather than pipe into grep: piping masks a signal death of oms
     # under `set -o pipefail` (grep -q's exit status wins), which hid the
     # loader SIGSEGV in issue #9881. With a variable, errexit surfaces oms's
     # real exit status and stderr in the build log.
-    smokeOutput="$(HOME="$TMPDIR" "$out/bin/oms" --smoke-test)"
+    smokeOutput="$(
+      HOME="$TMPDIR" \
+        SSL_CERT_FILE="${cacert}/etc/ssl/certs/ca-bundle.crt" \
+        NODE_EXTRA_CA_CERTS="${cacert}/etc/ssl/certs/ca-bundle.crt" \
+        OMS_SMOKE_REQUIRE_AGY_TRANSPORT=1 \
+        "$out/bin/oms" --smoke-test
+    )"
     grep -q "smoke-test: ok" <<<"$smokeOutput"
     BUN_BE_BUN=1 "$out/bin/oms" -e \
       'if (Bun.version !== "${bun.version}" || typeof Bun.Image !== "function") process.exit(1)'
