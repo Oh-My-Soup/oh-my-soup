@@ -8,6 +8,10 @@
 
 - Codex accounts can discover GPT-6.3 Astra with the current Codex client version and API-equivalent pricing.
 
+### Fixed
+
+- Bundled Codex models no longer depend on the generating account's access or expose account identifiers.
+
 ## [18.20.10] - 2026-11-28
 
 ### Added

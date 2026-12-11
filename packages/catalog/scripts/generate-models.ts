@@ -48,7 +48,6 @@ import {
 	projectOpenAIProReasoningAliases,
 	stripFireworksDeepSeekThinkingToggle,
 } from "../src/provider-models/openai-compat";
-import { type OpenAICodexAccount, openaiCodexModelManagerOptions } from "../src/provider-models/special";
 import type { Api, Model, ModelSpec } from "../src/types";
 import { cleanModelName } from "../src/utils";
 import { mergeCopilotApiHeaders } from "../src/wire/github-copilot";
@@ -526,53 +525,6 @@ async function fetchAntigravityModels(): Promise<ModelSpec<"google-gemini-cli">[
 	}
 }
 
-/**
- * Resolve every stored Codex OAuth account and union their account-scoped
- * `/models` catalogs through the same manager path the runtime uses (#6265).
- * Fails closed: any account that cannot resolve or fetch aborts discovery and
- * returns [] (non-authoritative), so a partial per-account snapshot never
- * replaces the previous bundle's model set.
- */
-async function fetchCodexDiscoveryModels(): Promise<ModelSpec<"openai-codex-responses">[]> {
-	const accounts: OpenAICodexAccount[] = [];
-	try {
-		const authStorage = await discoverAuthStorage();
-		try {
-			const accesses = await authStorage.oauth.accessAll("openai-codex");
-			for (const access of accesses) {
-				if (!access.ok) {
-					console.warn(`Codex account failed to resolve (${access.error}), keeping previous models.`);
-					return [];
-				}
-				accounts.push({ accessToken: access.accessToken, accountId: access.accountId });
-			}
-		} finally {
-			authStorage.close();
-		}
-	} catch (error) {
-		console.warn(
-			"Warning: Failed to retrieve Codex credentials:",
-			error instanceof Error ? error.message : String(error),
-		);
-		return [];
-	}
-	if (accounts.length === 0) {
-		console.log("No Codex credentials found, will use previous models.");
-		console.log("Tip: If you are logged in under a specific profile, run with OMS_PROFILE=<name>.");
-		return [];
-	}
-	console.log(`Fetching models from Codex API for ${accounts.length} account(s)...`);
-	const options = openaiCodexModelManagerOptions({ resolveAccounts: async () => accounts });
-	const models = await options.fetchDynamicModels?.();
-	if (!models) {
-		console.warn("Codex API fetch failed, keeping previous models.");
-		return [];
-	}
-	console.log(`Fetched ${models.length} models from Codex API`);
-	// Account access is runtime-only: bundled catalogs must not publish account identities.
-	return models.map(({ accountAccess: _accountAccess, ...model }) => model);
-}
-
 async function generateModels(selectedProvider?: string) {
 	// Fetch models from dynamic sources.
 	const modelsDevModels = await loadModelsDevData();
@@ -627,9 +579,9 @@ async function generateModels(selectedProvider?: string) {
 	// Deduped behind any identical previous-snapshot entry.
 	allModels.push(...buildFireworksFastSeed());
 
+	// Codex discovery is account-scoped; only the runtime can safely apply it.
 	const specialDiscoverySources = [
 		{ label: "Antigravity", providerId: "google-antigravity", authoritative: false, fetch: fetchAntigravityModels },
-		{ label: "Codex", providerId: "openai-codex", authoritative: true, fetch: fetchCodexDiscoveryModels },
 	] as const;
 	const specialDiscoveries = await Promise.all(
 		specialDiscoverySources
@@ -818,6 +770,8 @@ function canonicalizeModelCompat(model: ModelSpec<Api>): void {
  */
 export function buildGeneratedModel(model: ModelSpec<Api>): Model<Api> {
 	const spec = { ...model };
+	// Per-account entitlements and identity keys belong only in runtime discovery.
+	delete spec.accountAccess;
 	if (resolveModelTokenizer(spec.requestModelId ?? spec.id, spec.provider) !== undefined) delete spec.tokenizer;
 	delete spec.promptCache;
 	delete spec.promptCacheConfig;

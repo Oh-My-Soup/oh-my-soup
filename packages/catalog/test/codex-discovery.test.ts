@@ -14,6 +14,7 @@ import { openaiCodexModelManagerOptions } from "@oh-my-soup/pi-catalog/provider-
 import { modelKind, type ModelSpec } from "@oh-my-soup/pi-catalog/types";
 import { CODEX_CLIENT_VERSION } from "@oh-my-soup/pi-catalog/wire/codex";
 import { resolveProviderModelReference } from "@oh-my-soup/pi-coding-agent/config/model-resolver";
+import { buildGeneratedModel } from "../scripts/generate-models";
 
 describe("Codex model discovery", () => {
 	it("normalizes optional maximum context windows separately from the default window", async () => {
@@ -276,6 +277,24 @@ describe("Codex model discovery", () => {
 		expect(model.maxContextWindow).toBe(922_000);
 		expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]);
 		expect(model.serviceTierCost?.ultrafast).toBeUndefined();
+	});
+
+	it("does not publish a discovered account identity in the shared catalog", () => {
+		const spec: ModelSpec<"openai-codex-responses"> = {
+			id: "gpt-6.3-astra",
+			name: "GPT-6.3 Astra",
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 272_000,
+			maxTokens: 128_000,
+			accountAccess: { "private-account": {} },
+		};
+		expect(buildModel(spec).accountAccess).toEqual({ "private-account": {} });
+		expect(buildGeneratedModel(spec).accountAccess).toBeUndefined();
 	});
 
 	it("normalizes plain and worker Codex GPT-6 Astra metadata", async () => {
