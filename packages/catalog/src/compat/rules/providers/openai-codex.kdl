@@ -58,6 +58,16 @@ provider "openai-codex" {
 			thinking-efforts "low" "medium" "high" "xhigh" "max"
 			thinking-default-level "medium"
 		}
+		// Codex discovery remains authoritative for each account's access.
+		model "gpt-6.3-astra" name="GPT-6.3 Astra" {
+			reasoning #true
+			input "text" "image"
+			cost input=8 output=40 cache-read=0.4 cache-write=0
+			limits context=272000 max-tokens=128000
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high" "xhigh" "max"
+			thinking-default-level "medium"
+		}
 	}
 
 	models "gpt-image-2" {
@@ -228,11 +238,10 @@ provider "openai-codex" {
 		}
 		max-context-window 922000
 	}
-	// GPT-6.2 Astra lists at $8/$40 with $0.40 cached input (OpenAI API docs,
-	// developers.openai.com/api/docs/models/gpt-6.2-astra). OpenAI documents
-	// 922K max input (1.05M total); the curated maximum applies only with
-	// extended context on, and a higher live maximum still wins.
-	models "gpt-6.2-astra" "gpt-6.2-astra-wm" {
+	// GPT-6.2/6.3 Astra list at $8/$40 with $0.40 cached input (OpenAI API
+	// model cards). The 922K maximum applies only with extended context on,
+	// and a higher live maximum still wins.
+	models "gpt-6.2-astra" "gpt-6.2-astra-wm" "gpt-6.3-astra" "gpt-6.3-astra-wm" {
 		cost-patch {
 			input 8.0
 			output 40.0

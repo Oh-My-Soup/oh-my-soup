@@ -569,7 +569,8 @@ async function fetchCodexDiscoveryModels(): Promise<ModelSpec<"openai-codex-resp
 		return [];
 	}
 	console.log(`Fetched ${models.length} models from Codex API`);
-	return [...models];
+	// Account access is runtime-only: bundled catalogs must not publish account identities.
+	return models.map(({ accountAccess: _accountAccess, ...model }) => model);
 }
 
 async function generateModels(selectedProvider?: string) {

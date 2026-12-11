@@ -243,6 +243,33 @@ describe("Codex model discovery", () => {
 		expect(buildModel(red).cost).toEqual({ input: 12.5, output: 75, cacheRead: 1.25, cacheWrite: 15.625 });
 	});
 
+	it("discovers GPT-6.3 Astra with the version-gated Codex client and correct API-equivalent pricing", async () => {
+		let requestUrl: URL | undefined;
+		let requestHeaders: Headers | undefined;
+		const result = await fetchCodexModels({
+			accessToken: "test-token",
+			fetchFn: async (input, init) => {
+				requestUrl = new URL(input instanceof Request ? input.url : input.toString());
+				requestHeaders = new Headers(init?.headers);
+				return Response.json({ models: [{
+					slug: "gpt-6.3-astra", display_name: "GPT-6.3-Astra", context_window: 272_000,
+					max_context_window: 872_000, default_reasoning_level: "medium",
+					supported_reasoning_levels: ["low", "medium", "high", "xhigh", "max"].map(effort => ({ effort })),
+					input_modalities: ["text", "image"], supported_in_api: true,
+				}] });
+			},
+		});
+		expect(requestUrl?.searchParams.get("client_version")).toBe("0.177.1");
+		expect(requestHeaders?.get("version")).toBe("0.177.1");
+		const spec = result?.models.find(model => model.id === "gpt-6.3-astra");
+		if (!spec) throw new Error("Expected discovered GPT-6.3 Astra");
+		const model = buildModel(spec);
+		expect(model.cost).toEqual({ input: 8, output: 40, cacheRead: 0.4, cacheWrite: 0 });
+		expect(model.maxContextWindow).toBe(922_000);
+		expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]);
+		expect(model.serviceTierCost?.ultrafast).toBeUndefined();
+	});
+
 	it("normalizes plain and worker Codex GPT-6 Astra metadata", async () => {
 		const fetchFn: typeof fetch = Object.assign(
 			async () =>

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Codex accounts can discover GPT-6.3 Astra with the current Codex client version and API-equivalent pricing.
+
 ## [18.20.10] - 2026-11-28
 
 ### Added
