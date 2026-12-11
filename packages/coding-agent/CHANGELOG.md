@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [18.20.11] - 2026-12-11
+
+### Fixed
+
+- Nix installations include the Antigravity transport helper ([#17](https://github.com/Oh-My-Soup/oh-my-soup/pull/17) by [@N3thunt3r69](https://github.com/N3thunt3r69)).
+
 ## [18.20.10] - 2026-11-28
 
 ### Fixed
