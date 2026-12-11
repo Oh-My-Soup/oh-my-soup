@@ -186,6 +186,7 @@
             diff -u nix/bun.expected.nix nix/bun.nix
             touch "$out"
           '';
+          agy-transport = self.packages.${system}.oms.agyTransportBuild;
           modules = modulesEvaluate;
           oms = self.packages.${system}.default;
         }

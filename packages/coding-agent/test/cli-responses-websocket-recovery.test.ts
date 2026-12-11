@@ -206,12 +206,9 @@ describe("real CLI Responses WebSocket recovery", () => {
 				await withCli(`${fixture.server.url.origin}/v1`, async host => {
 					project = host.project;
 					await host.client.promptAndWait("FIRST_USER", undefined, promptTimeout);
-					const bashEnded = waitForEvent(
-						host.client,
+					const bashEnd = (await host.client.promptAndWait("RUN_BASH", undefined, promptTimeout)).find(
 						event => event.type === "tool_execution_end" && event.toolName === "bash",
 					);
-					await host.client.promptAndWait("RUN_BASH", undefined, promptTimeout);
-					const bashEnd = await bashEnded;
 					await host.client.promptAndWait("NEXT_USER", undefined, promptTimeout);
 					expect(await Bun.file(host.effect).text()).toBe("x");
 					expect(bashEnd).toMatchObject({ toolName: "bash", isError: false });
