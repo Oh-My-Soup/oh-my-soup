@@ -251,12 +251,20 @@ describe("Codex model discovery", () => {
 			fetchFn: async (input, init) => {
 				requestUrl = new URL(input instanceof Request ? input.url : input.toString());
 				requestHeaders = new Headers(init?.headers);
-				return Response.json({ models: [{
-					slug: "gpt-6.3-astra", display_name: "GPT-6.3-Astra", context_window: 272_000,
-					max_context_window: 872_000, default_reasoning_level: "medium",
-					supported_reasoning_levels: ["low", "medium", "high", "xhigh", "max"].map(effort => ({ effort })),
-					input_modalities: ["text", "image"], supported_in_api: true,
-				}] });
+				return Response.json({
+					models: [
+						{
+							slug: "gpt-6.3-astra",
+							display_name: "GPT-6.3-Astra",
+							context_window: 272_000,
+							max_context_window: 872_000,
+							default_reasoning_level: "medium",
+							supported_reasoning_levels: ["low", "medium", "high", "xhigh", "max"].map(effort => ({ effort })),
+							input_modalities: ["text", "image"],
+							supported_in_api: true,
+						},
+					],
+				});
 			},
 		});
 		expect(requestUrl?.searchParams.get("client_version")).toBe("0.177.1");
