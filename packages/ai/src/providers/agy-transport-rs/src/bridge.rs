@@ -141,13 +141,22 @@ impl Bridge {
 		);
 		let streaming = target.path() == "/v1internal:streamGenerateContent";
 		let ccpa = target.path().starts_with("/v1internal:");
+		let mut max_output = 0;
 		if generation {
-			input = match self.serializer.marshal(&input) {
-				Ok(bytes) => bytes.into(),
+			let encoded = if streaming {
+				self.serializer.marshal_stream(&input)
+			} else {
+				self.serializer.marshal(&input).map(|bytes| (bytes, 0))
+			};
+			match encoded {
+				Ok((bytes, limit)) => {
+					input = bytes.into();
+					max_output = limit;
+				},
 				Err(error) => {
 					return error_response(StatusCode::BAD_REQUEST, "serialization", error.to_string());
 				},
-			};
+			}
 		}
 		let mut headers = HeaderMap::new();
 		let mut normalized_form = false;
@@ -269,6 +278,7 @@ impl Bridge {
 					&outgoing,
 					response,
 					&input,
+					max_output,
 					&self.serializer,
 					&sender,
 				)

@@ -47,30 +47,51 @@ impl CcpaSerializer {
 		self.encode(&message)
 	}
 
+	pub fn marshal_stream(&self, input: &[u8]) -> Result<(Vec<u8>, i64)> {
+		let message = self.parse(input)?;
+		let config = generation_config(&message);
+		let max_output = config
+			.and_then(|config| stored_field(config, "max_output_tokens")?.as_i32())
+			.unwrap_or_default();
+		Ok((encode_message(&message, config)?, i64::from(max_output)))
+	}
+
 	pub fn encode(&self, message: &DynamicMessage) -> Result<Vec<u8>> {
-		let numeric_enums = thinking_level(message).is_some_and(|level| level == 5 || level == 6);
-		let mut output = Vec::new();
-		let mut serializer = serde_json::Serializer::with_formatter(&mut output, GoFormatter);
-		CanonicalMessage { message, numeric_enums }
-			.serialize(&mut serializer)
-			.map_err(|error| -> crate::Error { format!("CCPA protobuf JSON: {error}").into() })?;
-		Ok(output)
+		encode_message(message, generation_config(message))
 	}
 }
 
-fn thinking_level(message: &DynamicMessage) -> Option<i32> {
-	fn descend(message: &DynamicMessage, path: &[&str]) -> Option<i32> {
-		let field = message.descriptor().get_field_by_name(path[0])?;
-		if !message.has_field(&field) {
-			return None;
-		}
-		let value = message.get_field(&field);
-		if path.len() == 1 {
-			return value.as_enum_number();
-		}
-		descend(value.as_message()?, &path[1..])
+fn encode_message(message: &DynamicMessage, config: Option<&DynamicMessage>) -> Result<Vec<u8>> {
+	let numeric_enums = config
+		.and_then(thinking_level)
+		.is_some_and(|level| level == 5 || level == 6);
+	let mut output = Vec::new();
+	let mut serializer = serde_json::Serializer::with_formatter(&mut output, GoFormatter);
+	CanonicalMessage { message, numeric_enums }
+		.serialize(&mut serializer)
+		.map_err(|error| -> crate::Error { format!("CCPA protobuf JSON: {error}").into() })?;
+	Ok(output)
+}
+
+fn stored_field<'a>(message: &'a DynamicMessage, name: &str) -> Option<&'a Value> {
+	let field = message.descriptor().get_field_by_name(name)?;
+	if !message.has_field(&field) {
+		return None;
 	}
-	descend(message, &["request", "generation_config", "thinking_config", "thinking_level"])
+	match message.get_field(&field) {
+		std::borrow::Cow::Borrowed(value) => Some(value),
+		std::borrow::Cow::Owned(_) => None,
+	}
+}
+
+fn generation_config(message: &DynamicMessage) -> Option<&DynamicMessage> {
+	let request = stored_field(message, "request")?.as_message()?;
+	stored_field(request, "generation_config")?.as_message()
+}
+
+fn thinking_level(config: &DynamicMessage) -> Option<i32> {
+	let thinking = stored_field(config, "thinking_config")?.as_message()?;
+	stored_field(thinking, "thinking_level")?.as_enum_number()
 }
 
 struct CanonicalMessage<'a> {

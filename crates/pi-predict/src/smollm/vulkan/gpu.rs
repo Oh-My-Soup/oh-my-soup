@@ -2,13 +2,15 @@
 //! decoder. Submissions are synchronous: the CPU only touches the coherent IO
 //! mapping between them.
 
-use std::{fmt, ptr, slice};
+use std::{fmt, ops::Range, ptr, slice};
 
 use anyhow::{Context, Result, ensure};
 use ash::vk::{
 	self, AccessFlags as Access, BufferUsageFlags as Usage, MemoryPropertyFlags as Memory,
 	PipelineStageFlags as Stage,
 };
+
+use super::CHUNK;
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -246,6 +248,10 @@ pub(super) struct Gpu {
 	buffers:         [Buffer; 4],
 	direct_weights:  bool,
 	io:              *mut u32,
+	/// Contiguous KV destination in words, staged in IO after the token ids.
+	restores:        Range<usize>,
+	/// Last valid snapshot in IO, from a restore or a completed download.
+	snapshot:        Range<usize>,
 	command_pool:    vk::CommandPool,
 	cmd:             vk::CommandBuffer,
 	fence:           vk::Fence,
@@ -257,9 +263,9 @@ pub(super) struct Gpu {
 	pipelines:       Vec<vk::Pipeline>,
 }
 
-// SAFETY: Vulkan has no thread affinity. The mapped pointer is owned by this
-// decoder, never escapes and is accessed only under &mut self with the queue
-// idle.
+// SAFETY: Vulkan has no thread affinity. The mapping never escapes this
+// decoder. Only an idle, initialized snapshot can be read via &self, and
+// writing the mapping or submitting work requires exclusive access.
 unsafe impl Send for Gpu {}
 
 impl Gpu {
@@ -302,6 +308,8 @@ impl Gpu {
 			buffers: Default::default(),
 			direct_weights: false,
 			io: ptr::null_mut(),
+			restores: 0..0,
+			snapshot: 0..0,
 			command_pool: vk::CommandPool::null(),
 			cmd: vk::CommandBuffer::null(),
 			fence: vk::Fence::null(),
@@ -353,6 +361,7 @@ impl Gpu {
 	}
 
 	pub(super) fn upload_weights(&mut self, weights: &[u32]) -> Result<()> {
+		self.truncate(0);
 		ensure!(weights.len() == self.buffers[WEIGHTS].words, "Vulkan weight size mismatch");
 		if self.direct_weights {
 			ensure!(!self.pending, "previous Vulkan submission did not complete");
@@ -375,7 +384,12 @@ impl Gpu {
 			// model-sized allocation.
 			let io_words = self.buffers[IO].words;
 			for (i, chunk) in weights.chunks(io_words).enumerate() {
-				self.upload(WEIGHTS, i * io_words, chunk)?;
+				self.begin()?;
+				// SAFETY: the idle mapping fits a chunk, and weights have exactly
+				// the checked destination length.
+				unsafe { ptr::copy_nonoverlapping(chunk.as_ptr(), self.io, chunk.len()) };
+				self.record_upload(WEIGHTS, 0, i * io_words, chunk.len());
+				self.submit()?;
 			}
 		}
 		Ok(())
@@ -504,25 +518,16 @@ impl Gpu {
 		}
 	}
 
-	fn upload(&mut self, binding: usize, offset: usize, words: &[u32]) -> Result<()> {
-		let capacity = self.buffers[binding].words;
-		ensure!(
-			offset <= capacity && words.len() <= capacity - offset,
-			"Vulkan upload out of bounds"
-		);
-		ensure!(words.len() <= self.buffers[IO].words, "Vulkan upload exceeds staging buffer");
-		if words.is_empty() {
-			return Ok(());
-		}
-		self.begin()?;
+	// Callers have checked the staging and destination ranges.
+	fn record_upload(&self, binding: usize, src: usize, dst: usize, len: usize) {
 		let region = vk::BufferCopy::default()
-			.dst_offset(bytes(offset))
-			.size(bytes(words.len()));
+			.src_offset(bytes(src))
+			.dst_offset(bytes(dst))
+			.size(bytes(len));
 		self.barrier(Stage::TRANSFER, Access::TRANSFER_READ | Access::TRANSFER_WRITE);
 		// SAFETY: both ranges were checked; source and destination are distinct,
 		// idle allocations. Only the weights and KV bindings are upload targets.
 		unsafe {
-			ptr::copy_nonoverlapping(words.as_ptr(), self.io, words.len());
 			self.device.cmd_copy_buffer(
 				self.cmd,
 				self.buffers[IO].handle,
@@ -530,14 +535,57 @@ impl Gpu {
 				&[region],
 			);
 		}
-		self.submit()
+	}
+
+	fn record_restores(&mut self) {
+		let range = std::mem::take(&mut self.restores);
+		if !range.is_empty() {
+			self.record_upload(KV, CHUNK, range.start, range.len());
+		}
+	}
+
+	pub(super) fn truncate(&mut self, words: usize) {
+		self.snapshot = 0..0;
+		self.restores.end = self.restores.end.min(words).max(self.restores.start);
 	}
 
 	pub(super) fn restore(&mut self, offset: usize, row: &[f32]) -> Result<()> {
-		// SAFETY: f32 and u32 have identical size/alignment and every bit pattern
-		// is valid for u32. The immutable view is borrowed only during upload.
-		let words = unsafe { slice::from_raw_parts(row.as_ptr().cast(), row.len()) };
-		self.upload(KV, offset, words)
+		ensure!(!self.pending, "previous Vulkan submission did not complete");
+		let capacity = self.buffers[KV].words;
+		ensure!(offset <= capacity && row.len() <= capacity - offset, "Vulkan upload out of bounds");
+		let staging = self.buffers[IO].words.saturating_sub(CHUNK);
+		ensure!(row.len() <= staging, "Vulkan upload exceeds staging buffer");
+		self.truncate(offset);
+		// A long replay can exceed the IO allocation. Flush only a full run;
+		// the final run travels with the next compute dispatch.
+		if !self.restores.is_empty()
+			&& (self.restores.end != offset || self.restores.len() > staging - row.len())
+		{
+			self.begin()?;
+			self.record_restores();
+			self.submit()?;
+		}
+		if self.restores.is_empty() {
+			self.restores = offset..offset;
+		}
+		let start = CHUNK + self.restores.len();
+		// SAFETY: the idle coherent mapping fits this additional row after
+		// the reserved ids and any earlier staged rows. f32 and u32 have the
+		// same alignment and size.
+		unsafe { ptr::copy_nonoverlapping(row.as_ptr(), self.io.add(start).cast(), row.len()) };
+		self.restores.end += row.len();
+		self.snapshot = start..start + row.len();
+		Ok(())
+	}
+
+	pub(super) fn last_kv(&self) -> Result<Box<[f32]>> {
+		ensure!(!self.pending && !self.snapshot.is_empty(), "no KV snapshot since the last cut");
+		// SAFETY: only a staged row or a fenced transfer publishes this
+		// checked range. A new write invalidates it before touching IO.
+		let row = unsafe {
+			slice::from_raw_parts(self.io.add(self.snapshot.start).cast::<f32>(), self.snapshot.len())
+		};
+		Ok(row.into())
 	}
 
 	pub(super) fn run(
@@ -545,24 +593,24 @@ impl Gpu {
 		ids: &[u32],
 		passes: &[Pass],
 		output: &mut [f32],
-		snapshot_offset: usize,
-		snapshot: &mut [f32],
+		snapshot: Range<usize>,
 	) -> Result<()> {
 		let io_words = self.buffers[IO].words;
 		let kv_words = self.buffers[KV].words;
 		ensure!(
-			ids.len() <= io_words
+			ids.len() <= CHUNK
+				&& ids.len() <= io_words
 				&& output.len() <= io_words
 				&& snapshot.len() <= io_words - output.len(),
 			"Vulkan IO out of bounds"
 		);
-		ensure!(
-			snapshot.is_empty()
-				|| (snapshot_offset <= kv_words && snapshot.len() <= kv_words - snapshot_offset),
-			"Vulkan KV snapshot out of bounds"
-		);
+		ensure!(snapshot.is_empty() || snapshot.end <= kv_words, "Vulkan KV snapshot out of bounds");
 		ensure!(!passes.is_empty(), "empty Vulkan dispatch");
+		self.snapshot = 0..0;
 		self.begin()?;
+		// Transfer reads staged IO before the first compute barrier permits
+		// shaders to read restored KV and reuse IO for logits.
+		self.record_restores();
 		let compute = vk::PipelineBindPoint::COMPUTE;
 		// SAFETY: the idle mapping fits the input. The decoder emits passes
 		// against the same fixed buffer plan used at allocation; params are
@@ -602,7 +650,7 @@ impl Gpu {
 				// the snapshot overwrites ids starting at word zero.
 				self.barrier(Stage::TRANSFER, Access::TRANSFER_READ | Access::TRANSFER_WRITE);
 				let region = vk::BufferCopy::default()
-					.src_offset(bytes(snapshot_offset))
+					.src_offset(bytes(snapshot.start))
 					.dst_offset(bytes(output.len()))
 					.size(bytes(snapshot.len()));
 				self.device.cmd_copy_buffer(
@@ -617,16 +665,11 @@ impl Gpu {
 			self.barrier(Stage::HOST, Access::HOST_READ);
 		}
 		self.submit()?;
-		// SAFETY: both ranges fit the coherent mapping; the host barrier and
-		// fence cover shader and transfer writes. All bit patterns are valid f32
-		// values.
+		self.snapshot = output.len()..output.len() + snapshot.len();
+		// SAFETY: output fits the coherent mapping; the host barrier and
+		// fence cover shader and transfer writes. All bit patterns are valid f32.
 		unsafe {
 			ptr::copy_nonoverlapping(self.io.cast(), output.as_mut_ptr(), output.len());
-			ptr::copy_nonoverlapping(
-				self.io.add(output.len()).cast(),
-				snapshot.as_mut_ptr(),
-				snapshot.len(),
-			);
 		}
 		Ok(())
 	}

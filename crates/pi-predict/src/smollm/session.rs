@@ -13,7 +13,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use super::{
 	config::{Decoder, KvRow},
-	search::Rows,
+	search::{Row, Rows},
 };
 
 pub struct Session {
@@ -24,11 +24,11 @@ pub struct Session {
 	/// Head plus the current word's context.
 	prefix:   Vec<u32>,
 	/// Next-token log-probs by search path, for the current context.
-	memo:     HashMap<Vec<u32>, Arc<[f32]>>,
+	memo:     HashMap<Vec<u32>, Row>,
 	/// KV of each search path's last token, for the current context.
 	kv:       HashMap<Vec<u32>, KvRow>,
 	/// Row after the head alone: the root for a prompt's first word.
-	head_row: Option<Arc<[f32]>>,
+	head_row: Option<Row>,
 	vocab:    usize,
 }
 
@@ -69,10 +69,6 @@ impl Session {
 		self.prefix.clear();
 		self.prefix.extend_from_slice(&self.head);
 		self.prefix.extend_from_slice(context);
-		if let (true, Some(row)) = (context.is_empty(), &self.head_row) {
-			self.memo.insert(Vec::new(), row.clone());
-			return Ok(());
-		}
 		self.row(&[]).map(drop)
 	}
 
@@ -86,83 +82,95 @@ impl Session {
 		self.head_row = None;
 	}
 
-	/// Cut the cache back to `from` tokens, append `tokens`, and return the
-	/// rows after `tokens[keep_from..]`.
-	fn extend(&mut self, from: usize, tokens: &[u32], keep_from: usize) -> anyhow::Result<Vec<f32>> {
+	/// Score the staged suffix of `cached`, keeping rows from `keep` on.
+	fn extend(&mut self, from: usize, end: usize, keep: usize) -> anyhow::Result<Vec<f32>> {
 		self.model.truncate(from);
-		self.cached.truncate(from);
-		match self.model.forward(tokens, keep_from) {
-			Ok(rows) => {
-				self.cached.extend_from_slice(tokens);
-				Ok(rows)
-			},
-			Err(error) => {
-				self.cached.clear();
-				Err(error)
-			},
+		let tokens = &self.cached[from..end];
+		let result = if end <= self.prefix.len() {
+			self.model.forward_root(tokens, keep - from)
+		} else {
+			self.model.forward(tokens, keep - from)
+		};
+		if result.is_err() {
+			self.cached.clear();
 		}
+		result
 	}
-}
 
-impl Rows for Session {
-	fn row(&mut self, path: &[u32]) -> anyhow::Result<Arc<[f32]>> {
-		if let Some(row) = self.memo.get(path) {
-			return Ok(row.clone());
-		}
-		let mut full = Vec::with_capacity(self.prefix.len() + path.len());
-		full.extend_from_slice(&self.prefix);
-		full.extend_from_slice(path);
+	fn score(&mut self, path: &[u32]) -> anyhow::Result<()> {
+		let base = self.prefix.len();
+		let end = base + path.len();
 		let common = self
 			.cached
 			.iter()
-			.zip(&full)
+			.zip(self.prefix.iter().chain(path))
 			.take_while(|(a, b)| a == b)
 			.count();
+		// Stage the requested suffix in place. A failed forward or restore
+		// invalidates the entire sequence.
+		self.cached.truncate(common);
+		if common < base {
+			self.cached.extend_from_slice(&self.prefix[common..]);
+		}
+		self
+			.cached
+			.extend_from_slice(&path[common.saturating_sub(base)..]);
 		// A fully cached sequence still needs its last token re-scored.
-		let mut from = common.min(full.len() - 1);
+		let mut from = common.min(end - 1);
 		let head = self.head.len();
 		if from < head {
-			// The head changed: score it alone first so its last row can root
-			// every prompt-first word until the memory changes again.
-			let row: Arc<[f32]> = self
-				.extend(from, &full[from..head], head - 1 - from)?
-				.into();
-			self.head_row = Some(row.clone());
-			if full.len() == head {
-				self.memo.insert(Vec::new(), row.clone());
-				return Ok(row);
+			// Score the head alone so its last row can root every prompt-first
+			// word until the memory changes again.
+			self.head_row = Some(Row::new(self.extend(from, head, head - 1)?));
+			if end == head {
+				return Ok(());
 			}
 			from = head;
 		}
 		// Re-enter the branch: restore path tokens from their snapshots.
-		let base = self.prefix.len();
-		while from + 1 < full.len() && from >= base {
-			let Some(row) = self.kv.get(&full[base..=from]) else {
+		while from + 1 < end && from >= base {
+			let Some(row) = self.kv.get(&path[..=from - base]) else {
 				break;
 			};
 			if let Err(error) = self.model.restore(from, row) {
 				self.cached.clear();
 				return Err(error);
 			}
-			self.cached.truncate(from);
-			self.cached.push(full[from]);
 			from += 1;
 		}
 		let keep = from.max(base - 1);
-		let rows = self.extend(from, &full[from..], keep - from)?;
+		let rows = self.extend(from, end, keep)?;
 		if !path.is_empty() {
 			self.kv.insert(path.to_vec(), self.model.last_kv()?);
 		}
-		let mut last = None;
-		for (k, row) in rows.chunks_exact(self.vocab).enumerate() {
-			let end = keep + k + 1;
-			let row: Arc<[f32]> = row.into();
-			self
-				.memo
-				.insert(full[self.prefix.len()..end].to_vec(), row.clone());
-			last = Some(row);
+		if rows.len() == self.vocab {
+			self.memo.insert(path.to_vec(), Row::new(rows));
+		} else {
+			let rows = Arc::new(rows);
+			for k in 0..rows.len() / self.vocab {
+				let start = k * self.vocab;
+				let row = Row::shared(Arc::clone(&rows), start..start + self.vocab);
+				self.memo.insert(path[..keep + k + 1 - base].to_vec(), row);
+			}
 		}
-		last.ok_or_else(|| anyhow::anyhow!("decoder returned no rows"))
+		Ok(())
+	}
+}
+
+impl Rows for Session {
+	fn row(&mut self, path: &[u32]) -> anyhow::Result<&mut Row> {
+		if path.is_empty() && self.prefix.len() == self.head.len() {
+			if self.head_row.is_none() {
+				self.score(path)?;
+			}
+			self.head_row.as_mut()
+		} else {
+			if !self.memo.contains_key(path) {
+				self.score(path)?;
+			}
+			self.memo.get_mut(path)
+		}
+		.ok_or_else(|| anyhow::anyhow!("decoder returned no rows"))
 	}
 }
 
@@ -187,27 +195,31 @@ pub(super) mod tests {
 		session.set_head(vec![0, 5, 6]);
 		session.set_context(&[7, 8]).expect("context");
 		let deep = session.row(&[1, 2]).expect("deep");
-		assert!(close(&deep, &expect(&[0, 5, 6, 7, 8, 1, 2])));
+		assert!(close(deep.scores(), &expect(&[0, 5, 6, 7, 8, 1, 2])));
 		// Sibling path: the cache is cut back to the shared prefix.
 		let sibling = session.row(&[3]).expect("sibling");
-		assert!(close(&sibling, &expect(&[0, 5, 6, 7, 8, 3])));
+		assert!(close(sibling.scores(), &expect(&[0, 5, 6, 7, 8, 3])));
 		// Branch re-entry: [3]'s KV comes back from its snapshot.
-		session.row(&[1]).expect("other branch");
+		let first = session.row(&[1]).expect("other branch");
+		assert!(close(first.scores(), &expect(&[0, 5, 6, 7, 8, 1])));
 		let reentered = session.row(&[3, 4]).expect("re-entered branch");
-		assert!(close(&reentered, &expect(&[0, 5, 6, 7, 8, 3, 4])));
+		assert!(close(reentered.scores(), &expect(&[0, 5, 6, 7, 8, 3, 4])));
 		let deeper = session.row(&[3, 4, 9]).expect("deeper");
-		assert!(close(&deeper, &expect(&[0, 5, 6, 7, 8, 3, 4, 9])));
+		assert!(close(deeper.scores(), &expect(&[0, 5, 6, 7, 8, 3, 4, 9])));
+		session.row(&[5]).expect("sibling before deep replay");
+		let replay = session.row(&[3, 4, 9, 2]).expect("three restored tokens");
+		assert!(close(replay.scores(), &expect(&[0, 5, 6, 7, 8, 3, 4, 9, 2])));
 		// Next word: context grows past the old path.
 		session.set_context(&[7, 8, 1, 9]).expect("next word");
 		let root = session.row(&[]).expect("root");
-		assert!(close(&root, &expect(&[0, 5, 6, 7, 8, 1, 9])));
+		assert!(close(root.scores(), &expect(&[0, 5, 6, 7, 8, 1, 9])));
 		// Prompt-first word (empty context) after a memory change.
 		session.set_head(vec![0, 4]);
 		session.set_context(&[]).expect("empty context");
-		assert!(close(&session.row(&[]).expect("head root"), &expect(&[0, 4])));
+		assert!(close(session.row(&[]).expect("head root").scores(), &expect(&[0, 4])));
 		session.set_context(&[10]).expect("context after head");
 		session.set_context(&[]).expect("empty context again");
-		assert!(close(&session.row(&[2]).expect("path"), &expect(&[0, 4, 2])));
+		assert!(close(session.row(&[2]).expect("path").scores(), &expect(&[0, 4, 2])));
 	}
 
 	#[test]

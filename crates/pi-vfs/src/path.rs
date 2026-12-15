@@ -602,7 +602,9 @@ pub(crate) fn parts(path: &Path) -> Vec<Part> {
 	if let Some(root) = url_root_len(path) {
 		let bytes = path.as_os_str().as_encoded_bytes();
 		let home_relative = bytes.first() == Some(&b'/') && bytes.get(root - 1) == Some(&b':');
-		out.push(Part::Root(subpath(path, root).to_path_buf()));
+		let mut prefix = PathBuf::with_capacity(bytes.len());
+		prefix.push(subpath(path, root));
+		out.push(Part::Root(prefix));
 		for seg in url_segments(path, root) {
 			if home_relative {
 				out.push(Part::Normal(seg.to_os_string()));
@@ -620,7 +622,9 @@ pub(crate) fn parts(path: &Path) -> Vec<Part> {
 	for component in path.components() {
 		match component {
 			Component::Prefix(_) | Component::RootDir => {
-				root.get_or_insert_default().push(component.as_os_str());
+				root
+					.get_or_insert_with(|| PathBuf::with_capacity(path.as_os_str().len()))
+					.push(component.as_os_str());
 				continue;
 			},
 			_ => {},
@@ -644,41 +648,154 @@ pub(crate) fn parts(path: &Path) -> Vec<Part> {
 /// A path under construction from [`Part`]s; `..` never pops its root.
 #[derive(Debug, Default)]
 pub(crate) struct PathBuilder {
-	root:     Option<PathBuf>,
+	path:     PathBuf,
 	url:      bool,
-	segments: Vec<OsString>,
+	offsets:  Vec<usize>,
+	// On Windows a component such as `D:name` can replace a host prefix.
+	#[cfg(windows)]
+	replaced: Vec<(usize, PathBuf)>,
 }
 
 impl PathBuilder {
-	pub(crate) fn set_root(&mut self, root: PathBuf) {
-		self.url = is_virtual_path(&root);
-		self.root = Some(root);
-		self.segments.clear();
+	/// Applies one lexical step, yielding a lookup path only for names.
+	pub(crate) fn advance(&mut self, part: Part) -> Option<&Path> {
+		match part {
+			Part::Root(root) => self.set_root(root),
+			Part::Cur => {},
+			Part::Parent => self.pop(),
+			Part::Normal(name) => {
+				self.push(name);
+				return Some(&self.path);
+			},
+		}
+		None
 	}
 
-	pub(crate) fn push(&mut self, segment: OsString) {
-		self.segments.push(segment);
+	fn set_root(&mut self, root: PathBuf) {
+		self.url = is_virtual_path(&root);
+		self.path = root;
+		self.offsets.clear();
+		#[cfg(windows)]
+		self.replaced.clear();
+	}
+
+	fn push(&mut self, segment: OsString) {
+		let offset = self.path.as_os_str().len();
+		if self.url {
+			// The first segment directly follows `://`, `:`, or `:/`. A
+			// backslash in a URL is data, even on Windows.
+			let path = self.path.as_mut_os_string();
+			if !self.offsets.is_empty() {
+				path.push("/");
+			}
+			path.push(segment);
+		} else if offset == 0 {
+			self.path = segment.into();
+		} else {
+			#[cfg(windows)]
+			self.push_windows(&segment);
+			#[cfg(not(windows))]
+			self.path.push(segment);
+		}
+		self.offsets.push(offset);
+	}
+
+	#[cfg(windows)]
+	fn push_windows(&mut self, segment: &OsStr) {
+		let child = Path::new(segment);
+		if !matches!(child.components().next(), Some(Component::Normal(name)) if name == segment) {
+			// Re-parsing an embedded drive or a rooted segment can discard
+			// earlier components. Keep the old path only in this case.
+			let next = self.path.join(child);
+			self
+				.replaced
+				.push((self.offsets.len(), std::mem::replace(&mut self.path, next)));
+		} else if matches!(self.path.components().next(), Some(Component::Prefix(p)) if p.kind().is_verbatim())
+		{
+			// PathBuf::push normalizes and rebuilds a verbatim base even for
+			// one ordinary name. Our prefix is already normalized.
+			let path = self.path.as_mut_os_string();
+			if !path.as_encoded_bytes().ends_with(b"\\") {
+				path.push("\\");
+			}
+			path.push(segment);
+		} else {
+			self.path.push(child);
+		}
 	}
 
 	pub(crate) fn pop(&mut self) {
-		self.segments.pop();
+		let Some(offset) = self.offsets.pop() else {
+			return;
+		};
+		#[cfg(unix)]
+		{
+			use std::os::unix::ffi::OsStringExt;
+			let mut bytes = std::mem::take(&mut self.path).into_os_string().into_vec();
+			bytes.truncate(offset);
+			self.path = OsString::from_vec(bytes).into();
+		}
+		#[cfg(not(unix))]
+		{
+			#[cfg(windows)]
+			if let Some((_, previous)) = self
+				.replaced
+				.pop_if(|(depth, _)| *depth == self.offsets.len())
+			{
+				self.path = previous;
+				return;
+			}
+			if self
+				.path
+				.parent()
+				.is_some_and(|parent| parent.as_os_str().len() == offset)
+			{
+				self.path.pop();
+			} else {
+				// Native parent parsing can strip URL root separators or
+				// treat part of a virtual segment as another component.
+				self.path = subslice(self.path.as_os_str(), 0, offset).into();
+			}
+		}
 	}
 
-	pub(crate) fn to_path(&self) -> PathBuf {
-		if self.url {
-			let mut out = self.root.clone().map_or_default(PathBuf::into_os_string);
-			for (i, seg) in self.segments.iter().enumerate() {
-				if i > 0 {
-					out.push("/");
-				}
-				out.push(seg);
-			}
-			return out.into();
+	pub(crate) fn into_path(self) -> PathBuf {
+		self.path
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn resolved_prefix(paths: &[&str]) -> PathBuf {
+		let mut prefix = PathBuilder::default();
+		for part in paths.iter().flat_map(|path| parts(Path::new(path))) {
+			let _ = prefix.advance(part);
 		}
-		let mut out = self.root.clone().unwrap_or_default();
-		for seg in &self.segments {
-			out.push(seg);
-		}
-		out
+		prefix.into_path()
+	}
+
+	#[test]
+	fn absolute_targets_replace_the_previous_root_and_parent_history() {
+		let remote = resolved_prefix(&["mem://old/dir", r"/ssh:host:/a/../../b\c/skip/../d"]);
+		assert_eq!(remote.as_os_str(), r"/ssh:host:/b\c/d");
+		let url = resolved_prefix(&["/ssh:host:/old", "mem://a/../../b%20c"]);
+		assert_eq!(url.as_os_str(), "mem://b%20c");
+	}
+
+	#[test]
+	fn relative_targets_pop_names_but_preserve_remote_home_spelling() {
+		let remote = resolved_prefix(&["/ssh:host:../dir", "../other"]);
+		assert_eq!(remote.as_os_str(), "/ssh:host:../other");
+		let home = resolved_prefix(&["/ssh:host:dir", "../other"]);
+		assert_eq!(home.as_os_str(), "/ssh:host:other");
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn parent_restores_a_verbatim_path_displaced_by_a_drive_component() {
+		let path = resolved_prefix(&[r"\\?\C:\base\D:name\..\child"]);
+		assert_eq!(path.as_os_str(), r"\\?\C:\base\child");
 	}
 }

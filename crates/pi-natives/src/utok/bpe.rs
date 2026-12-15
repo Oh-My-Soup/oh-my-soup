@@ -32,6 +32,8 @@ use std::{
 	sync::atomic::{AtomicU32, Ordering},
 };
 
+use smallvec::SmallVec;
+
 use crate::utok::{
 	pretoken::{self, Splitter},
 	utf::Unit,
@@ -348,26 +350,26 @@ impl RankTable {
 			return Self::merge_long(piece, rank_of, emit);
 		}
 		// parts[k] = (start offset, rank of merging part k with part k+1).
-		// Two sentinels keep `parts[i + 3].0` in-bounds when recomputing
-		// the rank of the pair formed after a merge at the end.
-		let mut parts: Vec<(usize, u32)> = Vec::with_capacity(piece.len() + 1);
+		// One part per byte plus the end sentinel. The short-piece bound
+		// keeps offsets in u32 so each part occupies just eight bytes.
+		let mut parts = SmallVec::<[(u32, u32); Self::LONG_PIECE + 1]>::new();
 		let mut min_rank: (u32, usize) = (u32::MAX, usize::MAX);
 		for (i, pair) in piece.array_windows::<2>().enumerate() {
 			let rank = rank_of(pair);
 			if rank < min_rank.0 {
 				min_rank = (rank, i);
 			}
-			parts.push((i, rank));
+			parts.push((i as u32, rank));
 		}
-		parts.push((piece.len() - 1, u32::MAX));
-		parts.push((piece.len(), u32::MAX));
+		parts.push((piece.len() as u32 - 1, u32::MAX));
+		parts.push((piece.len() as u32, u32::MAX));
 
 		// Rank of merging part `k` with part `k+1` once parts `i` and
 		// `i+1` have conceptually fused (called before the `remove`, so
 		// the fused pair spans parts[k].0 .. parts[k + 3].0).
-		let get_rank = |parts: &[(usize, u32)], k: usize| -> u32 {
+		let get_rank = |parts: &[(u32, u32)], k: usize| -> u32 {
 			if k + 3 < parts.len() {
-				rank_of(&piece[parts[k].0..parts[k + 3].0])
+				rank_of(&piece[parts[k].0 as usize..parts[k + 3].0 as usize])
 			} else {
 				u32::MAX
 			}
@@ -382,14 +384,14 @@ impl RankTable {
 			parts.remove(i + 1);
 
 			min_rank = (u32::MAX, usize::MAX);
-			for (k, &(_, rank)) in parts[..parts.len() - 1].iter().enumerate() {
+			for (k, &(_, rank)) in parts[..parts.len() - 2].iter().enumerate() {
 				if rank < min_rank.0 {
 					min_rank = (rank, k);
 				}
 			}
 		}
 		for &[(start, _), (end, _)] in parts.array_windows() {
-			emit(start, end);
+			emit(start as usize, end as usize);
 		}
 	}
 
@@ -600,8 +602,25 @@ fn nfc_quick<U: Unit>(units: &[U]) -> bool {
 }
 
 #[cfg(test)]
-mod memo_tests {
+mod tests {
 	use super::*;
+
+	#[test]
+	fn full_inline_piece_merges_equal_ranks_from_the_left() {
+		let mut piece = [b'a'; RankTable::LONG_PIECE];
+		piece[RankTable::LONG_PIECE - 1] = b'b';
+		// Leftmost `aa` merges leave the final `a` available to merge with `b`.
+		let rank = |span: &[u8]| match span {
+			b"aa" => 1,
+			b"ab" => 2,
+			_ => u32::MAX,
+		};
+		let mut ids = Vec::new();
+		RankTable::merge(&piece, rank, |start, end| ids.push(rank(&piece[start..end])));
+		assert_eq!(ids.len(), 64);
+		assert_eq!(ids[..63], [1; 63]);
+		assert_eq!(ids[63], 2);
+	}
 
 	/// The table check is the only guard against another table's entry in
 	/// the probed slot: the table id also feeds the slot hash, so two tables

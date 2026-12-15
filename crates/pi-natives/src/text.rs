@@ -15,7 +15,7 @@ use std::{
 
 use napi::{JsString, bindgen_prelude::*};
 use napi_derive::napi;
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 use crate::js;
 
@@ -1024,29 +1024,6 @@ fn update_state_from_text(data: &[u16], state: &mut WrapState) {
 	}
 }
 
-fn token_is_whitespace(token: &[u16]) -> bool {
-	let mut i = 0usize;
-	while i < token.len() {
-		if token[i] == ESC
-			&& let Some(seq_len) = ansi_seq_len_u16(token, i)
-		{
-			let seq = &token[i..i + seq_len];
-			if let Some((_, payload)) = osc66_meta_payload_u16(seq)
-				&& payload.iter().any(|&u| u != b' ' as u16)
-			{
-				return false;
-			}
-			i += seq_len;
-			continue;
-		}
-		if token[i] != b' ' as u16 {
-			return false;
-		}
-		i += 1;
-	}
-	true
-}
-
 fn trim_end_spaces_in_place(line: &mut Vec<u16>) {
 	while let Some(&last) = line.last() {
 		if last == b' ' as u16 {
@@ -1146,41 +1123,30 @@ const fn is_kinsoku_no_end(cp: u32) -> bool {
 	)
 }
 
-/// Collection of tokens stored in a single contiguous buffer with span ranges.
-struct LineTokens {
-	buf:   Vec<u16>,
-	spans: SmallVec<[std::ops::Range<usize>; 16]>,
+/// Tokens partition the input in order. Defer ANSI by tracking its span,
+/// without copying either the sequences or the line into a second buffer.
+#[derive(Default)]
+struct TokenSpan {
+	len:         usize,
+	width:       usize,
+	has_content: bool,
 }
 
-impl LineTokens {
-	fn iter(&self) -> impl Iterator<Item = &[u16]> {
-		self.spans.iter().map(|range| &self.buf[range.clone()])
-	}
-}
+type LineTokens = SmallVec<[TokenSpan; 16]>;
 
 /// Splits a line into wrap tokens: runs of spaces, and runs of visible
 /// graphemes with no break opportunity inside (see [`BreakClass`]).
+#[derive(Default)]
 struct TokenSplitter {
-	tokens:        LineTokens,
-	token_start:   usize,
-	pending_ansi:  SmallVec<[u16; 32]>,
-	in_whitespace: bool,
+	tokens:       LineTokens,
+	current:      TokenSpan,
+	pending_ansi: TokenSpan,
 	/// Class of the last grapheme in current token; `None` inside whitespace.
-	prev:          Option<BreakClass>,
+	prev:         Option<BreakClass>,
 }
 
 impl TokenSplitter {
-	fn with_capacity(capacity: usize) -> Self {
-		Self {
-			tokens:        LineTokens { buf: Vec::with_capacity(capacity), spans: SmallVec::new() },
-			token_start:   0,
-			pending_ansi:  SmallVec::new(),
-			in_whitespace: false,
-			prev:          None,
-		}
-	}
-
-	fn push_ansi(&mut self, seq: &[u16]) {
+	fn push_ansi(&mut self, seq: &[u16], tab_width: usize) {
 		// A sequence that follows visible content closes it (color reset,
 		// underline off) and must ride along with that token so the closer
 		// cannot migrate into whitespace discarded at a soft wrap (#8582).
@@ -1188,63 +1154,64 @@ impl TokenSplitter {
 		// waits for it: gluing it to the whitespace token would keep that
 		// space alive past the wrap point and open the style on the line
 		// being broken instead of the one carrying the styled word.
-		if self.tokens.buf.len() == self.token_start || self.in_whitespace {
-			self.pending_ansi.extend_from_slice(seq);
+		let target = if self.prev.is_some() {
+			&mut self.current
 		} else {
-			self.tokens.buf.extend_from_slice(seq);
+			&mut self.pending_ansi
+		};
+		target.len += seq.len();
+		if let Some(osc) = osc66_info_u16(seq, tab_width) {
+			target.width = target.width.saturating_add(osc.width);
+			target.has_content = target.has_content || osc.payload.iter().any(|&u| u != b' ' as u16);
 		}
 	}
 
-	fn push_grapheme(&mut self, grapheme: &[u16], width: usize) {
-		let is_space = grapheme == [b' ' as u16];
-		let class = (!is_space).then(|| BreakClass::of(grapheme, width));
-		if self.tokens.buf.len() > self.token_start {
+	fn flush_pending(&mut self) {
+		if self.pending_ansi.len != 0 {
+			let pending = std::mem::take(&mut self.pending_ansi);
+			self.current.len += pending.len;
+			self.current.width = self.current.width.saturating_add(pending.width);
+			self.current.has_content |= pending.has_content;
+		}
+	}
+
+	fn push_grapheme(&mut self, grapheme: &[u16], width: usize, break_width: usize) {
+		let class = (grapheme != [b' ' as u16]).then(|| BreakClass::of(grapheme, break_width));
+		if self.current.len != 0 {
 			let boundary = match (self.prev, class) {
 				(Some(prev), Some(next)) => prev.breaks_before(next),
-				_ => is_space != self.in_whitespace,
+				_ => self.prev.is_some() != class.is_some(),
 			};
 			if boundary {
-				self
-					.tokens
-					.spans
-					.push(self.token_start..self.tokens.buf.len());
-				self.token_start = self.tokens.buf.len();
+				self.tokens.push(std::mem::take(&mut self.current));
 			}
 		}
 
-		if !self.pending_ansi.is_empty() {
-			self.tokens.buf.extend_from_slice(&self.pending_ansi);
-			self.pending_ansi.clear();
-		}
-
-		self.in_whitespace = is_space;
+		self.flush_pending();
+		self.current.len += grapheme.len();
+		self.current.width = self.current.width.saturating_add(width);
+		self.current.has_content |= class.is_some();
 		self.prev = class;
-		self.tokens.buf.extend_from_slice(grapheme);
 	}
 
 	fn finish(mut self) -> LineTokens {
-		if !self.pending_ansi.is_empty() {
-			self.tokens.buf.extend_from_slice(&self.pending_ansi);
-		}
-		if self.tokens.buf.len() > self.token_start {
-			self
-				.tokens
-				.spans
-				.push(self.token_start..self.tokens.buf.len());
+		self.flush_pending();
+		if self.current.len != 0 {
+			self.tokens.push(self.current);
 		}
 		self.tokens
 	}
 }
 
 fn split_into_tokens_with_ansi(line: &[u16], tab_width: usize) -> LineTokens {
-	let mut splitter = TokenSplitter::with_capacity(line.len());
+	let mut splitter = TokenSplitter::default();
 	let mut i = 0usize;
 
 	while i < line.len() {
 		if line[i] == ESC
 			&& let Some(seq_len) = ansi_seq_len_u16(line, i)
 		{
-			splitter.push_ansi(&line[i..i + seq_len]);
+			splitter.push_ansi(&line[i..i + seq_len], tab_width);
 			i += seq_len;
 			continue;
 		}
@@ -1260,12 +1227,15 @@ fn split_into_tokens_with_ansi(line: &[u16], tab_width: usize) -> LineTokens {
 		let seg = &line[start..i];
 
 		if is_ascii {
+			// ASCII runs always use the narrow break class, even for a
+			// two-cell tab or a zero-cell control adjacent to styled CJK.
 			for unit in seg {
-				splitter.push_grapheme(std::slice::from_ref(unit), 1);
+				let width = ascii_cell_width_u16(*unit, tab_width);
+				splitter.push_grapheme(std::slice::from_ref(unit), width, 1);
 			}
 		} else {
 			for_each_grapheme_u16_slow(seg, tab_width, |grapheme, width| {
-				splitter.push_grapheme(grapheme, width);
+				splitter.push_grapheme(grapheme, width, width);
 				true
 			});
 		}
@@ -1279,8 +1249,8 @@ fn break_long_word(
 	width: usize,
 	tab_width: usize,
 	state: &mut WrapState,
-) -> SmallVec<[Vec<u16>; 4]> {
-	let mut lines = SmallVec::<[Vec<u16>; 4]>::new();
+	lines: &mut SmallVec<[Vec<u16>; 4]>,
+) -> (Vec<u16>, usize) {
 	let mut current_line = Vec::<u16>::new();
 	write_active_codes(state, &mut current_line);
 	let mut current_width = 0usize;
@@ -1356,48 +1326,29 @@ fn break_long_word(
 		}
 	}
 
-	if !current_line.is_empty() {
-		lines.push(current_line);
-	}
-
-	lines
+	(current_line, current_width)
 }
 
-fn wrap_single_line(line: &[u16], width: usize, tab_width: usize) -> SmallVec<[Vec<u16>; 4]> {
-	if line.is_empty() {
-		return smallvec![Vec::new()];
-	}
-
-	if visible_width_u16(line, tab_width) <= width {
-		let mut only = line.to_vec();
-		let mut state = WrapState::new();
-		update_state_from_text(line, &mut state);
-		write_hyperlink_close(&state, &mut only);
-		return smallvec![only];
-	}
-
+fn wrap_overflowing_line(line: &[u16], width: usize, tab_width: usize) -> SmallVec<[Vec<u16>; 4]> {
 	let tokens = split_into_tokens_with_ansi(line, tab_width);
 	let mut wrapped = SmallVec::<[Vec<u16>; 4]>::new();
 	let mut current_line = Vec::<u16>::new();
 	let mut current_width = 0usize;
 	let mut state = WrapState::new();
 
-	for token in tokens.iter() {
-		let token_width = visible_width_u16(token, tab_width);
-		let is_whitespace = token_is_whitespace(token);
-		if token_width > width && !is_whitespace {
+	let mut rest = line;
+	for span in tokens {
+		let (token, tail) = rest.split_at(span.len);
+		rest = tail;
+		let token_width = span.width;
+		if token_width > width && span.has_content {
 			if !current_line.is_empty() {
 				write_line_end_reset(&state, &mut current_line);
 				wrapped.push(std::mem::take(&mut current_line));
-				current_width = 0;
 			}
 
-			let mut broken = break_long_word(token, width, tab_width, &mut state);
-			if let Some(last) = broken.pop() {
-				wrapped.extend(broken);
-				current_line = last;
-				current_width = visible_width_u16(&current_line, tab_width);
-			}
+			(current_line, current_width) =
+				break_long_word(token, width, tab_width, &mut state, &mut wrapped);
 			continue;
 		}
 
@@ -1408,11 +1359,11 @@ fn wrap_single_line(line: &[u16], width: usize, tab_width: usize) -> SmallVec<[V
 			write_line_end_reset(&state, &mut line_to_wrap);
 			wrapped.push(line_to_wrap);
 			write_active_codes(&state, &mut current_line);
-			if is_whitespace {
-				current_width = 0;
-			} else {
+			if span.has_content {
 				current_line.extend_from_slice(token);
 				current_width = token_width;
+			} else {
+				current_width = 0;
 			}
 		} else {
 			current_line.extend_from_slice(token);
@@ -1443,32 +1394,37 @@ fn wrap_text_with_ansi_impl(
 	width: usize,
 	tab_width: usize,
 ) -> SmallVec<[Vec<u16>; 4]> {
-	if text.is_empty() {
-		return smallvec![Vec::new()];
-	}
-
+	// Restoration codes take no cells, so check the original line before
+	// deciding whether we need a contiguous prefixed input for the splitter.
 	let mut result = SmallVec::<[Vec<u16>; 4]>::new();
 	let mut state = WrapState::new();
-	let mut line_start = 0usize;
 
-	for i in 0..=text.len() {
-		if i == text.len() || text[i] == b'\n' as u16 {
-			let line = &text[line_start..i];
-			let mut line_with_prefix: Vec<u16> = Vec::new();
-			if !result.is_empty() {
-				write_active_codes(&state, &mut line_with_prefix);
-			}
-			line_with_prefix.extend_from_slice(line);
+	for line in text.split(|&u| u == b'\n' as u16) {
+		let (_, exceeded) = visible_width_u16_up_to(line, width, tab_width);
+		let mut prefixed = Vec::new();
+		write_active_codes(&state, &mut prefixed);
+		update_state_from_text(line, &mut state);
 
-			let wrapped = wrap_single_line(&line_with_prefix, width, tab_width);
-			result.extend(wrapped);
-			update_state_from_text(line, &mut state);
-			line_start = i + 1;
+		if !exceeded {
+			let close_len = if state.hyperlink.is_some() {
+				OSC8_CLOSE.len()
+			} else {
+				0
+			};
+			prefixed.reserve_exact(line.len() + close_len);
+			prefixed.extend_from_slice(line);
+			write_hyperlink_close(&state, &mut prefixed);
+			result.push(prefixed);
+			continue;
 		}
-	}
 
-	if result.is_empty() {
-		result.push(Vec::new());
+		let input = if prefixed.is_empty() {
+			line
+		} else {
+			prefixed.extend_from_slice(line);
+			&prefixed
+		};
+		result.extend(wrap_overflowing_line(input, width, tab_width));
 	}
 
 	result
@@ -2361,6 +2317,33 @@ mod tests {
 			.iter()
 			.map(|line| String::from_utf16_lossy(line))
 			.collect()
+	}
+
+	#[test]
+	fn test_wrap_text_with_ansi_counts_tabs_controls_and_deferred_osc66() {
+		assert_eq!(wrap("a \tb\x01 c", 4), ["a", "\tb\x01", "c"]);
+		assert_eq!(wrap("ab \x1b]66;s=2;界\x07x z", 5), ["ab", "\x1b]66;s=2;界\x07x", "z"]);
+		// At end of input the pending sequence belongs to the space token,
+		// but its visible payload prevents that token from being discarded.
+		assert_eq!(wrap("ab \x1b]66;w=2;X\x07", 3), ["ab", " \x1b]66;w=2;X\x07"]);
+	}
+
+	#[test]
+	fn test_wrap_text_with_ansi_carries_links_across_empty_and_wrapped_lines() {
+		assert_eq!(wrap("\x1b]8;;u\x07a\n\nbc d\x1b]8;;\x07\nz", 2), [
+			"\x1b]8;;u\x07a\x1b]8;;\x07",
+			"\x1b]8;;u\x07\x1b]8;;\x07",
+			"\x1b]8;;u\x07bc\x1b]8;;\x07",
+			"\x1b]8;;u\x07d\x1b]8;;\x07",
+			"z",
+		]);
+	}
+
+	#[test]
+	fn test_wrap_text_with_ansi_preserves_unpaired_surrogates_and_combining_marks() {
+		let data = [0xd800, b' ' as u16, b'a' as u16, 0x0301, 0xdc00];
+		let rows = wrap_text_with_ansi_impl(&data, 2, DEFAULT_TAB_WIDTH);
+		assert_eq!(rows.as_slice(), &[data[..1].to_vec(), data[2..].to_vec()]);
 	}
 
 	#[test]

@@ -81,26 +81,31 @@ pub fn apply(
 		// Read without creating the progress: an empty list needs none.
 		let done = scratch(vp).io.as_ref().map_or(0, |io| io.redir.done);
 		// Past the list: the zsh duplicates of a several-word target.
-		let (r, copy) = if let Some(r) = redirs.get(done) {
+		let (r, extra) = if let Some(r) = redirs.get(done) {
 			(r, None)
 		} else {
 			let more = scratch(vp)
 				.io
-				.as_ref()
-				.and_then(|io| io.zsh.as_ref())
-				.and_then(|z| z.more.get(done - redirs.len()));
+				.as_mut()
+				.and_then(|io| io.zsh.as_mut())
+				.and_then(|z| z.more.get_mut(done - redirs.len()));
 			match more {
-				Some((i, t)) => (&redirs[*i as usize], Some(t.clone())),
+				Some((i, t)) => (&redirs[*i as usize], Some(std::mem::take(t))),
 				None => return Ok(()),
 			}
 		};
 		if multios && done == 0 && io(vp).zsh.as_ref().is_none_or(|z| z.multio.is_empty()) {
 			seed_pipeline(vp, unit);
 		}
-		let target = if let Some(t) = io(vp).redir.target.clone().or(copy) {
+		// Keep the expansion in scratch only when an open or probe must resume.
+		let mut target = if let Some(t) = io(vp).redir.target.take().or(extra) {
 			t
-		} else if zsh {
-			let mut words = zsh_target(k, vp, cx, unit, r, multios, line)?;
+		} else if zsh
+			&& multios
+			&& r.op != RedirKind::HereString
+			&& let RedirTargetIr::Word(w) = r.target
+		{
+			let mut words = zsh_target(k, vp, cx, unit, w, r.op, line)?;
 			if words.len() > 1 {
 				// Several words: one redirection each, after the list.
 				let at = u32::try_from(done).unwrap_or(u32::MAX);
@@ -113,23 +118,19 @@ pub fn apply(
 				scratch(vp).logs[Slot::Redirs as usize].clear();
 				continue;
 			}
-			let t = words.pop().unwrap_or_default();
-			io(vp).redir.target = Some(t.clone());
-			t
+			words.pop().unwrap_or_default()
 		} else {
-			let t = target_text(k, vp, cx, unit, r, line)?;
-			io(vp).redir.target = Some(t.clone());
-			t
+			target_text(k, vp, cx, unit, r, line)?
 		};
 		let before = io(vp).saved.len();
-		if zsh {
-			zsh_install(k, vp, cx, r, &target, line, multios)?;
+		let installed = if zsh {
+			zsh_install(k, vp, cx, r, &mut target, line, multios)
 		} else if k
 			.deferrals
 			.iter()
 			.any(|d| d.vproc == vp.vpid && d.phase == DeferPhase::Collect)
 		{
-			collect(k, vp, cx, r, &target, line)?;
+			collect(k, vp, cx, r, &target, line)
 		} else {
 			// A FIFO the job's process will open itself is decided before any
 			// open starts: an in-flight open that is dropped wakes its helper by
@@ -138,21 +139,25 @@ pub fn apply(
 			if !k.bangs.is_empty() && waits_on_fifo(cx, vp, r, &target) {
 				let path = absolute(&vp.cwd, &target);
 				if deferrable(k, vp, cx, &redirs[done..], &path) {
+					io(vp).redir.target = Some(target);
 					start_deferral(vp, k);
 					return Ok(());
 				}
 			}
-			match install(k, vp, cx, unit, r, &target, line) {
-				Err(Halt::Flow(Flow::Block(WaitKey::Fs { op: FsOp::Open, path })))
-					if !k.bangs.is_empty() =>
+			install(k, vp, cx, unit, r, &mut target, line)
+		};
+		if let Err(halt) = installed {
+			if let Halt::Flow(flow) = &halt {
+				io(vp).redir.target = Some(target);
+				if !zsh
+					&& !k.bangs.is_empty()
+					&& let Flow::Block(WaitKey::Fs { op: FsOp::Open, path }) = flow
+					&& defer(k, vp, cx, &redirs[done..], path)
 				{
-					if defer(k, vp, cx, &redirs[done..], &path) {
-						return Ok(());
-					}
-					return Err(Halt::Flow(Flow::Block(WaitKey::Fs { op: FsOp::Open, path })));
-				},
-				res => res?,
+					return Ok(());
+				}
 			}
+			return Err(halt);
 		}
 		if let RedirFdIr::Var(name) = &r.fd
 			&& !state::option(&mut k.root, cx.store, vp, OptId::VarredirClose).unwrap_or(false)
@@ -170,16 +175,14 @@ pub fn apply(
 			}
 		}
 		let sc = scratch(vp);
-		let progress = &mut sc.io().redir;
-		progress.done += 1;
-		progress.target = None;
+		sc.io().redir.done += 1;
 		sc.logs[Slot::Redirs as usize].clear();
 		if k.mask.contains(crate::bash::event::EventKind::Redirect) {
 			let fd = match r.fd {
 				RedirFdIr::Num(n) => n as i32,
 				_ => default_fd(r.op),
 			};
-			let info = RedirInfo { fd, op: r.op, target: target.clone() };
+			let info = RedirInfo { fd, op: r.op, target };
 			k.emit_op(cx, vp, unit.words.get(word_of(r)).map_or(0, |w| w.node), EventData::Redirect {
 				redir: &info,
 			});
@@ -256,17 +259,22 @@ fn target_text(
 					return Err(Halt::Failed);
 				},
 			};
-			let w = tunit.words.last().cloned().unwrap_or_default();
-			expanding(k, vp, cx, Slot::Redirs, true, line, |ex| ex.scalar(&tunit, &w))
-				.map_err(Halt::Flow)
+			expanding(k, vp, cx, Slot::Redirs, true, line, |ex| match tunit.words.last() {
+				Some(word) => ex.scalar(&tunit, word),
+				None => Ok(BString::default()),
+			})
+			.map_err(Halt::Flow)
 		},
 		RedirTargetIr::Word(w) => {
 			let word = &unit.words[*w as usize];
-			if r.op == RedirKind::HereString {
+			// Without multios, zsh also expands file targets as single strings.
+			if r.op == RedirKind::HereString || unit.mode.dialect() == Dialect::Zsh {
 				let mut s =
 					expanding(k, vp, cx, Slot::Redirs, word.parks, line, |ex| ex.scalar(unit, word))
 						.map_err(Halt::Flow)?;
-				s.push(b'\n');
+				if r.op == RedirKind::HereString {
+					s.push(b'\n');
+				}
 				Ok(s)
 			} else {
 				// Files and dup targets: no field or several is
@@ -300,34 +308,20 @@ fn target_text(
 	}
 }
 
-/// zsh `xpandredir`: the words the target of zsh redirection `r` names.
-/// With `multios` the word takes the full expansion and filename
-/// generation (several words make one redirection each; none is the empty
-/// name; `<&` needs exactly one: `file number expected`); without it the
-/// word expands to one string (`PREFORK_SINGLE`), not globbed.
-/// Here-documents and here-strings are [`target_text`]'s.
+/// zsh `xpandredir` with `multios`: full expansion and filename generation
+/// (several words make one redirection each; none is the empty name;
+/// `<&` needs exactly one: `file number expected`).
 #[inline(never)]
 fn zsh_target(
 	k: &mut Kernel,
 	vp: &mut Vproc,
 	cx: &mut Cx<'_>,
 	unit: &Arc<Unit>,
-	r: &RedirIr,
-	multios: bool,
+	w: u32,
+	op: RedirKind,
 	line: u32,
 ) -> Result<Vec<BString>, Halt> {
-	let RedirTargetIr::Word(w) = r.target else {
-		return target_text(k, vp, cx, unit, r, line).map(|t| vec![t]);
-	};
-	if r.op == RedirKind::HereString {
-		return target_text(k, vp, cx, unit, r, line).map(|t| vec![t]);
-	}
 	let word = &unit.words[w as usize];
-	if !multios {
-		return expanding(k, vp, cx, Slot::Redirs, word.parks, line, |ex| ex.scalar(unit, word))
-			.map(|t| vec![t])
-			.map_err(Halt::Flow);
-	}
 	let (mut fields, globs) = expanding(k, vp, cx, Slot::Redirs, word.parks, line, |ex| {
 		let mut out = Vec::new();
 		let mut globs = Vec::new();
@@ -338,7 +332,7 @@ fn zsh_target(
 	if !globs.is_empty() {
 		super::zsh::zglob::expand_globs(k, vp, cx, &mut fields, &globs, line).map_err(Halt::Flow)?;
 	}
-	if r.op == RedirKind::DupIn && fields.len() != 1 {
+	if op == RedirKind::DupIn && fields.len() != 1 {
 		return Err(fail(k, vp, cx, line, zsh_msg("file number expected".into())));
 	}
 	Ok(fields)
@@ -441,19 +435,29 @@ fn var_fd(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, name: &[u8]) -> Optio
 	std::str::from_utf8(&text).ok()?.trim().parse().ok()
 }
 
+/// The fd takes the expanded bytes unless a redirect event also needs them.
+fn document(k: &Kernel, target: &mut BString) -> FdRef {
+	let data = if k.mask.contains(crate::bash::event::EventKind::Redirect) {
+		target.clone()
+	} else {
+		std::mem::take(target)
+	};
+	FdRef::mem(MemBuf::new(data.into()))
+}
+
 fn install(
 	k: &mut Kernel,
 	vp: &mut Vproc,
 	cx: &mut Cx<'_>,
 	unit: &Arc<Unit>,
 	r: &RedirIr,
-	target: &BString,
+	target: &mut BString,
 	line: u32,
 ) -> Result<(), Halt> {
 	match r.op {
 		RedirKind::HereDoc | RedirKind::HereString => {
 			let fd = target_fd(k, vp, cx, r, false, line).map_err(|d| fail(k, vp, cx, line, d))?;
-			let h = FdRef::mem(MemBuf::new(target.to_vec()));
+			let h = document(k, target);
 			set_fd(vp, fd, Some(h));
 			Ok(())
 		},
@@ -1066,7 +1070,7 @@ fn zsh_install(
 	vp: &mut Vproc,
 	cx: &mut Cx<'_>,
 	r: &RedirIr,
-	target: &BString,
+	target: &mut BString,
 	line: u32,
 	multios: bool,
 ) -> Result<(), Halt> {
@@ -1077,7 +1081,7 @@ fn zsh_install(
 	match r.op {
 		RedirKind::HereDoc | RedirKind::HereString => {
 			let fd = zsh_target_fd(k, vp, cx, r).map_err(|d| fail(k, vp, cx, line, d))?;
-			let h = FdRef::mem(MemBuf::new(target.to_vec()));
+			let h = document(k, target);
 			if let RedirFdIr::Var(name) = &r.fd {
 				set_fd(vp, fd, Some(h));
 				return assign_fd_var(k, vp, cx, name, fd, line).map_err(|d| fail(k, vp, cx, line, d));

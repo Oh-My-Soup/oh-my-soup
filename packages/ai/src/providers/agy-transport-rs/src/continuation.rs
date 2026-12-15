@@ -22,7 +22,8 @@ use crate::{
 
 pub const MAX_CONTINUATIONS: usize = 32;
 pub const MAX_CHECKPOINT_RETRIES: usize = 3;
-const FINAL_MAX_TOKENS: &[u8] = br#"{"response":{"candidates":[{"finishReason":"MAX_TOKENS"}]}}"#;
+const FINAL_MAX_TOKENS: &[u8] =
+	b"data: {\"response\":{\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}]}}\n\n";
 
 #[derive(Default, Debug)]
 pub struct ContinuationState {
@@ -42,8 +43,8 @@ pub struct ContinuationState {
 	initial_details: Map<String, Value>,
 }
 
-pub struct Observed<'a> {
-	pub data:           Cow<'a, [u8]>,
+pub struct Observed {
+	pub frame:          Bytes,
 	pub upstream_error: bool,
 }
 
@@ -101,20 +102,20 @@ impl ContinuationState {
 			&& matches!(self.finish.as_str(), "CONTINUATION" | "MAX_TOKENS")
 	}
 
-	pub fn observe<'a>(&mut self, data: &'a [u8]) -> Result<Observed<'a>> {
+	pub fn observe(&mut self, data: &[u8]) -> Result<Observed> {
 		let mut event: Value = serde_json::from_slice(data)?;
 		if event.is_null() {
-			return Ok(Observed { data: Cow::Borrowed(data), upstream_error: false });
+			return Ok(Observed { frame: raw_frame(data), upstream_error: false });
 		}
 		let event_map = object(&mut event)?;
 		if event_map.get("error").is_some_and(|value| !value.is_null()) {
-			return Ok(Observed { data: Cow::Borrowed(data), upstream_error: true });
+			return Ok(Observed { frame: raw_frame(data), upstream_error: true });
 		}
 		let Some(response) = event_map
 			.get_mut("response")
 			.filter(|value| !value.is_null())
 		else {
-			return Ok(Observed { data: Cow::Borrowed(data), upstream_error: false });
+			return Ok(Observed { frame: raw_frame(data), upstream_error: false });
 		};
 		let response = object(response)?;
 		if let Some(usage) = response
@@ -232,10 +233,7 @@ impl ContinuationState {
 				}
 			}
 		}
-		Ok(Observed {
-			data:           Cow::Owned(serde_json::to_vec(&event)?),
-			upstream_error: false,
-		})
+		Ok(Observed { frame: json_frame(&event, data.len())?, upstream_error: false })
 	}
 
 	pub fn finish_leg(&mut self, interrupted: bool) -> Result<NextLeg> {
@@ -411,17 +409,26 @@ fn fresh_request_with(
 
 pub type EventSender = mpsc::Sender<io::Result<Bytes>>;
 
-pub async fn write_event(sender: &EventSender, event: &[u8]) -> Result<()> {
+fn raw_frame(event: &[u8]) -> Bytes {
 	let mut bytes = Vec::with_capacity(event.len() + 8);
 	bytes.extend_from_slice(b"data: ");
 	bytes.extend_from_slice(event);
 	bytes.extend_from_slice(b"\n\n");
-	sender
-		.send(Ok(bytes.into()))
-		.await
-		.map_err(|_| -> crate::Error {
-			io::Error::new(io::ErrorKind::BrokenPipe, "local bridge disconnected").into()
-		})
+	bytes.into()
+}
+
+fn json_frame(event: &impl Serialize, size_hint: usize) -> Result<Bytes> {
+	let mut bytes = Vec::with_capacity(size_hint + 8);
+	bytes.extend_from_slice(b"data: ");
+	serde_json::to_writer(&mut bytes, event)?;
+	bytes.extend_from_slice(b"\n\n");
+	Ok(bytes.into())
+}
+
+async fn write_event(sender: &EventSender, frame: Bytes) -> Result<()> {
+	sender.send(Ok(frame)).await.map_err(|_| -> crate::Error {
+		io::Error::new(io::ErrorKind::BrokenPipe, "local bridge disconnected").into()
+	})
 }
 
 #[derive(Default, Serialize)]
@@ -441,7 +448,8 @@ pub async fn write_error(sender: &EventSender, error: CcpaError) -> Result<()> {
 	struct Envelope {
 		error: CcpaError,
 	}
-	write_event(sender, &serde_json::to_vec(&Envelope { error })?).await
+	let size_hint = error.message.len() + error.status.len() + 64;
+	write_event(sender, json_frame(&Envelope { error }, size_hint)?).await
 }
 
 async fn write_http_error(sender: &EventSender, response: UpstreamResponse) -> Result<()> {
@@ -491,13 +499,14 @@ pub async fn stream_ccpa(
 	request: &OutboundRequest,
 	response: UpstreamResponse,
 	original: &[u8],
+	max_output: i64,
 	codec: &CcpaSerializer,
 	sender: &EventSender,
 ) -> Result<()> {
 	tokio::select! {
 		 biased;
 		 _ = sender.closed() => Ok(()),
-		 result = stream_inner(transport, request, response, original, codec, sender) => result,
+		 result = stream_inner(transport, request, response, original, max_output, codec, sender) => result,
 	}
 }
 
@@ -506,15 +515,11 @@ async fn stream_inner(
 	request: &OutboundRequest,
 	mut response: UpstreamResponse,
 	original: &[u8],
+	max_output: i64,
 	codec: &CcpaSerializer,
 	sender: &EventSender,
 ) -> Result<()> {
-	let envelope: Value = serde_json::from_slice(original)?;
-	let mut state = ContinuationState::new(
-		envelope["request"]["generationConfig"]["maxOutputTokens"]
-			.as_i64()
-			.unwrap_or(0),
-	);
+	let mut state = ContinuationState::new(max_output);
 	loop {
 		let mut read_error = None;
 		match response.decoded_body().await {
@@ -525,7 +530,7 @@ async fn stream_inner(
 					match events.next().await {
 						Ok(Some(event)) => {
 							let observed = state.observe(event)?;
-							write_event(sender, &observed.data).await?;
+							write_event(sender, observed.frame).await?;
 							if observed.upstream_error {
 								return Ok(());
 							}
@@ -552,7 +557,9 @@ async fn stream_inner(
 		};
 		match decision {
 			NextLeg::Complete => return Ok(()),
-			NextLeg::FinalMaxTokens => return write_event(sender, FINAL_MAX_TOKENS).await,
+			NextLeg::FinalMaxTokens => {
+				return write_event(sender, Bytes::from_static(FINAL_MAX_TOKENS)).await;
+			},
 			NextLeg::Continue => {},
 			NextLeg::Retry { attempt } => {
 				tokio::time::sleep(retry_delay(attempt)?).await;
@@ -589,7 +596,35 @@ mod tests {
 	const FIRST: &[u8] = br#"{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"A"}]},"finishReason":"CONTINUATION","continuationToken":"Y2hlY2twb2ludC0x"}],"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":20,"thoughtsTokenCount":2,"candidatesTokenCount":10,"totalTokenCount":112}}}"#;
 	const LAST: &[u8] = br#"{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"B"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":110,"cachedContentTokenCount":25,"thoughtsTokenCount":1,"candidatesTokenCount":5,"totalTokenCount":116}}}"#;
 	fn observed(state: &mut ContinuationState, bytes: &[u8]) -> Value {
-		serde_json::from_slice(&state.observe(bytes).unwrap().data).unwrap()
+		let frame = state.observe(bytes).unwrap().frame;
+		let data = frame
+			.strip_prefix(b"data: ")
+			.unwrap()
+			.strip_suffix(b"\n\n")
+			.unwrap();
+		serde_json::from_slice(data).unwrap()
+	}
+
+	#[test]
+	fn stream_limit_matches_canonical_protobuf_json() {
+		let codec = CcpaSerializer::new().unwrap();
+		for input in [
+			ORIGINAL,
+			b"{}",
+			br#"{"request":{"generationConfig":{}}}"#,
+			br#"{"request":{"generation_config":{"max_output_tokens":"12e1"}}}"#,
+			br#"{"request":{"generationConfig":{"maxOutputTokens":-1}}}"#,
+		] {
+			let (body, limit) = codec.marshal_stream(input).unwrap();
+			assert_eq!(body, codec.marshal(input).unwrap());
+			let envelope: Value = serde_json::from_slice(&body).unwrap();
+			assert_eq!(
+				limit,
+				envelope["request"]["generationConfig"]["maxOutputTokens"]
+					.as_i64()
+					.unwrap_or(0)
+			);
+		}
 	}
 
 	#[test]
@@ -675,7 +710,7 @@ mod tests {
 			br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota exhausted"}}"#;
 		let result = ContinuationState::new(0).observe(error).unwrap();
 		assert!(result.upstream_error);
-		assert_eq!(&*result.data, error);
+		assert_eq!(result.frame.as_ref(), [b"data: ".as_slice(), error, b"\n\n"].concat());
 	}
 
 	#[test]
@@ -782,6 +817,6 @@ mod tests {
 	async fn disconnected_consumers_are_not_silently_accepted() {
 		let (sender, receiver) = mpsc::channel(1);
 		drop(receiver);
-		assert!(write_event(&sender, FIRST).await.is_err());
+		assert!(write_event(&sender, raw_frame(FIRST)).await.is_err());
 	}
 }

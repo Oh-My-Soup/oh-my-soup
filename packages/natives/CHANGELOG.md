@@ -12,6 +12,9 @@
 - Sped up multiline grep when many matches fall on the same long line.
 - Sped up shell loops that use `continue` or check array lengths and reduced copying during command expansion, output minimization and Windows text decoding.
 - Local native builds favor faster incremental rebuilds and can discover the Windows SDK from a regular terminal.
+- Reduced memory use when applying multi-hunk edits, comparing large documents, and searching virtual files or paged syntax matches.
+- Sped up repeated shell substitutions, here-documents, `sed` replacements, `jq` captures, and ANSI text wrapping.
+- Reduced copying in live audio, SmolLM2 prediction, repository status and diff calculations.
 
 ## [18.20.3] - 2026-11-16
 

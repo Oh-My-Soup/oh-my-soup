@@ -17,7 +17,7 @@ use super::{
 	CallOutcome, Cx, Kernel, ToolCall, assign_scope,
 	builtins::{self, Chunk, Control, Ctx, Lhs, Need},
 	exec::{self, Flow, expanding, line_of},
-	expand::{CompoundElem, Expander, Stop, compound_text},
+	expand::{CompoundElem, Expander, Stop, compound_text, fixed_text},
 	probe::{self, Search, absolute, candidates},
 	proc::{
 		AssignValue, Awaited, BangStage, DeferPhase, ExecAs, ExecState, Frame, FrameKind, JobState,
@@ -52,7 +52,7 @@ impl ExecState {
 			tag,
 			t0,
 			argv: Vec::new(),
-			expanded: false,
+			next_word: 0,
 			compound: Vec::new(),
 			globs: Vec::new(),
 			assigns: Vec::new(),
@@ -83,7 +83,7 @@ impl ExecState {
 			tag: old_tag,
 			t0: old_t0,
 			argv,
-			expanded,
+			next_word,
 			compound,
 			globs,
 			assigns,
@@ -109,7 +109,7 @@ impl ExecState {
 		*old_tag = tag;
 		*old_t0 = t0;
 		argv.clear();
-		*expanded = false;
+		*next_word = 0;
 		compound.clear();
 		globs.clear();
 		assigns.clear();
@@ -159,10 +159,30 @@ fn pool_words(pool: &mut Vec<BString>, words: &mut Vec<BString>) {
 		if pool.len() >= WORD_POOL {
 			break;
 		}
-		if w.capacity() <= WORD_POOL_BYTES {
+		if w.capacity() > 0 && w.capacity() <= WORD_POOL_BYTES {
 			w.clear();
 			pool.push(w);
 		}
+	}
+}
+
+fn next_tag(k: &mut Kernel, vp: &Vproc) -> CmdTag {
+	let tag =
+		CmdTag { run: vp.runs.front().map_or(RunId(0), |r| r.id), vpid: vp.vpid, seq: k.next_cmd };
+	k.next_cmd += 1;
+	tag
+}
+
+/// Both immediate and staged commands fill the same reusable argument
+/// vectors. A fallback can hand the whole state to the stages unchanged.
+fn take_exec(sc: &mut Scratch, tag: CmdTag, t0: u64) -> Box<ExecState> {
+	match sc.spare_exec.take() {
+		Some(mut e) => {
+			pool_words(&mut sc.spare_words, &mut e.argv);
+			e.reset(tag, t0);
+			e
+		},
+		None => Box::new(ExecState::new(tag, t0)),
 	}
 }
 
@@ -218,22 +238,9 @@ pub fn exec(
 		// `CmdEnd`'s reading when only control flow ran since
 		// (`Kernel::stamp`), and its reading starts the `CmdEnd` duration.
 		let t0 = if on { k.stamp(cx) } else { 0 };
-		let tag = CmdTag {
-			run:  vp.runs.front().map_or(RunId(0), |r| r.id),
-			vpid: vp.vpid,
-			seq:  k.next_cmd,
-		};
-		k.next_cmd += 1;
+		let tag = next_tag(k, vp);
 		let sc = scratch(vp);
-		let state = match sc.spare_exec.take() {
-			Some(mut e) => {
-				pool_words(&mut sc.spare_words, &mut e.argv);
-				e.reset(tag, t0);
-				e
-			},
-			None => Box::new(ExecState::new(tag, t0)),
-		};
-		sc.exec = Some(state);
+		sc.exec = Some(take_exec(sc, tag, t0));
 		if on {
 			let data = EventData::CmdStart { node_kind: NodeKind::Simple };
 			k.emit_op_at(cx, vp, op.node, data, t0);
@@ -521,13 +528,7 @@ fn plain_statement(
 			return None;
 		}
 	}
-	let mut name = BString::default();
-	for p in &first.parts {
-		match p {
-			Part::Lit(b) | Part::Quoted(b) => name.extend_from_slice(b),
-			_ => return None,
-		}
-	}
+	let name = fixed_text(first);
 	if names_path(k, &name)
 		|| xtrace::on(k, cx, vp)
 		|| state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Posix).unwrap_or(true)
@@ -555,40 +556,42 @@ fn plain_statement(
 		},
 		_ => None,
 	};
-	k.next_cmd += 1;
-	let mut argv = Vec::with_capacity(words.len());
-	let mut arrayref = Vec::new();
-	let mut globs = Vec::new();
+	let tag = next_tag(k, vp);
+	let mut sc = exec::take_scratch(vp);
+	let mut e = take_exec(&mut sc, tag, 0);
+	e.argv.reserve_exact(words.len());
 	let expanded = {
 		// Nothing in the words can park, so they need no replay log.
 		let mut log = Vec::new();
 		let mut ex = Expander::new(k, cx, vp, &mut log, false, line);
-		words.iter().try_for_each(|&w| {
+		ex.pool = std::mem::take(&mut sc.spare_words);
+		let res = words.iter().try_for_each(|&w| {
 			let word = &unit.words[w as usize];
-			let before = argv.len();
-			ex.fields_glob(unit, word, &mut argv, &mut globs)?;
-			if argv.len() == before + 1 && is_arrayref(word) {
-				arrayref.push(before as u32);
+			let before = e.argv.len();
+			ex.fields_glob(unit, word, &mut e.argv, &mut e.globs)?;
+			if e.argv.len() == before + 1 && is_arrayref(word) {
+				e.arrayref.push(before as u32);
 			}
 			Ok(())
-		})
+		});
+		sc.spare_words = ex.pool;
+		res
 	};
 	if let Err(stop) = expanded {
+		vp.frames.last_mut().expect("frame").scratch = Some(sc);
 		return Some(exec::stop_flow(k, vp, cx, line, stop));
 	}
+	e.next_word = words.len() as u32;
 	// Fields to pathname-expand (directory walks, which may wait), a
 	// function or an external: the stages go on from the expanded words.
 	let id = match id {
-		Some(id) if globs.is_empty() => id,
+		Some(id) if e.globs.is_empty() => id,
 		_ => {
-			let mut sc = exec::take_scratch(vp);
-			let mut e = seeded_exec(k, vp, &mut sc, argv, arrayref);
-			e.stage = if globs.is_empty() {
+			e.stage = if e.globs.is_empty() {
 				Stage::Lookup
 			} else {
 				Stage::Expand
 			};
-			e.globs = globs;
 			sc.exec = Some(e);
 			vp.frames.last_mut().expect("frame").scratch = Some(sc);
 			return Some(exec(k, vp, cx, unit, op, line));
@@ -600,9 +603,10 @@ fn plain_statement(
 	state::push_scope(&mut k.root, cx.store, vp, scope);
 	let (res, chunks) = {
 		let mut ctx = Ctx::new(k, cx, vp, &[], line, id.into());
-		ctx.arrayref.clone_from(&arrayref);
-		let r = builtins::run(id, &mut ctx, &argv);
-		(r, std::mem::take(&mut ctx.chunks))
+		ctx.arrayref = std::mem::take(&mut e.arrayref);
+		let r = builtins::run(id, &mut ctx, &e.argv);
+		e.arrayref = ctx.arrayref;
+		(r, ctx.chunks)
 	};
 	let written = match &res {
 		Ok(outcome) if matches!(outcome.control, Control::None) => write_now(k, vp, &chunks),
@@ -613,14 +617,21 @@ fn plain_statement(
 		vp.status = outcome.status;
 		vp.pipestatus.clear();
 		vp.pipestatus.push(outcome.status);
+		pool_words(&mut sc.spare_words, &mut e.argv);
+		if e.argv.capacity() > WORD_POOL {
+			e.argv = Vec::new();
+		}
+		if e.arrayref.capacity() > WORD_POOL {
+			e.arrayref = Vec::new();
+		}
+		sc.spare_exec = Some(e);
+		vp.frames.last_mut().expect("frame").scratch = Some(sc);
 		return Some(Flow::Next);
 	}
 	// The stages take over from the expanded words: a builtin that needs
 	// input runs again with its answers (as it does after each answer); one
 	// that finished leaves its state as the stages would, less the output
 	// already written.
-	let mut sc = exec::take_scratch(vp);
-	let mut e = seeded_exec(k, vp, &mut sc, argv, arrayref);
 	e.scoped = true;
 	e.target = Some(Target::Intrinsic(id));
 	e.stage = Stage::Dispatch;
@@ -641,31 +652,6 @@ fn plain_statement(
 		Err(_) => vp.frames.last_mut().expect("frame").scratch = Some(sc),
 	}
 	Some(exec(k, vp, cx, unit, op, line))
-}
-
-/// The exec state of a command whose words a fast path expanded
-/// ([`plain_statement`]), for the stages to go on from.
-fn seeded_exec(
-	k: &Kernel,
-	vp: &Vproc,
-	sc: &mut Scratch,
-	argv: Vec<BString>,
-	arrayref: Vec<u32>,
-) -> Box<ExecState> {
-	let tag = CmdTag {
-		run:  vp.runs.front().map_or(RunId(0), |r| r.id),
-		vpid: vp.vpid,
-		seq:  k.next_cmd - 1,
-	};
-	let mut e = sc
-		.spare_exec
-		.take()
-		.unwrap_or_else(|| Box::new(ExecState::new(tag, 0)));
-	e.reset(tag, 0);
-	e.argv = argv;
-	e.arrayref = arrayref;
-	e.expanded = true;
-	e
 }
 
 /// Write a fast-path builtin's output now. `Err((n, off))`: the first `n`
@@ -728,44 +714,55 @@ fn expand(
 	line: u32,
 ) -> Option<Flow> {
 	let cmd = &unit.cmds[op.a as usize];
-	if !st(vp).expanded && unit.lists[cmd.words as usize].is_empty() {
-		st(vp).expanded = true;
-	}
-	if !st(vp).expanded {
-		let words = &unit.lists[cmd.words as usize];
-		let record = words.iter().any(|&w| unit.words[w as usize].parks);
-		// Expand into the state's (recycled) vectors; a replay starts over.
+	let words = &unit.lists[cmd.words as usize];
+	let start = st(vp).next_word as usize;
+	if start < words.len() {
+		let zsh = unit.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+		// Only recorded Bash commands advance `next_word` partway. zsh
+		// rewinds writes across the whole pass, and a declaration's pending
+		// compound elements must survive until their glob walks finish.
+		let record = start != 0 || words.iter().any(|&w| unit.words[w as usize].parks);
+		let checkpoint = !zsh
+			&& record
+			&& (start != 0
+				|| !words.iter().any(|&w| {
+					let word = &unit.words[w as usize];
+					word.kind == ir::WordKind::DeclArg
+						&& matches!(word.parts.last(), Some(Part::Compound(_)))
+				}));
+		let fi = vp.frames.len() - 1;
 		let s = st(vp);
+		let mut next_word = start;
+		let mut sub_status = s.sub_status;
 		let mut argv = std::mem::take(&mut s.argv);
 		let mut compound = std::mem::take(&mut s.compound);
 		let mut globs = std::mem::take(&mut s.globs);
-		// The fields reuse the buffers of earlier words (no allocation per
-		// word in steady state).
+		let mut keywords = std::mem::take(&mut s.keywords);
+		let mut arrayref = std::mem::take(&mut s.arrayref);
 		let mut pool = std::mem::take(&mut scratch(vp).spare_words);
-		pool_words(&mut pool, &mut argv);
 		// One slot per word (a recycled vector has them already): a first
 		// push would reserve four, 72 bytes of slack in every parked
 		// one-word command (idle vproc ≤ 2 KiB). Splitting grows it.
-		argv.reserve_exact(words.len());
-		compound.clear();
-		globs.clear();
+		if start == 0 {
+			argv.reserve_exact(words.len());
+		}
 		let mut decls: Vec<DeclArg> = Vec::new();
 		// `set -k`: assignment-like words anywhere on the line are
 		// assignments, expanded after the prefix ones.
 		let keyword = state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Keyword)
 			.unwrap_or(false);
-		let mut keywords = std::mem::take(&mut st(vp).keywords);
-		keywords.clear();
-		let mut arrayref = std::mem::take(&mut st(vp).arrayref);
-		arrayref.clear();
-		let zsh = unit.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 		let res = expanding(k, vp, cx, Slot::Words, record, line, |ex| {
-			keywords.clear();
-			arrayref.clear();
+			if start != 0
+				&& let Some(status) = sub_status
+			{
+				// Replaying the preceding substitution used to set both.
+				ex.sub_status = Some(status);
+				ex.vp.status = status;
+			}
 			ex.pool = std::mem::take(&mut pool);
 			// zsh `KSH_TYPESET`, read at the first argument that needs it.
 			let mut ksh_typeset = None;
-			for &w in words {
+			for (i, &w) in words.iter().enumerate().skip(start) {
 				let word = &unit.words[w as usize];
 				if zsh && zsh_magic_word(ex, unit, word, &mut argv, &mut globs, &mut ksh_typeset)? {
 					continue;
@@ -785,7 +782,22 @@ fn expand(
 					continue;
 				}
 				let before = argv.len();
-				ex.fields_glob(unit, word, &mut argv, &mut globs)?;
+				let patterns = globs.len();
+				let cursor = ex.cursor;
+				let status = ex.sub_status;
+				if let Err(stop) = ex.fields_glob(unit, word, &mut argv, &mut globs) {
+					if checkpoint {
+						// Splitting or brace alternatives may have emitted fields
+						// before this word parked. Replay just this word, with its
+						// original atoms now starting at cursor zero.
+						argv.truncate(before);
+						globs.truncate(patterns);
+						ex.log.drain(..cursor);
+						next_word = i;
+						sub_status = status;
+					}
+					return Err(stop);
+				}
 				if argv.len() == before + 1 && is_arrayref(word) {
 					arrayref.push(before as u32);
 				}
@@ -798,6 +810,22 @@ fn expand(
 		});
 		if let Err(flow) = res {
 			// A `${ ;}` may have pushed its frame: the state is not on top.
+			if checkpoint {
+				let s = vp.frames[fi]
+					.scratch
+					.as_mut()
+					.expect("expansion scratch")
+					.exec
+					.as_mut()
+					.expect("exec");
+				s.next_word = next_word as u32;
+				s.sub_status = sub_status;
+				s.argv = argv;
+				s.compound = compound;
+				s.globs = globs;
+				s.keywords = keywords;
+				s.arrayref = arrayref;
+			}
 			return Some(flow);
 		}
 		for DeclArg { at, prefix, mut elems, globs: elem_globs } in decls {
@@ -819,6 +847,7 @@ fn expand(
 			text.extend_from_slice(&compound_text(&elems));
 			argv[at as usize] = text;
 		}
+		scratch(vp).logs[Slot::Words as usize].clear();
 		scratch(vp).spare_words = pool;
 		let s = st(vp);
 		s.argv = argv;
@@ -826,7 +855,7 @@ fn expand(
 		s.globs = globs;
 		s.keywords = keywords;
 		s.arrayref = arrayref;
-		s.expanded = true;
+		s.next_word = words.len() as u32;
 	}
 	if !st(vp).globs.is_empty() {
 		// Directory walks: `CmdExpanded` reads the clock after them.
@@ -5259,7 +5288,38 @@ fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreEr
 #[cfg(test)]
 mod tests {
 	use super::{fpath_dirs, looks_binary};
-	use crate::bash::ids::Platform;
+	use crate::{
+		bash::{EventMask, Script, ids::Platform},
+		testkit::{FakeHost, Fault, MemFs, Rig, fault::skeleton_init, run_script},
+	};
+
+	#[test]
+	fn parked_words_keep_completed_fields_and_replay_only_the_unfinished_word() {
+		let fs = MemFs::new();
+		fs.add_file("/dir/x1", b"", 0o644);
+		fs.add_file("/dir/x2", b"", 0o644);
+		// The no-fork substitution changes IFS after $x, and $y emits a
+		// field before each park of its word. Neither may be split twice.
+		let script = br#"IFS=:; i=0; x=a:b; y=c,d
+printf '<%s>' /dir/x* "$((i++))" $x "$(printf A; false)" "$?" "${ IFS=,; printf B; }" $y"$(printf C)$(printf D; false)" "$?" "$i""#;
+		let out = run_script(FakeHost::new().with_fs(fs), script, &[], Fault::Snapshot { every: 1 });
+		assert!(out.snapshots > 0);
+		assert_eq!(out.status, 0);
+		assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+		assert_eq!(out.stdout, b"</dir/x1></dir/x2><0><a><b><A><1><B><c><dCD><1><1>");
+	}
+
+	#[test]
+	fn immediate_builtin_hands_off_partial_writes_without_reexpanding() {
+		let host = FakeHost::new().with_write_storm(9, 0.5);
+		let mut rig = Rig::new(host, skeleton_init(&[]));
+		rig.shell().set_event_mask(EventMask::NONE);
+		let script =
+			br#"i=0; : one two three; printf '%s:%s\n' "$((i++))" 12345678901234567890; echo "$i""#;
+		assert_eq!(rig.run(Script::command(script.as_slice()), Fault::None), 0);
+		assert_eq!(rig.host.stdout.bytes(), b"0:12345678901234567890\n1\n");
+		assert!(rig.host.stderr.bytes().is_empty());
+	}
 
 	/// `$fpath` joins Windows directories with `;`; the autoload search
 	/// split `FPATH` on `:` and looked in `C` and `/fn`, never finding the

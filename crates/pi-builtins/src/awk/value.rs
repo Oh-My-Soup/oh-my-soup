@@ -34,6 +34,16 @@ impl Value {
 		Self::Num(if b { 1.0 } else { 0.0 })
 	}
 
+	/// Append without converting numeric strings or allocating an intermediate
+	/// string. `print` uses OFMT; other string conversions use CONVFMT.
+	pub fn push_str(&self, out: &mut Vec<u8>, fmt: &[u8]) {
+		match self {
+			Self::Null => {},
+			Self::Num(n) => push_number(out, *n, fmt),
+			Self::Str(s) | Self::StrNum(s) => out.extend_from_slice(s),
+		}
+	}
+
 	/// The numeric value, converting a string's leading number.
 	pub fn num(&self) -> f64 {
 		match self {

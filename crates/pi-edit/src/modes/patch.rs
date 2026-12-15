@@ -101,11 +101,10 @@ pub struct PatchEngine {
 	pub first_match:     bool,
 }
 
-#[derive(Debug, Clone)]
-struct Replacement {
+struct Replacement<'a> {
 	start_index: usize,
 	old_len:     usize,
-	new_lines:   Vec<String>,
+	new_lines:   &'a [String],
 	new_ids:     Vec<usize>,
 	origins:     Vec<RowOrigin>,
 	/// The file lines the hunk was placed over, its context included.
@@ -120,11 +119,44 @@ struct Replacement {
 	anchored:    bool,
 }
 
-impl Replacement {
+impl Replacement<'_> {
 	/// Insertions tied to the gap only by the line below them go after the
 	/// rest at that gap.
 	const fn below_only(&self) -> bool {
 		self.below && !self.above && !self.anchored
+	}
+}
+
+/// A deletion can leave very few live identities in a large source range.
+/// Keep the inverse map proportional to the number of surviving rows.
+enum RowPositions {
+	Dense(Vec<usize>),
+	Sparse(HashMap<usize, usize>),
+}
+
+impl RowPositions {
+	fn new(ids: usize, rows: usize) -> Self {
+		if ids <= rows.saturating_mul(2) {
+			Self::Dense(vec![usize::MAX; ids])
+		} else {
+			Self::Sparse(HashMap::with_capacity(rows))
+		}
+	}
+
+	fn insert(&mut self, id: usize, at: usize) {
+		match self {
+			Self::Dense(slots) => slots[id] = at,
+			Self::Sparse(slots) => {
+				slots.insert(id, at);
+			},
+		}
+	}
+
+	fn get(&self, id: usize) -> Option<usize> {
+		match self {
+			Self::Dense(slots) => (slots[id] != usize::MAX).then_some(slots[id]),
+			Self::Sparse(slots) => slots.get(&id).copied(),
+		}
 	}
 }
 
@@ -139,7 +171,12 @@ enum RowOrigin {
 }
 
 fn inserted_runs(origins: &[RowOrigin], offset: usize) -> Vec<Range<usize>> {
-	let mut runs: Vec<Range<usize>> = Vec::new();
+	let mut runs = Vec::new();
+	extend_inserted_runs(&mut runs, origins, offset);
+	runs
+}
+
+fn extend_inserted_runs(runs: &mut Vec<Range<usize>>, origins: &[RowOrigin], offset: usize) {
 	for (row, origin) in origins.iter().enumerate() {
 		if matches!(origin, RowOrigin::Inserted) {
 			let row = offset + row;
@@ -150,7 +187,6 @@ fn inserted_runs(origins: &[RowOrigin], offset: usize) -> Vec<Range<usize>> {
 			}
 		}
 	}
-	runs
 }
 
 /// Byte-identical source identity creates safety evidence, including a move;
@@ -188,10 +224,11 @@ fn semantic_insertion_gaps(
 	gaps
 }
 
-/// Original row IDs and writer sets captured before this update's splices.
-type OriginSnapshot = HashMap<usize, (usize, Option<Arc<HashSet<usize>>>)>;
-
-fn row_origins(old: &[&str], new: &[String], retained: &[(usize, usize)]) -> Vec<RowOrigin> {
+fn row_origins(
+	old: &[&str],
+	new: &[impl AsRef<str>],
+	retained: &[(usize, usize)],
+) -> Vec<RowOrigin> {
 	let mut origins = vec![RowOrigin::Inserted; new.len()];
 	let mut stationary = vec![false; old.len()];
 	for &(source, target) in retained {
@@ -207,7 +244,7 @@ fn row_origins(old: &[&str], new: &[String], retained: &[(usize, usize)]) -> Vec
 	let mut moved = vec![false; old.len()];
 	for (target, text) in new.iter().enumerate() {
 		if matches!(origins[target], RowOrigin::Inserted)
-			&& let Some(run) = sources.get_mut(text.as_str())
+			&& let Some(run) = sources.get_mut(text.as_ref())
 			&& let Some(source) = run.pop_front()
 		{
 			moved[source] = true;
@@ -229,7 +266,7 @@ fn row_origins(old: &[&str], new: &[String], retained: &[(usize, usize)]) -> Vec
 			let removed = sources.iter().map(|&at| old[at]).collect::<Vec<_>>();
 			let added = targets
 				.iter()
-				.map(|&at| new[at].clone())
+				.map(|&at| new[at].as_ref())
 				.collect::<Vec<_>>();
 			for (offset, paired) in counterparts(&removed, &added, &[], false, |_| true)
 				.into_iter()
@@ -2243,14 +2280,14 @@ struct Target<'a> {
 
 /// Where one hunk lands after the trailing-blank retry and evidenced
 /// variants, and the old and new lines it was placed with.
-struct PreparedEffect {
-	new_lines: Vec<String>,
+struct PreparedEffect<'a> {
+	new_lines: Cow<'a, [String]>,
 	retained:  Vec<(usize, usize)>,
 	changed:   Vec<usize>,
 	origins:   Vec<RowOrigin>,
 }
 
-struct PlacedHunk {
+struct PlacedHunk<'a> {
 	/// The placement after hint tie-breaking.
 	result:          SequenceSearchResult,
 	/// The hunk lines placed.
@@ -2267,11 +2304,11 @@ struct PlacedHunk {
 	consumed_by:     Option<ConsumedBest>,
 	/// Actual byte effects, prepared once after placement and reused for
 	/// writing.
-	effect:          Option<PreparedEffect>,
+	effect:          Option<PreparedEffect<'a>>,
 	lookup:          Option<AnchorLookup>,
 }
 
-impl PlacedHunk {
+impl<'a> PlacedHunk<'a> {
 	fn unique_start(&self) -> Option<isize> {
 		self
 			.result
@@ -2410,7 +2447,7 @@ impl PlacedHunk {
 		&mut self,
 		layout: &Layout<'_>,
 		lookup: &AnchorLookup,
-		hunk: &DiffHunk,
+		hunk: &'a DiffHunk,
 		allow_fuzzy: bool,
 	) -> bool {
 		let Some(at) = self.result.index.filter(|_| !is_ambiguous(&self.result)) else {
@@ -2604,14 +2641,14 @@ fn evidence_offsets(hunk: &DiffHunk, view: &View) -> Vec<usize> {
 
 /// Place independently in the anchor or whole file. Consumed exclusions
 /// are used only when replaying a suggestion, never as order evidence.
-fn place_hunk(
+fn place_hunk<'a>(
 	lines: &[&str],
-	hunk: &DiffHunk,
+	hunk: &'a DiffHunk,
 	target: Target<'_>,
 	consumed: &[Consumed],
 	hints: Hints,
 	allow_fuzzy: bool,
-) -> PlacedHunk {
+) -> PlacedHunk<'a> {
 	let eof = hunk.is_end_of_file;
 	let place = |view: &View| {
 		let refs = view.old_refs(hunk);
@@ -3001,23 +3038,42 @@ fn retained_rows(
 	retained
 }
 
-fn prepare_effect(lines: &[&str], hunk: &DiffHunk, view: &View, at: usize) -> PreparedEffect {
-	let pattern = view
-		.old
-		.iter()
-		.map(|&row| hunk.old_lines[row].clone())
-		.collect::<Vec<_>>();
-	let actual = &lines[at..at + pattern.len()];
+fn prepare_effect<'a>(
+	lines: &[&str],
+	hunk: &'a DiffHunk,
+	view: &View,
+	at: usize,
+) -> PreparedEffect<'a> {
+	let actual = &lines[at..at + view.old.len()];
 	let context = view.context(hunk);
-	let actual_owned = actual
-		.iter()
-		.map(|line| (*line).to_owned())
-		.collect::<Vec<_>>();
-	let new_lines = keep_context_bytes(
-		&actual_owned,
-		adjust_lines_indentation(&pattern, &actual_owned, &view.new_lines(hunk)),
-		&context,
-	);
+	// Exact placements need neither indentation repair nor context copies.
+	let new_lines = if view.new.iter().copied().eq(0..hunk.new_lines.len())
+		&& view
+			.old
+			.iter()
+			.zip(actual)
+			.all(|(&row, &line)| hunk.old_lines[row] == line)
+		&& context
+			.iter()
+			.all(|&(old, new)| actual[old] == hunk.new_lines[new])
+	{
+		Cow::Borrowed(hunk.new_lines.as_slice())
+	} else {
+		let pattern = view
+			.old
+			.iter()
+			.map(|&row| hunk.old_lines[row].clone())
+			.collect::<Vec<_>>();
+		let actual_owned = actual
+			.iter()
+			.map(|line| (*line).to_owned())
+			.collect::<Vec<_>>();
+		Cow::Owned(keep_context_bytes(
+			&actual_owned,
+			adjust_lines_indentation(&pattern, &actual_owned, &view.new_lines(hunk)),
+			&context,
+		))
+	};
 	let retained = retained_rows(actual, &new_lines, &context);
 	let mut unchanged = retained.iter().peekable();
 	let changed = (0..actual.len())
@@ -3065,18 +3121,19 @@ fn character_search(
 /// `first_match`, repeated text yields `None` so the caller binds it to the
 /// first line-based match instead of rejecting it; this covers exact repeats
 /// and repeats that only match after normalization (whitespace, unicode),
-/// which the character pass reports as fuzzy candidates. `compute_replacements`
+/// which the character pass reports as fuzzy candidates. `apply_hunks`
 /// binds those that match by Codex rules and rejects the rest when they have
 /// more than one candidate.
-fn character_match(
-	content: &str,
+fn character_match<'a>(
+	input: &mut Cow<'a, str>,
 	path: &str,
 	hunk: &DiffHunk,
 	threshold: f64,
 	allow_fuzzy: bool,
 	first_match: bool,
-	record: Option<&mut Consumption>,
+	record: Option<&mut Consumption<'a>>,
 ) -> Result<Option<(String, Vec<String>)>, EditError> {
+	let content = input.as_ref();
 	let old_text = hunk.old_lines.join("\n");
 	let outcome = character_search(content, &old_text, threshold, allow_fuzzy);
 	if let Some(record) = record.as_ref() {
@@ -3265,7 +3322,7 @@ fn character_match(
 					let original = content[found.start_index..match_end]
 						.split('\n')
 						.collect::<Vec<_>>();
-					let output = adjusted.split('\n').map(str::to_owned).collect::<Vec<_>>();
+					let output = adjusted.split('\n').collect::<Vec<_>>();
 					let rewritten = counterparts(&original, &output, &[], false, |_| true)
 						.into_iter()
 						.enumerate()
@@ -3351,7 +3408,6 @@ fn character_match(
 	let output = patch_rows(&result)
 		.skip(first_row)
 		.take(new_stop)
-		.map(str::to_owned)
 		.collect::<Vec<_>>();
 	let origins = row_origins(&original, &output, retained)
 		.into_iter()
@@ -3407,11 +3463,14 @@ fn character_match(
 		)?;
 	}
 	if result != content
-		&& let Some(record) = record
+		&& let Some(record) = record.filter(|record| record.recording)
 	{
-		record.remember(content);
-		let snapshot = record.origin_snapshot(origins.iter().copied());
-		record.splice(first_row, old_stop, &origins, 1, &snapshot);
+		drop(structural);
+		record.remember(
+			std::mem::take(input),
+			std::iter::once((first_row, old_stop, origins.as_slice(), 1)),
+			record.rows.len() - old_stop + origins.len(),
+		);
 	}
 	Ok(Some((result, warnings)))
 }
@@ -3557,7 +3616,7 @@ fn token_keys(line: &str) -> Vec<String> {
 /// tokens. A removed line without a counterpart is a pure deletion.
 fn counterparts(
 	old: &[&str],
-	new: &[String],
+	new: &[impl AsRef<str>],
 	context: &[(usize, usize)],
 	code_only: bool,
 	needed: impl Fn(usize) -> bool,
@@ -3580,7 +3639,7 @@ fn counterparts(
 		let chars =
 			|lines: &mut dyn Iterator<Item = &str>| lines.map(|line| line.len() + 1).sum::<usize>();
 		let cells = chars(&mut old[removed.clone()].iter().copied())
-			.saturating_mul(chars(&mut new[added.clone()].iter().map(String::as_str)));
+			.saturating_mul(chars(&mut new[added.clone()].iter().map(AsRef::as_ref)));
 		// Distance from the position the line holds in its block.
 		let distance = |r: usize, a: usize| (r - removed.start).abs_diff(a - added.start);
 		let mut pairs = Vec::with_capacity(removed.len() * added.len());
@@ -3588,7 +3647,7 @@ fn counterparts(
 			let keys = |line: &str| token_keys(line).into_iter().collect::<HashSet<_>>();
 			let added_keys = new[added.clone()]
 				.iter()
-				.map(|line| keys(line))
+				.map(|line| keys(line.as_ref()))
 				.collect::<Vec<_>>();
 			for r in removed.clone() {
 				let wanted = keys(old[r]);
@@ -3602,7 +3661,7 @@ fn counterparts(
 		} else {
 			let normalized = new[added.clone()]
 				.iter()
-				.map(|line| normalize_for_fuzzy(line))
+				.map(|line| normalize_for_fuzzy(line.as_ref()))
 				.collect::<Vec<_>>();
 			for r in removed.clone() {
 				if code_only && old[r].trim().is_empty() {
@@ -3610,7 +3669,7 @@ fn counterparts(
 				}
 				let wanted = normalize_for_fuzzy(old[r]);
 				for a in added.clone() {
-					if !old[r].trim().is_empty() && new[a].trim().is_empty() {
+					if !old[r].trim().is_empty() && new[a].as_ref().trim().is_empty() {
 						continue;
 					}
 					pairs.push((similarity(&wanted, &normalized[a - added.start]), r, a));
@@ -4749,63 +4808,91 @@ fn insertion_start(
 
 /// Resolve against the same immutable text. A fixed hunk removes only
 /// changed-row overlaps, never context or a lower-ranked alternative.
-fn resolve_hunks(
+fn resolve_hunks<'a>(
 	layout: &Layout<'_>,
-	hunks: &[DiffHunk],
+	hunks: &'a [DiffHunk],
 	allow_fuzzy: bool,
-	record: Option<&Consumption>,
+	record: Option<&Consumption<'_>>,
 	first_match: bool,
-) -> Result<Vec<PlacedHunk>, EditError> {
-	let locate = |position: usize, hunk: &DiffHunk, hints: Hints, incomplete: Option<&mut bool>| {
-		let guard = record.filter(|record| hunk.old_lines.is_empty() && !record.history.is_empty());
-		let lookup = hunk.change_context.as_deref().map(|context| {
-			find_hierarchical_context(
-				layout,
-				context,
-				hints,
-				allow_fuzzy,
-				&hunk.old_lines,
-				guard.is_some(),
-			)
-		});
-		if let Some(incomplete) = incomplete {
-			*incomplete = lookup
-				.as_ref()
-				.is_some_and(|lookup| matches!(lookup.outcome, AnchorOutcome::Incomplete { .. }));
-		}
-		if let Some((lookup, context)) = lookup.as_ref().zip(hunk.change_context.as_deref())
-			&& matches!(
-				lookup.outcome,
-				AnchorOutcome::Outside { .. } | AnchorOutcome::Incomplete { .. }
-			) {
-			return Err(anchor_failure(layout.lines, &lookup.outcome, context, layout.path));
-		}
-		if let Some(record) = guard {
-			record.constrain_anchor(layout, hunk, position, lookup.as_ref(), allow_fuzzy)?;
-		}
-		let target = lookup
-			.as_ref()
-			.map_or_else(Target::default, |lookup| Target {
-				anchor: lookup.scope.as_ref(),
-				proof:  lookup.proof.as_deref(),
+) -> Result<Vec<PlacedHunk<'a>>, EditError> {
+	// All placement attempts (including counterfactual hints) read the same
+	// historical rows and share the syntax and anchor caches for that snapshot.
+	let history = record
+		.filter(|record| {
+			!record.history.is_empty()
+				&& hunks
+					.iter()
+					.any(|hunk| !hunk.old_lines.is_empty() || hunk.change_context.is_some())
+		})
+		.map_or(&[][..], |record| record.history.as_slice());
+	let historical_rows = history
+		.iter()
+		.map(|evidence| patch_rows(&evidence.text).collect::<Vec<_>>())
+		.collect::<Vec<_>>();
+	let historical = history
+		.iter()
+		.zip(&historical_rows)
+		.map(|(evidence, lines)| Layout::new(lines, layout.path, &evidence.text))
+		.collect::<Vec<_>>();
+	let locate =
+		|position: usize, hunk: &'a DiffHunk, hints: Hints, incomplete: Option<&mut bool>| {
+			let guard =
+				record.filter(|record| hunk.old_lines.is_empty() && !record.history.is_empty());
+			let lookup = hunk.change_context.as_deref().map(|context| {
+				find_hierarchical_context(
+					layout,
+					context,
+					hints,
+					allow_fuzzy,
+					&hunk.old_lines,
+					guard.is_some(),
+				)
 			});
-		let mut placed = place_hunk(layout.lines, hunk, target, &[], hints, allow_fuzzy);
-		if hunk.old_lines.is_empty() {
-			placed.result.index = insertion_start(layout, hunk, lookup.as_ref(), hints)?;
-			placed.result.match_count = if placed.result.index.is_some() {
-				Some(1)
-			} else {
-				lookup.as_ref().and_then(|lookup| match &lookup.outcome {
-					AnchorOutcome::Ambiguous { result, .. } => result.match_count,
-					_ => None,
-				})
-			};
-			placed.result.match_indices = None;
-			placed.result.top_indices = None;
-		}
-		placed.lookup = lookup;
-		Ok::<_, EditError>(placed)
-	};
+			if let Some(incomplete) = incomplete {
+				*incomplete = lookup
+					.as_ref()
+					.is_some_and(|lookup| matches!(lookup.outcome, AnchorOutcome::Incomplete { .. }));
+			}
+			if let Some((lookup, context)) = lookup.as_ref().zip(hunk.change_context.as_deref())
+				&& matches!(
+					lookup.outcome,
+					AnchorOutcome::Outside { .. } | AnchorOutcome::Incomplete { .. }
+				) {
+				return Err(anchor_failure(layout.lines, &lookup.outcome, context, layout.path));
+			}
+			if let Some(record) = guard {
+				record.constrain_anchor(
+					layout,
+					&historical,
+					hunk,
+					position,
+					lookup.as_ref(),
+					allow_fuzzy,
+				)?;
+			}
+			let target = lookup
+				.as_ref()
+				.map_or_else(Target::default, |lookup| Target {
+					anchor: lookup.scope.as_ref(),
+					proof:  lookup.proof.as_deref(),
+				});
+			let mut placed = place_hunk(layout.lines, hunk, target, &[], hints, allow_fuzzy);
+			if hunk.old_lines.is_empty() {
+				placed.result.index = insertion_start(layout, hunk, lookup.as_ref(), hints)?;
+				placed.result.match_count = if placed.result.index.is_some() {
+					Some(1)
+				} else {
+					lookup.as_ref().and_then(|lookup| match &lookup.outcome {
+						AnchorOutcome::Ambiguous { result, .. } => result.match_count,
+						_ => None,
+					})
+				};
+				placed.result.match_indices = None;
+				placed.result.top_indices = None;
+			}
+			placed.lookup = lookup;
+			Ok::<_, EditError>(placed)
+		};
 	// Only multiple numerically hinted hunks can contradict one another:
 	// a hint-selected placement cannot also be its own offset evidence.
 	let check_offsets = hunks
@@ -4865,7 +4952,7 @@ fn resolve_hunks(
 	}
 	if let Some(record) = record {
 		for (position, current) in placed.iter_mut().enumerate() {
-			record.constrain(layout, &hunks[position], position, current, allow_fuzzy)?;
+			record.constrain(layout, &historical, &hunks[position], position, current, allow_fuzzy)?;
 		}
 	}
 	let mut fixed = vec![false; hunks.len()];
@@ -5152,15 +5239,38 @@ fn resolve_hunks(
 	Ok(placed)
 }
 
-fn compute_replacements(
-	content: &str,
-	lines: &[&str],
+fn apply_hunks<'a>(
+	mut input: Cow<'a, str>,
 	path: &str,
 	hunks: &[DiffHunk],
+	threshold: f64,
 	allow_fuzzy: bool,
-	record: Option<&Consumption>,
+	mut record: Option<&mut Consumption<'a>>,
 	first_match: bool,
-) -> Result<(Vec<Replacement>, Vec<String>), EditError> {
+) -> Result<(String, Vec<String>), EditError> {
+	let had_newline = input.ends_with('\n');
+	if hunks.len() == 1 {
+		let hunk = &hunks[0];
+		if hunk.change_context.is_none()
+			&& !hunk.has_context_lines
+			&& !hunk.old_lines.is_empty()
+			&& hunk.old_start_line.is_none()
+			&& !hunk.is_end_of_file
+			&& let Some(matched) = character_match(
+				&mut input,
+				path,
+				hunk,
+				threshold,
+				allow_fuzzy,
+				first_match,
+				record.as_deref_mut(),
+			)? {
+			return Ok(matched);
+		}
+	}
+	let content = input.as_ref();
+	let rows = patch_rows(content).collect::<Vec<_>>();
+	let lines = rows.as_slice();
 	let layout = Layout::new(lines, path, content);
 	let mut replacements = Vec::new();
 	let mut warnings = Vec::new();
@@ -5171,8 +5281,8 @@ fn compute_replacements(
 	let mut obligations = Vec::new();
 	let mut insertion_obligations = Vec::new();
 	let mut rewritten = HashMap::new();
-	let placements = resolve_hunks(&layout, hunks, allow_fuzzy, record, first_match)?;
-	for (position, (hunk, mut placed)) in hunks.iter().zip(placements).enumerate() {
+	let mut placements = resolve_hunks(&layout, hunks, allow_fuzzy, record.as_deref(), first_match)?;
+	for (position, (hunk, placed)) in hunks.iter().zip(&mut placements).enumerate() {
 		let number = position + 1;
 		if hunk.old_start_line == Some(0) || hunk.new_start_line == Some(0) {
 			return Err(EditError::apply(format!(
@@ -5242,12 +5352,13 @@ fn compute_replacements(
 			let new_ids = (next_id..next_id + hunk.new_lines.len()).collect::<Vec<_>>();
 			next_id += new_ids.len();
 			if (anchor.is_some() || insertion == 0) && !new_ids.is_empty() {
-				insertion_obligations.push((insertion, new_ids.clone()));
+				insertion_obligations.push((insertion, new_ids[0], *new_ids.last().unwrap()));
 			}
-			let mut expected = new_ids.clone();
+			let mut expected = Vec::with_capacity(new_ids.len() + usize::from(anchor.is_some()));
 			if anchor.is_some() && insertion > 0 {
-				expected.insert(0, insertion - 1);
+				expected.push(insertion - 1);
 			}
+			expected.extend_from_slice(&new_ids);
 			obligations.push((number, expected));
 			// Zero rows have one real boundary, even when a numeric header names
 			// it. This supplies append-side evidence, not a fabricated context
@@ -5257,7 +5368,7 @@ fn compute_replacements(
 			replacements.push(Replacement {
 				start_index: insertion,
 				old_len: 0,
-				new_lines: hunk.new_lines.clone(),
+				new_lines: &hunk.new_lines,
 				new_ids,
 				origins: vec![RowOrigin::Inserted; hunk.new_lines.len()],
 				window: insertion..insertion,
@@ -5278,17 +5389,10 @@ fn compute_replacements(
 				anchor: lookup.scope.as_ref(),
 				proof:  lookup.proof.as_deref(),
 			});
-		let PlacedHunk {
-			result,
-			view,
-			ignored_context,
-			variant_used,
-			already_applied: applied,
-			retried,
-			consumed_by,
-			effect,
-			lookup: _,
-		} = placed;
+		let result = &placed.result;
+		let view = &placed.view;
+		let variant_used = placed.variant_used;
+		let consumed_by = placed.consumed_by.take();
 		if let Some(ConsumedBest { start, line, hunk: earlier, lower }) = consumed_by {
 			if lower.is_empty() {
 				return Err(EditError::apply(format!(
@@ -5311,7 +5415,7 @@ fn compute_replacements(
 				line_list(&others)
 			)));
 		}
-		if let Some(line) = applied {
+		if let Some(line) = placed.already_applied {
 			return Err(EditError::apply(format!(
 				"Hunk #{number} appears already applied at line {} in {path}: its new lines are there \
 				 and its old lines match nowhere else. Re-read the file before editing it again.",
@@ -5321,8 +5425,7 @@ fn compute_replacements(
 		// A placement at a loose tier is no evidence against an exact copy of
 		// the hunk's result in scope.
 		let loose = result.index.filter(|_| {
-			!is_ambiguous(&result)
-				&& tier(result.strategy) >= tier(Some(SequenceMatchStrategy::Prefix))
+			!is_ambiguous(result) && tier(result.strategy) >= tier(Some(SequenceMatchStrategy::Prefix))
 		});
 		if let Some(found) = loose
 			&& let Some(line) = already_applied(lines, hunk, target.anchor)
@@ -5339,7 +5442,9 @@ fn compute_replacements(
 			)));
 		}
 		// A placement found only without the trailing blank line is as loose.
-		if let Some(found) = result.index.filter(|_| retried && !is_ambiguous(&result))
+		if let Some(found) = result
+			.index
+			.filter(|_| placed.retried && !is_ambiguous(result))
 			&& let Some(line) = already_applied(lines, hunk, target.anchor)
 				.filter(|line| *line + hunk.new_lines.len() <= found || *line >= found + view.old.len())
 		{
@@ -5356,7 +5461,7 @@ fn compute_replacements(
 		// hunk's own lines at a strict tier, inside the enclosing part's region
 		// when nested: a near match elsewhere is a guess the anchor never made.
 		if let Some((lookup, context)) = failure
-			&& !failed_anchor_admissible(lookup, hunk, &result)
+			&& !failed_anchor_admissible(lookup, hunk, result)
 		{
 			return Err(anchor_failure(lines, &lookup.outcome, context, path));
 		}
@@ -5380,7 +5485,7 @@ fn compute_replacements(
 				found
 					>= replacements
 						.last()
-						.map_or(0, |prev: &Replacement| prev.start_index + prev.old_len)
+						.map_or(0, |prev: &Replacement<'_>| prev.start_index + prev.old_len)
 			})
 			&& matches!(
 				result.strategy,
@@ -5509,7 +5614,7 @@ fn compute_replacements(
 				));
 			}
 		}
-		if let Some(ignored) = ignored_context {
+		if let Some(ignored) = placed.ignored_context {
 			warnings.push(format!(
 				"Hunk #{number} applied at line {} in {path} with {ignored} of its lines ignored; the \
 				 remaining lines matched uniquely. Re-read the file if the result is not what you \
@@ -5541,43 +5646,43 @@ fn compute_replacements(
 			obligations.push((number, (found..found + refs.len()).collect()));
 			continue;
 		}
-		let PreparedEffect { new_lines, retained, changed, origins } =
-			effect.unwrap_or_else(|| prepare_effect(lines, hunk, &view, found));
+		let PreparedEffect { new_lines, retained, changed, origins } = placed
+			.effect
+			.get_or_insert_with(|| prepare_effect(lines, hunk, view, found));
 		if changed.is_empty() && new_lines.len() == refs.len() {
 			obligations.push((number, (found..found + refs.len()).collect()));
 			continue;
 		}
-		let mut new_ids = (next_id..next_id + new_lines.len()).collect::<Vec<_>>();
-		next_id += new_ids.len();
-		let origins = origins
-			.into_iter()
-			.enumerate()
-			.map(|(new, origin)| match origin {
-				RowOrigin::Retained(old) => {
-					new_ids[new] = found + old;
-					RowOrigin::Retained(found + old)
-				},
-				RowOrigin::Moved(old) => {
-					new_ids[new] = found + old;
-					RowOrigin::Moved(found + old)
+		let mut new_ids = Vec::with_capacity(new_lines.len());
+		for origin in origins.iter_mut() {
+			let id = match origin {
+				RowOrigin::Retained(old) | RowOrigin::Moved(old) => {
+					*old += found;
+					*old
 				},
 				RowOrigin::Rewritten(old) => {
-					rewritten.insert(found + old, new_ids[new]);
-					RowOrigin::Rewritten(found + old)
+					*old += found;
+					rewritten.insert(*old, next_id);
+					next_id += 1;
+					next_id - 1
 				},
-				RowOrigin::Inserted => RowOrigin::Inserted,
-			})
-			.collect::<Vec<_>>();
+				RowOrigin::Inserted => {
+					next_id += 1;
+					next_id - 1
+				},
+			};
+			new_ids.push(id);
+		}
 		insertion_obligations.extend(
 			semantic_insertion_gaps(
-				&origins,
+				origins,
 				anchor.filter(|anchor| anchor.line < found).map(|_| found),
 				context.iter().map(|&(_, row)| row).max(),
 			)
 			.into_iter()
-			.map(|(gap, rows)| (gap, new_ids[rows].to_vec())),
+			.map(|(gap, rows)| (gap, new_ids[rows.start], new_ids[rows.end - 1])),
 		);
-		obligations.push((number, new_ids.clone()));
+		let new_lines: &[String] = new_lines;
 		let matched = &lines[found..found + refs.len()];
 		if matches!(
 			result.strategy,
@@ -5612,7 +5717,7 @@ fn compute_replacements(
 				&refs,
 				matched,
 				&context,
-				&new_lines,
+				new_lines,
 				found,
 				|separators| {
 					get_parsed().map(|parsed| {
@@ -5620,7 +5725,7 @@ fn compute_replacements(
 							.iter()
 							.map(|&(old, new)| (found + old, new))
 							.collect::<Vec<_>>();
-						let rewritten = counterparts(matched, &new_lines, &context, false, |_| true)
+						let rewritten = counterparts(matched, new_lines, &context, false, |_| true)
 							.into_iter()
 							.enumerate()
 							.filter_map(|(old, new)| new.map(|new| (found + old, new)))
@@ -5660,7 +5765,7 @@ fn compute_replacements(
 				replacements.push(Replacement {
 					start_index: found + start,
 					old_len,
-					new_lines: new_lines[added.clone()].to_vec(),
+					new_lines: &new_lines[added.clone()],
 					new_ids: new_ids[added.clone()].to_vec(),
 					origins: origins[added].to_vec(),
 					window: window.clone(),
@@ -5701,11 +5806,12 @@ fn compute_replacements(
 				atom(removed.end, 0, middle.end..added.end, false, true)?;
 			}
 		}
+		obligations.push((number, new_ids));
 	}
 	// Every edge is indexed, including pure deletions. A replacement's
 	// adjacency conflicts with every other hunk's insertion. Pure
 	// insertions instead reserve their above/below side.
-	let conflict = |gap: usize, left: &Replacement, right: &Replacement| {
+	let conflict = |gap: usize, left: &Replacement<'_>, right: &Replacement<'_>| {
 		EditError::apply(format!(
 			"Overlapping hunks detected in {path}: hunks #{} and #{} compete for the gap at line {}. \
 			 Merge them into one hunk or give each insertion its own context line.",
@@ -5737,7 +5843,7 @@ fn compute_replacements(
 		let paired = (!atom.new_lines.is_empty()).then(|| {
 			counterparts(
 				&lines[atom.start_index..atom.start_index + atom.old_len],
-				&atom.new_lines,
+				atom.new_lines,
 				&[],
 				false,
 				|_| true,
@@ -5836,7 +5942,7 @@ fn compute_replacements(
 	for pair in replacements.windows(2) {
 		let [left, right] = pair else { unreachable!() };
 		if right.start_index < left.start_index + left.old_len {
-			let range = |replacement: &Replacement| {
+			let range = |replacement: &Replacement<'_>| {
 				if replacement.old_len == 0 {
 					format!("{} (insertion)", replacement.start_index + 1)
 				} else {
@@ -5855,26 +5961,70 @@ fn compute_replacements(
 			)));
 		}
 	}
-	// Simulate the final splice with row identities, not byte searches:
-	// equal text elsewhere must never satisfy a displaced context row.
-	let mut identities = Vec::with_capacity(next_id);
-	let mut cursor = 0;
+	// Every line is a slice of content. Count an implicit LF after the last
+	// row so replacing or appending at EOF has the same cost as any other gap.
+	let bytes = content.len() + usize::from(!had_newline && !lines.is_empty());
+	let start = |row: usize| {
+		lines
+			.get(row)
+			.map_or(bytes, |line| line.as_ptr().addr() - content.as_ptr().addr())
+	};
+	let mut output_bytes = bytes;
+	let mut output_rows = lines.len();
 	for atom in &replacements {
-		identities.extend(cursor..atom.start_index);
-		identities.extend_from_slice(&atom.new_ids);
+		output_rows = output_rows - atom.old_len + atom.new_lines.len();
+		output_bytes -= start(atom.start_index + atom.old_len) - start(atom.start_index);
+		output_bytes += atom
+			.new_lines
+			.iter()
+			.map(|line| line.len() + 1)
+			.sum::<usize>();
+	}
+	// Assemble once, in validated gap order. Keep exact row identities: equal
+	// text elsewhere must never satisfy a displaced context row.
+	let mut source = String::with_capacity(output_bytes);
+	let mut positions = RowPositions::new(next_id, output_rows);
+	let mut inserted = Vec::new();
+	let mut cursor = 0;
+	let mut at = 0;
+	for atom in &replacements {
+		if cursor < atom.start_index {
+			source.push_str(&content[start(cursor)..start(atom.start_index).min(content.len())]);
+			if atom.start_index == lines.len() && !had_newline {
+				source.push('\n');
+			}
+			for row in cursor..atom.start_index {
+				positions.insert(row, at);
+				at += 1;
+			}
+		}
+		extend_inserted_runs(&mut inserted, &atom.origins, at);
+		for (line, &id) in atom.new_lines.iter().zip(&atom.new_ids) {
+			source.push_str(line);
+			source.push('\n');
+			positions.insert(id, at);
+			at += 1;
+		}
 		cursor = atom.start_index + atom.old_len;
 	}
-	identities.extend(cursor..lines.len());
-	let positions = identities
-		.iter()
-		.enumerate()
-		.map(|(at, &id)| (id, at))
-		.collect::<HashMap<_, _>>();
+	if cursor < lines.len() {
+		source.push_str(&content[start(cursor)..]);
+		if !had_newline {
+			source.push('\n');
+		}
+		for row in cursor..lines.len() {
+			positions.insert(row, at);
+			at += 1;
+		}
+	}
+	if !had_newline {
+		source.pop();
+	}
 	for (hunk, expected) in obligations {
 		let mut previous = None;
 		for id in expected {
 			let id = rewritten.get(&id).copied().unwrap_or(id);
-			let at = positions.get(&id).copied();
+			let at = positions.get(id);
 			if at.is_none() || previous.is_some_and(|previous| at != Some(previous + 1)) {
 				return Err(EditError::apply(format!(
 					"Hunk #{hunk}'s result adjacency in {path} conflicts with another hunk; merge the \
@@ -5884,69 +6034,31 @@ fn compute_replacements(
 			previous = at;
 		}
 	}
-	let terminal_newline = content.ends_with('\n');
 	let logical = has_continuation_candidate(content)
 		|| replacements.iter().any(|atom| {
 			atom.new_lines.iter().zip(&atom.new_ids).any(|(line, id)| {
-				(terminal_newline || positions[id] + 1 < identities.len())
+				(had_newline || positions.get(*id).unwrap() + 1 < output_rows)
 					&& line.trim_end_matches([' ', '\t', '\r']).ends_with('\\')
 			})
 		});
 	if !insertion_obligations.is_empty() || logical {
-		let mut rows = Vec::with_capacity(identities.len());
-		let mut cursor = 0;
-		for atom in &replacements {
-			rows.extend_from_slice(&lines[cursor..atom.start_index]);
-			rows.extend(atom.new_lines.iter().map(String::as_str));
-			cursor = atom.start_index + atom.old_len;
-		}
-		rows.extend_from_slice(&lines[cursor..]);
-		let mut source = rows.join("\n");
-		if terminal_newline {
-			source.push('\n');
-		}
 		let correspondence = (0..lines.len())
-			.map(|row| positions.get(rewritten.get(&row).unwrap_or(&row)).copied())
+			.map(|row| positions.get(*rewritten.get(&row).unwrap_or(&row)))
 			.collect::<Vec<_>>();
 		let retained_rows = if logical {
-			let authored = replacements
-				.iter()
-				.flat_map(|atom| atom.new_ids.iter().zip(&atom.origins))
-				.filter_map(|(&id, origin)| {
-					(!matches!(origin, RowOrigin::Retained(_) | RowOrigin::Moved(_))).then_some(id)
-				})
-				.collect::<HashSet<_>>();
+			// Only retained or moved rows carry their original identity.
 			(0..lines.len())
-				.map(|row| {
-					(!authored.contains(&row))
-						.then(|| positions.get(&row).copied())
-						.flatten()
-				})
+				.map(|row| positions.get(row))
 				.collect::<Vec<_>>()
 		} else {
 			Vec::new()
 		};
 		let gaps = insertion_obligations
 			.into_iter()
-			.map(|(gap, ids)| {
-				let begin = positions[&ids[0]];
-				let end = positions[ids.last().unwrap()] + 1;
+			.map(|(gap, first, last)| {
+				let begin = positions.get(first).unwrap();
+				let end = positions.get(last).unwrap() + 1;
 				(gap, begin..end)
-			})
-			.collect::<Vec<_>>();
-		let inserted_ids = replacements
-			.iter()
-			.flat_map(|atom| atom.new_ids.iter().zip(&atom.origins))
-			.filter_map(|(&id, origin)| matches!(origin, RowOrigin::Inserted).then_some(id))
-			.collect::<HashSet<_>>();
-		let composed_origins = identities
-			.iter()
-			.map(|&id| {
-				if inserted_ids.contains(&id) {
-					RowOrigin::Inserted
-				} else {
-					RowOrigin::Retained(id)
-				}
 			})
 			.collect::<Vec<_>>();
 		validate_composed_insertions(
@@ -5954,11 +6066,32 @@ fn compute_replacements(
 			&source,
 			&correspondence,
 			&gaps,
-			&inserted_runs(&composed_origins, 0),
+			&inserted,
 			&retained_rows,
 		)?;
 	}
-	Ok((replacements, warnings))
+	drop(layout);
+	preserve_final_newline(&mut source, had_newline);
+	if let Some(record) = record.filter(|record| record.recording) {
+		if !replacements.is_empty() {
+			record.remember(
+				input,
+				replacements
+					.iter()
+					.map(|atom| (atom.start_index, atom.old_len, atom.origins.as_slice(), atom.hunk)),
+				output_rows,
+			);
+		}
+		let count = if source.is_empty() {
+			0
+		} else if had_newline {
+			output_rows
+		} else {
+			output_rows - (output_bytes - source.len() - 1)
+		};
+		record.resize(count, replacements.last().map_or(1, |atom| atom.hunk));
+	}
+	Ok((source, warnings))
 }
 
 /// One ownership pipeline for semantic insertion runs on both patch routes.
@@ -6043,16 +6176,18 @@ fn validate_composed_insertions(
 }
 
 /// Immutable evidence and row identities for each sequential edit.
-struct Evidence {
-	text: String,
+struct Evidence<'a> {
+	text: Cow<'a, str>,
 	rows: Vec<usize>,
 	hunk: usize,
 }
 
-struct Consumption {
+struct Consumption<'a> {
+	/// The last update still checks every snapshot, but creates none.
+	recording:   bool,
 	rows:        Vec<usize>,
 	next_row:    usize,
-	history:     Vec<Evidence>,
+	history:     Vec<Evidence<'a>>,
 	changed_by:  HashMap<usize, usize>,
 	writers:     HashMap<usize, Arc<HashSet<usize>>>,
 	hunk_offset: usize,
@@ -6068,10 +6203,11 @@ struct EvidencePolicy {
 	tier:      u8,
 }
 
-impl Consumption {
+impl<'a> Consumption<'a> {
 	fn new(original: &str) -> Self {
 		let count = patch_rows(original).count();
 		Self {
+			recording:   true,
 			rows:        (0..count).collect(),
 			next_row:    count,
 			history:     Vec::new(),
@@ -6081,93 +6217,80 @@ impl Consumption {
 		}
 	}
 
-	fn remember(&mut self, text: &str) {
-		self.history.push(Evidence {
-			text: text.to_owned(),
-			rows: self.rows.clone(),
-			hunk: self.hunk_offset + 1,
-		});
+	fn written_row(&mut self, source: Option<usize>, writer: usize) -> usize {
+		let id = self.next_row;
+		self.next_row += 1;
+		let mut lineage = source
+			.and_then(|source| self.writers.get(&source).cloned())
+			.unwrap_or_default();
+		Arc::make_mut(&mut lineage).insert(writer);
+		self.writers.insert(id, lineage);
+		id
 	}
 
-	fn reset(&mut self, text: &str) {
-		self.history.clear();
-		self.changed_by.clear();
-		self.writers.clear();
-		self.rows = (0..patch_rows(text).count()).collect();
-		self.next_row = self.rows.len();
-	}
-
-	fn origin_snapshot(&self, origins: impl Iterator<Item = RowOrigin>) -> OriginSnapshot {
-		let mut snapshot = HashMap::new();
-		for origin in origins {
-			if let RowOrigin::Retained(row) | RowOrigin::Moved(row) | RowOrigin::Rewritten(row) =
-				origin
-			{
-				snapshot.entry(row).or_insert_with(|| {
-					let id = self.rows[row];
-					(id, self.writers.get(&id).cloned())
-				});
-			}
-		}
-		snapshot
-	}
-
-	fn splice(
+	/// Build the new lineage in source order. A move can cross a change
+	/// block, so keep all old writer sets intact until every origin was read.
+	fn remember<'b>(
 		&mut self,
-		at: usize,
-		removed: usize,
-		origins: &[RowOrigin],
-		hunk: usize,
-		snapshot: &OriginSnapshot,
+		text: Cow<'a, str>,
+		changes: impl Iterator<Item = (usize, usize, &'b [RowOrigin], usize)> + Clone,
+		count: usize,
 	) {
-		let writer = self.hunk_offset + hunk;
-		let retained = origins
-			.iter()
-			.filter_map(|origin| match origin {
-				RowOrigin::Retained(row) => Some(snapshot[row].0),
-				_ => None,
-			})
-			.collect::<HashSet<_>>();
-		for &id in &self.rows[at..at + removed] {
-			if !retained.contains(&id) {
-				self.changed_by.insert(id, writer);
+		let rows = std::mem::replace(&mut self.rows, Vec::with_capacity(count));
+		let mut cursor = 0;
+		for (at, removed, origins, hunk) in changes.clone() {
+			self.rows.extend_from_slice(&rows[cursor..at]);
+			for &origin in origins {
+				let source = match origin {
+					RowOrigin::Retained(row) => {
+						self.rows.push(rows[row]);
+						continue;
+					},
+					RowOrigin::Moved(row) | RowOrigin::Rewritten(row) => Some(rows[row]),
+					RowOrigin::Inserted => None,
+				};
+				let id = self.written_row(source, self.hunk_offset + hunk);
+				self.rows.push(id);
 			}
-			self.writers.remove(&id);
+			cursor = at + removed;
 		}
-		let mut ids = Vec::with_capacity(origins.len());
-		for origin in origins {
-			if let RowOrigin::Retained(row) = origin {
-				let (id, lineage) = &snapshot[row];
-				ids.push(*id);
-				if let Some(lineage) = lineage {
-					self.writers.insert(*id, Arc::clone(lineage));
+		self.rows.extend_from_slice(&rows[cursor..]);
+		for (at, removed, origins, hunk) in changes {
+			// Retained pairs are in source order; moved rows get fresh IDs.
+			let mut retained = origins
+				.iter()
+				.filter_map(|origin| match origin {
+					RowOrigin::Retained(row) => Some(*row),
+					_ => None,
+				})
+				.peekable();
+			for (offset, &id) in rows[at..at + removed].iter().enumerate() {
+				if retained.next_if_eq(&(at + offset)).is_none() {
+					self.changed_by.insert(id, self.hunk_offset + hunk);
+					self.writers.remove(&id);
 				}
-				continue;
 			}
-			let id = self.next_row;
-			self.next_row += 1;
-			let mut lineage = match origin {
-				RowOrigin::Moved(row) | RowOrigin::Rewritten(row) => snapshot[row].1.clone(),
-				_ => None,
-			}
-			.unwrap_or_else(|| Arc::new(HashSet::new()));
-			Arc::make_mut(&mut lineage).insert(writer);
-			self.writers.insert(id, lineage);
-			ids.push(id);
 		}
-		self.rows.splice(at..at + removed, ids);
+		self
+			.history
+			.push(Evidence { text, rows, hunk: self.hunk_offset + 1 });
 	}
 
 	fn resize(&mut self, count: usize, hunk: usize) {
-		let at = count.min(self.rows.len());
-		let removed = self.rows.len() - at;
-		let origins = vec![RowOrigin::Inserted; count - at];
-		self.splice(at, removed, &origins, hunk, &HashMap::new());
+		let writer = self.hunk_offset + hunk;
+		while self.rows.len() < count {
+			let id = self.written_row(None, writer);
+			self.rows.push(id);
+		}
+		for id in self.rows.drain(count..) {
+			self.changed_by.insert(id, writer);
+			self.writers.remove(&id);
+		}
 	}
 
 	fn evidence_policy(
 		&self,
-		evidence: &Evidence,
+		evidence: &Evidence<'_>,
 		best: impl Iterator<Item = usize> + Clone,
 		offsets: &[usize],
 		tier: u8,
@@ -6239,7 +6362,7 @@ impl Consumption {
 		let mut searches = HashMap::new();
 		for evidence in &self.history {
 			let old = searches
-				.entry(evidence.text.as_str())
+				.entry(evidence.text.as_ref())
 				.or_insert_with(|| character_search(&evidence.text, old_text, threshold, allow_fuzzy));
 			let best = old.occurrence_lines.as_ref().map_or_else(
 				|| {
@@ -6303,6 +6426,7 @@ impl Consumption {
 	fn constrain_anchor(
 		&self,
 		current_layout: &Layout<'_>,
+		historical: &[Layout<'_>],
 		hunk: &DiffHunk,
 		position: usize,
 		current: Option<&AnchorLookup>,
@@ -6319,15 +6443,13 @@ impl Consumption {
 			return Ok(());
 		};
 		let current_parts = anchor_text(context, current);
-		for evidence in &self.history {
-			let lines = patch_rows(&evidence.text).collect::<Vec<_>>();
-			let layout = Layout::new(&lines, current_layout.path, &evidence.text);
+		for (evidence, layout) in self.history.iter().zip(historical) {
 			let raw = Hints::of(hunk).raw;
 			let mapped = raw
 				.and_then(|row| self.rows.get(row))
 				.and_then(|id| evidence.rows.iter().position(|old_id| old_id == id));
 			let old = find_hierarchical_context(
-				&layout,
+				layout,
 				context,
 				Hints { raw: mapped },
 				allow_fuzzy,
@@ -6356,7 +6478,7 @@ impl Consumption {
 				});
 				let forced = prefix.get(depth).map(|&(row, _)| row);
 				let (best, rank) = anchor_successors(
-					&layout,
+					layout,
 					part,
 					parents.as_deref(),
 					forced,
@@ -6403,18 +6525,17 @@ impl Consumption {
 	fn constrain(
 		&self,
 		current_layout: &Layout<'_>,
+		historical: &[Layout<'_>],
 		hunk: &DiffHunk,
 		position: usize,
-		current: &mut PlacedHunk,
+		current: &mut PlacedHunk<'_>,
 		allow_fuzzy: bool,
 	) -> Result<(), EditError> {
 		if hunk.old_lines.is_empty() {
 			return Ok(());
 		}
 		let path = current_layout.path;
-		for evidence in &self.history {
-			let lines = patch_rows(&evidence.text).collect::<Vec<_>>();
-			let layout = Layout::new(&lines, path, &evidence.text);
+		for (evidence, layout) in self.history.iter().zip(historical) {
 			// A sequential hint names current text, not the pre-edit row number.
 			// Map its identity back; a newly inserted hinted row has no old hint.
 			let hints = Hints {
@@ -6424,7 +6545,7 @@ impl Consumption {
 					.and_then(|id| evidence.rows.iter().position(|old_id| old_id == id)),
 			};
 			let lookup = hunk.change_context.as_deref().map(|context| {
-				find_hierarchical_context(&layout, context, hints, allow_fuzzy, &hunk.old_lines, false)
+				find_hierarchical_context(layout, context, hints, allow_fuzzy, &hunk.old_lines, false)
 			});
 			let target = lookup
 				.as_ref()
@@ -6432,14 +6553,13 @@ impl Consumption {
 					anchor: lookup.scope.as_ref(),
 					proof:  lookup.proof.as_deref(),
 				});
-			let old = place_hunk(&lines, hunk, target, &[], hints, allow_fuzzy);
+			let old = place_hunk(layout.lines, hunk, target, &[], hints, allow_fuzzy);
 			let best = old
 				.result
 				.top_indices
-				.as_ref()
-				.or(old.result.match_indices.as_ref())
-				.cloned()
-				.unwrap_or_else(|| old.result.index.into_iter().collect());
+				.as_deref()
+				.or(old.result.match_indices.as_deref())
+				.unwrap_or(old.result.index.as_slice());
 			if best.is_empty() {
 				continue;
 			}
@@ -6448,8 +6568,8 @@ impl Consumption {
 			let candidates = current
 				.result
 				.match_indices
-				.clone()
-				.unwrap_or_else(|| current.result.index.into_iter().collect());
+				.as_deref()
+				.unwrap_or(current.result.index.as_slice());
 			let policy = self.evidence_policy(
 				evidence,
 				best.iter().copied(),
@@ -6514,89 +6634,6 @@ fn preserve_final_newline(text: &mut String, had_newline: bool) {
 	} else if !had_newline {
 		text.truncate(text.trim_end_matches('\n').len());
 	}
-}
-
-fn apply_hunks(
-	content: &str,
-	path: &str,
-	hunks: &[DiffHunk],
-	threshold: f64,
-	allow_fuzzy: bool,
-	mut record: Option<&mut Consumption>,
-	first_match: bool,
-) -> Result<(String, Vec<String>), EditError> {
-	let had_newline = content.ends_with('\n');
-	if hunks.len() == 1 {
-		let hunk = &hunks[0];
-		if hunk.change_context.is_none()
-			&& !hunk.has_context_lines
-			&& !hunk.old_lines.is_empty()
-			&& hunk.old_start_line.is_none()
-			&& !hunk.is_end_of_file
-			&& let Some(matched) = character_match(
-				content,
-				path,
-				hunk,
-				threshold,
-				allow_fuzzy,
-				first_match,
-				record.as_deref_mut(),
-			)? {
-			return Ok(matched);
-		}
-	}
-	let lines = patch_rows(content).collect::<Vec<_>>();
-	let (replacements, warnings) = compute_replacements(
-		content,
-		&lines,
-		path,
-		hunks,
-		allow_fuzzy,
-		record.as_deref(),
-		first_match,
-	)?;
-	if !replacements.is_empty()
-		&& let Some(record) = record.as_mut()
-	{
-		record.remember(content);
-	}
-	let snapshot = record.as_ref().map_or_else(HashMap::new, |record| {
-		record.origin_snapshot(
-			replacements
-				.iter()
-				.flat_map(|atom| atom.origins.iter().copied()),
-		)
-	});
-	let mut result = lines.into_iter().map(str::to_owned).collect::<Vec<_>>();
-	for replacement in replacements.iter().rev() {
-		if let Some(record) = record.as_mut() {
-			record.splice(
-				replacement.start_index,
-				replacement.old_len,
-				&replacement.origins,
-				replacement.hunk,
-				&snapshot,
-			);
-		}
-		result.splice(
-			replacement.start_index..replacement.start_index + replacement.old_len,
-			replacement.new_lines.clone(),
-		);
-	}
-	if had_newline && !result.is_empty() {
-		result.push(String::new());
-	}
-	let mut next = result.join("\n");
-	preserve_final_newline(&mut next, had_newline);
-	if let Some(record) = record {
-		record.resize(
-			patch_rows(&next).count(),
-			replacements
-				.last()
-				.map_or(1, |replacement| replacement.hunk),
-		);
-	}
-	Ok((next, warnings))
 }
 
 fn validate_rename(
@@ -6779,7 +6816,7 @@ fn apply_entry(
 				return Err(EditError::apply("Diff contains no hunks"));
 			}
 			let (after, warnings) = apply_hunks(
-				&read.text,
+				Cow::Borrowed(&read.text),
 				input.path,
 				&hunks,
 				threshold,
@@ -6978,18 +7015,16 @@ impl ModeEngine for PatchEngine {
 			Err(err) if err.is_invalid_utf8() && !needs_content => (None, true),
 			Err(err) => return Err(err),
 		};
-		let initial_before = initial
-			.as_ref()
-			.map_or_else(String::new, |read| read.text.clone());
-		let original = initial.as_ref().map_or("", |read| read.text.as_str());
-		let mut consumption = Consumption::new(original);
-		let mut current = initial_before;
+		let mut current = Cow::Borrowed(initial.as_ref().map_or("", |read| read.text.as_str()));
+		let mut consumption = None;
+		let mut hunk_offset = 0;
 		let mut exists = initially_existed;
 		let mut final_op = FileOp::Update;
 		let mut warnings = Vec::new();
 		let mut move_to = None;
 		let mut use_new_encoding = false;
-		for entry in entries {
+		let mut entries = entries.into_iter().peekable();
+		while let Some(entry) = entries.next() {
 			let input = entry_input(path, entry, self.first_match)?;
 			if let Some(rename) = input.rename {
 				let destination = files.resolve(rename, false)?;
@@ -7010,13 +7045,12 @@ impl ModeEngine for PatchEngine {
 					let diff = input.diff.ok_or_else(|| {
 						EditError::apply("Create operation requires diff (file content)")
 					})?;
-					let normalized = normalize_create_content(diff);
-					current = if normalized.ends_with('\n') {
-						normalized
-					} else {
-						format!("{normalized}\n")
-					};
-					consumption.reset(&current);
+					let mut normalized = normalize_create_content(diff);
+					if !normalized.ends_with('\n') {
+						normalized.push('\n');
+					}
+					current = Cow::Owned(normalized);
+					consumption = None;
 					exists = true;
 					final_op = FileOp::Create;
 					use_new_encoding = true;
@@ -7030,8 +7064,7 @@ impl ModeEngine for PatchEngine {
 					}
 					exists = false;
 					final_op = FileOp::Delete;
-					consumption.rows.clear();
-					consumption.history.clear();
+					consumption = None;
 				},
 				Operation::Update => {
 					if !exists {
@@ -7047,22 +7080,35 @@ impl ModeEngine for PatchEngine {
 					if hunks.is_empty() {
 						return Err(EditError::apply("Diff contains no hunks"));
 					}
+					// A create or delete ends this evidence chain. Do not retain
+					// the input to an update that no later update can inspect.
+					let recording = entries.peek().is_some_and(|next| {
+						matches!(Operation::parse(next.op.as_deref()), Ok(Operation::Update))
+					});
+					if recording && consumption.is_none() {
+						consumption = Some(Consumption::new(&current));
+					}
+					if let Some(record) = &mut consumption {
+						record.recording = recording;
+						record.hunk_offset = hunk_offset;
+					}
 					let (next, mut next_warnings) = apply_hunks(
-						&current,
+						current,
 						path,
 						&hunks,
 						self.fuzzy_threshold,
 						self.allow_fuzzy,
-						Some(&mut consumption),
+						consumption.as_mut(),
 						self.first_match,
 					)?;
-					current = next;
-					consumption.hunk_offset += hunks.len();
+					current = Cow::Owned(next);
+					hunk_offset += hunks.len();
 					warnings.append(&mut next_warnings);
 					final_op = FileOp::Update;
 				},
 			}
 		}
+		drop(consumption);
 		let synthetic = PatchInput {
 			path,
 			op: match final_op {
@@ -7074,7 +7120,7 @@ impl ModeEngine for PatchEngine {
 			diff: None,
 			first_match: self.first_match,
 		};
-		let after = exists.then_some(current);
+		let after = exists.then(|| current.into_owned());
 		Ok(vec![{
 			let mut staged = stage_from_parts(
 				&synthetic,
@@ -7161,6 +7207,40 @@ mod tests {
 	}
 
 	#[test]
+	fn sparse_survivor_keeps_its_eof_insertion() {
+		let hunks = parse_diff_hunks("@@\n-a\n-b\n-c\n-d\n-e\n tail\n+after").unwrap();
+		for ending in ["", "\n"] {
+			let input = format!("a\nb\nc\nd\ne\ntail{ending}");
+			let (output, _) =
+				apply_hunks(input.into(), "a.txt", &hunks, 0.95, false, None, false).unwrap();
+			assert_eq!(output, format!("tail\nafter{ending}"));
+		}
+	}
+
+	#[test]
+	fn moving_a_rewritten_row_across_context_preserves_its_earliest_writer() {
+		let mut text = Cow::Borrowed("original_key\npivot\nend");
+		let mut record = Consumption::new(&text);
+		let mut diffs = [
+			"@@\n-original_key\n+changed_value",
+			"@@\n-changed_value\n pivot\n+changed_value",
+			"@@\n-changed_value\n+original_key",
+			"@@\n-original_key\n+done\n@@\n-end\n+closed",
+		]
+		.into_iter()
+		.peekable();
+		while let Some(diff) = diffs.next() {
+			let hunks = parse_diff_hunks(diff).unwrap();
+			record.recording = diffs.peek().is_some();
+			let (next, _) =
+				apply_hunks(text, "a.txt", &hunks, 0.95, false, Some(&mut record), false).unwrap();
+			record.hunk_offset += hunks.len();
+			text = Cow::Owned(next);
+		}
+		assert_eq!(text, "pivot\ndone\nclosed");
+	}
+
+	#[test]
 	fn trailing_newline_policy_is_preserved() {
 		let hunk = DiffHunk {
 			change_context:    None,
@@ -7174,13 +7254,13 @@ mod tests {
 			is_start_of_file:  false,
 		};
 		assert_eq!(
-			apply_hunks("one\n", "a.txt", std::slice::from_ref(&hunk), 0.95, true, None, false)
+			apply_hunks("one\n".into(), "a.txt", std::slice::from_ref(&hunk), 0.95, true, None, false)
 				.unwrap()
 				.0,
 			"two\n"
 		);
 		assert_eq!(
-			apply_hunks("one", "a.txt", &[hunk], 0.95, true, None, false)
+			apply_hunks("one".into(), "a.txt", &[hunk], 0.95, true, None, false)
 				.unwrap()
 				.0,
 			"two"

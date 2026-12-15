@@ -428,7 +428,8 @@ pub fn mutate(bytes: &[u8], seed: u64) -> Vec<u8> {
 			let path = path.clone();
 			case.files[index] = (path, text);
 		},
-		// Streaming lanes: chunk count, `_input` alias, raw payload, seen-line policy.
+		// Streaming lanes: chunk count, `_input` alias, raw payload, seen-line
+		// policy.
 		_ => {
 			case.control ^= match rng.below(4) {
 				0 => rng.byte() & control::CHUNKS_MASK,
@@ -483,107 +484,171 @@ pub fn reduce(bytes: &[u8], mut interesting: impl FnMut(&[u8]) -> bool, budget: 
 	let Some(mut best) = StreamCase::decode(bytes) else {
 		return bytes.to_vec();
 	};
-	let mut calls = 0usize;
-	let mut accept = |candidate: &StreamCase, best: &mut StreamCase, calls: &mut usize| -> bool {
-		if *calls >= budget || candidate == best {
-			return false;
-		}
-		*calls += 1;
-		if interesting(&candidate.encode()) {
-			*best = candidate.clone();
-			true
-		} else {
-			false
-		}
-	};
-	loop {
-		let before = best.clone();
+	let mut remaining = budget;
+	let mut parsed = None;
+	let mut slots = None;
+	while remaining > 0 {
+		let mut changed = false;
+		let mut accept = |candidate: &StreamCase, remaining: &mut usize| {
+			*remaining -= 1;
+			let accepted = interesting(&candidate.encode());
+			changed |= accepted;
+			accepted
+		};
 
 		// Control lanes: prefer one JSON chunk, no alias, no seen policy.
 		for mask in
 			[control::CHUNKS_MASK, control::INPUT_ALIAS, control::RAW_INPUT, control::ENFORCE_SEEN]
 		{
-			let mut candidate = best.clone();
-			candidate.control &= !mask;
-			accept(&candidate, &mut best, &mut calls);
+			if remaining == 0 {
+				break;
+			}
+			let old = best.control;
+			best.control &= !mask;
+			if old != best.control && !accept(&best, &mut remaining) {
+				best.control = old;
+			}
 		}
 
 		let mut index = 0;
-		while index < best.files.len() {
-			let mut candidate = best.clone();
-			candidate.files.remove(index);
-			if !accept(&candidate, &mut best, &mut calls) {
+		while remaining > 0 && index < best.files.len() {
+			let removed = best.files.remove(index);
+			if !accept(&best, &mut remaining) {
+				best.files.insert(index, removed);
 				index += 1;
 			}
 		}
 
+		// Undo rejected edits in place. Reparse only after accepting a new
+		// payload: rendering can erase a headerless section or leave an empty
+		// row.
+		let mut try_payload = |best: &mut StreamCase, payload: String, remaining: &mut usize| {
+			if payload == best.payload {
+				return false;
+			}
+			let old = std::mem::replace(&mut best.payload, payload);
+			if accept(best, remaining) {
+				true
+			} else {
+				best.payload = old;
+				false
+			}
+		};
 		let mut s = 0;
-		while s < Tree::parse(&best.payload).sections.len() {
-			let mut tree = Tree::parse(&best.payload);
-			tree.sections.remove(s);
-			let candidate = StreamCase { payload: tree.render(), ..best.clone() };
-			if !accept(&candidate, &mut best, &mut calls) {
+		while remaining > 0 {
+			let tree = parsed.get_or_insert_with(|| Tree::parse(&best.payload));
+			if s >= tree.sections.len() {
+				break;
+			}
+			let removed = tree.sections.remove(s);
+			if try_payload(&mut best, tree.render(), &mut remaining) {
+				parsed = None;
+				slots = None;
+			} else {
+				tree.sections.insert(s, removed);
 				s += 1;
 			}
 		}
 
-		let mut slot = 0;
-		while let Some(&(s, h)) = Tree::parse(&best.payload).hunk_slots().get(slot) {
-			let mut tree = Tree::parse(&best.payload);
-			tree.sections[s].hunks.remove(h);
-			let candidate = StreamCase { payload: tree.render(), ..best.clone() };
-			if !accept(&candidate, &mut best, &mut calls) {
-				slot += 1;
+		for body_only in [false, true] {
+			let mut slot = 0;
+			let mut row = 1;
+			while remaining > 0 {
+				let tree = parsed.get_or_insert_with(|| Tree::parse(&best.payload));
+				let positions = slots.get_or_insert_with(|| tree.hunk_slots());
+				let Some(&(s, h)) = positions.get(slot) else {
+					break;
+				};
+				if body_only {
+					if row >= tree.sections[s].hunks[h].len() {
+						slot += 1;
+						row = 1;
+						continue;
+					}
+					let removed = tree.sections[s].hunks[h].remove(row);
+					if !try_payload(&mut best, tree.render(), &mut remaining) {
+						tree.sections[s].hunks[h].insert(row, removed);
+						row += 1;
+						continue;
+					}
+				} else {
+					let removed = tree.sections[s].hunks.remove(h);
+					if !try_payload(&mut best, tree.render(), &mut remaining) {
+						tree.sections[s].hunks.insert(h, removed);
+						slot += 1;
+						continue;
+					}
+				}
+				parsed = None;
+				slots = None;
 			}
 		}
 
-		let mut slot = 0;
-		let mut row = 1;
-		while let Some(&(s, h)) = Tree::parse(&best.payload).hunk_slots().get(slot) {
-			let mut tree = Tree::parse(&best.payload);
-			if row >= tree.sections[s].hunks[h].len() {
-				slot += 1;
-				row = 1;
-				continue;
-			}
-			tree.sections[s].hunks[h].remove(row);
-			let candidate = StreamCase { payload: tree.render(), ..best.clone() };
-			if !accept(&candidate, &mut best, &mut calls) {
-				row += 1;
-			}
-		}
-
-		let mut file = 0;
-		let mut line = 0;
-		while file < best.files.len() {
-			let content = best.files[file].1.clone();
-			let mut lines = file_lines(&content);
-			if line >= lines.len() {
-				file += 1;
-				line = 0;
-				continue;
-			}
-			lines.remove(line);
-			let mut text = lines.join("\n");
-			if content.ends_with('\n') && !lines.is_empty() {
-				text.push('\n');
-			}
-			let mut candidate = best.clone();
-			candidate.files[file].1 = text;
-			if !accept(&candidate, &mut best, &mut calls) {
-				line += 1;
+		for file in 0..best.files.len() {
+			let mut line = 0;
+			while remaining > 0 && !best.files[file].1.is_empty() {
+				let content = std::mem::take(&mut best.files[file].1);
+				let mut lines = file_lines(&content);
+				let mut accepted = false;
+				while remaining > 0 && line < lines.len() {
+					let removed = lines.remove(line);
+					let mut text = lines.join("\n");
+					if content.ends_with('\n') && !lines.is_empty() {
+						text.push('\n');
+					}
+					best.files[file].1 = text;
+					if accept(&best, &mut remaining) {
+						accepted = true;
+						break;
+					}
+					lines.insert(line, removed);
+					line += 1;
+				}
+				if !accepted {
+					best.files[file].1 = content;
+					break;
+				}
 			}
 		}
 
-		if best == before || calls >= budget {
-			return best.encode();
+		if !changed {
+			break;
 		}
 	}
+	best.encode()
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn reduction_restores_rejected_edits_and_retries_accepted_slots() {
+		let input = b"\0a\0one\ntwo\n\0op\n+x\n+y\n+z\nend";
+		let expected: &[&[u8]] = &[
+			b"\0op\n+x\n+y\n+z\nend",
+			b"\0a\0one\ntwo\n\0",
+			b"\0a\0one\ntwo\n\0end",
+			b"\0a\0one\ntwo\n\0op\n+x\n+y\n+z",
+			b"\0a\0one\ntwo\n\0op\n+y\n+z",
+			b"\0a\0one\ntwo\n\0op\n+x\n+z",
+			b"\0a\0one\ntwo\n\0op\n+x",
+			b"\0a\0two\n\0op\n+x\n+z",
+			b"\0a\0one\n\0op\n+x\n+z",
+		];
+		let mut calls = 0;
+		let reduced = reduce(
+			input,
+			|candidate| {
+				assert_eq!(candidate, expected[calls]);
+				calls += 1;
+				matches!(calls, 4 | 6 | 9)
+			},
+			expected.len(),
+		);
+		assert_eq!(calls, expected.len());
+		assert_eq!(reduced, expected[8]);
+	}
 
 	/// A donor range spliced onto a shorter host file must stay ordered.
 	#[test]

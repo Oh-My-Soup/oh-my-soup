@@ -294,14 +294,33 @@ fn myers_with_prefix(old: &[u32], new: &[u32], max_edits: usize, prefix: u32) ->
 
 /// Intern tokens as dense ids under exact equality.
 pub fn intern<T: Eq + Hash>(old: &[T], new: &[T]) -> (Vec<u32>, Vec<u32>) {
-	fn assign<T: Eq + Hash + Copy>(ids: &mut HashMap<T, u32>, token: T) -> u32 {
-		let next = ids.len() as u32;
-		*ids.entry(token).or_insert(next)
-	}
-	let mut ids = HashMap::with_capacity(old.len() + new.len());
-	let old_ids = old.iter().map(|token| assign(&mut ids, token)).collect();
-	let new_ids = new.iter().map(|token| assign(&mut ids, token)).collect();
-	(old_ids, new_ids)
+	intern_by(old, new, std::convert::identity)
+}
+
+fn intern_by<'a, T, K: ?Sized + Eq + Hash + 'a>(
+	old: &'a [T],
+	new: &'a [T],
+	key: impl Fn(&'a T) -> &'a K,
+) -> (Vec<u32>, Vec<u32>) {
+	// Bound the initial table for repetitive inputs. If the first batch on
+	// either side is all new keys, reserve the rest of that side in one go.
+	const BATCH: usize = 256;
+	let mut ids = HashMap::with_capacity((old.len() + new.len()).min(BATCH));
+	let mut encode = |tokens: &'a [T]| {
+		let before = ids.len();
+		tokens
+			.iter()
+			.enumerate()
+			.map(|(i, token)| {
+				if i == BATCH && ids.len() == before + BATCH {
+					ids.reserve(tokens.len() - i);
+				}
+				let next = ids.len() as u32;
+				*ids.entry(key(token)).or_insert(next)
+			})
+			.collect()
+	};
+	(encode(old), encode(new))
 }
 
 /// A joined change value and its edit classification.
@@ -360,12 +379,20 @@ pub fn line_tokens_str(text: &str) -> Vec<&str> {
 /// Myers runs over pre-split line tokens, so callers that also need the token
 /// slices for rendering split each text only once.
 pub fn diff_line_tokens<T: Eq + Hash>(old_tokens: &[T], new_tokens: &[T]) -> Vec<Run> {
+	diff_tokens_by(old_tokens, new_tokens, std::convert::identity)
+}
+
+fn diff_tokens_by<'a, T, K: ?Sized + Eq + Hash + 'a>(
+	old_tokens: &'a [T],
+	new_tokens: &'a [T],
+	key: impl Fn(&'a T) -> &'a K,
+) -> Vec<Run> {
 	// Myers consumes the whole matching prefix at edit distance zero. Leave the
-	// suffix in play: trimming it can change which duplicate line wins a tie.
+	// suffix in play: trimming it can change which duplicate token wins a tie.
 	let prefix = old_tokens
 		.iter()
 		.zip(new_tokens)
-		.take_while(|(a, b)| a == b)
+		.take_while(|&(a, b)| key(a) == key(b))
 		.count();
 	let old = &old_tokens[prefix..];
 	let new = &new_tokens[prefix..];
@@ -381,7 +408,7 @@ pub fn diff_line_tokens<T: Eq + Hash>(old_tokens: &[T], new_tokens: &[T]) -> Vec
 		return runs;
 	}
 
-	let (old_ids, new_ids) = intern(old, new);
+	let (old_ids, new_ids) = intern_by(old, new, key);
 	myers_with_prefix(&old_ids, &new_ids, old.len() + new.len(), prefix as u32)
 		.expect("Myers diff terminates within oldLen + newLen edits")
 }
@@ -741,73 +768,31 @@ const fn code_points(text: &[u16]) -> CodePoints<'_> {
 	CodePoints { text, pos: 0 }
 }
 
-/// Raw regex-equivalent scan: word runs, whitespace runs, or single other
-/// code points (jsdiff `tokenizeIncludingWhitespace` with the `u` flag).
-fn word_parts(text: &[u16]) -> Vec<&[u16]> {
-	let mut parts = Vec::new();
-	let mut iter = code_points(text).peekable();
-	while let Some((start, cp, len)) = iter.next() {
-		let class = if is_word_char(cp) {
-			1u8
-		} else if is_js_whitespace(cp) {
-			2u8
-		} else {
-			0u8
-		};
-		let mut end = start + len;
-		if class != 0 {
-			while let Some(&(_, next_cp, next_len)) = iter.peek() {
-				let same = if class == 1 {
-					is_word_char(next_cp)
-				} else {
-					is_js_whitespace(next_cp)
-				};
-				if !same {
-					break;
-				}
-				end += next_len;
-				iter.next();
-			}
-		}
-		parts.push(&text[start..end]);
-	}
-	parts
-}
-
 /// jsdiff `WordDiff.tokenize`: stitch whitespace runs onto adjacent word or
 /// punctuation parts. Overlapping slices share interior whitespace without
 /// copying it into both neighbors.
 fn word_tokens(text: &[u16]) -> Vec<&[u16]> {
-	let parts = word_parts(text);
-	let mut tokens: Vec<&[u16]> = Vec::with_capacity(parts.len());
-	let mut prev_part: Option<&[u16]> = None;
-	let mut offset = 0;
-	for part in parts {
-		let end = offset + part.len();
-		let part_is_ws = part.first().is_some_and(|&unit| is_ws_unit(unit));
-		if part_is_ws {
-			if prev_part.is_none() {
-				tokens.push(part);
-			} else {
-				let last = tokens
-					.last_mut()
-					.expect("tokens non-empty after first part");
-				*last = &text[offset - last.len()..end];
-			}
-		} else if let Some(prev) =
-			prev_part.filter(|p| p.first().is_some_and(|&unit| is_ws_unit(unit)))
-		{
-			let token = &text[offset - prev.len()..end];
-			if tokens.last().is_some_and(|last| *last == prev) {
-				*tokens.last_mut().expect("checked non-empty") = token;
-			} else {
-				tokens.push(token);
-			}
-		} else {
-			tokens.push(part);
+	let mut tokens = Vec::new();
+	let mut start = 0;
+	let mut prev_end = 0;
+	let mut in_word = false;
+	for (offset, cp, len) in code_points(text) {
+		if is_js_whitespace(cp) {
+			in_word = false;
+			continue;
 		}
-		prev_part = Some(part);
-		offset = end;
+		let word = is_word_char(cp);
+		if prev_end != 0 && !(in_word && word) {
+			// Whitespace from prev_end to offset belongs to both tokens.
+			tokens.push(&text[start..offset]);
+			start = prev_end;
+		}
+		prev_end = offset + len;
+		in_word = word;
+	}
+	// A nonempty whitespace-only input is itself one token.
+	if !text.is_empty() {
+		tokens.push(&text[start..]);
 	}
 	tokens
 }
@@ -1022,11 +1007,7 @@ fn word_post_process(changes: &mut [Change<Vec<u16>>]) {
 pub fn diff_words_u16(old_text: &[u16], new_text: &[u16]) -> Vec<Change<Vec<u16>>> {
 	let old_refs = word_tokens(old_text);
 	let new_refs = word_tokens(new_text);
-	// Equality is whitespace-insensitive: intern by trimmed text.
-	let old_keys: Vec<&[u16]> = old_refs.iter().map(|token| js_trim(token)).collect();
-	let new_keys: Vec<&[u16]> = new_refs.iter().map(|token| js_trim(token)).collect();
-	let (old_ids, new_ids) = intern(&old_keys, &new_keys);
-	let runs = myers_diff(&old_ids, &new_ids);
+	let runs = diff_tokens_by(&old_refs, &new_refs, |token| js_trim(token));
 	let mut changes = build_changes(&runs, &old_refs, &new_refs, word_join);
 	word_post_process(&mut changes);
 	changes
@@ -1155,6 +1136,34 @@ mod tests {
 			"\\ No newline at end of file",
 			"+c",
 			"\\ No newline at end of file"
+		]);
+	}
+
+	#[test]
+	fn word_diff_distinguishes_empty_from_whitespace_only() {
+		let ws = u16s("\t\u{feff}");
+		assert!(diff_words_u16(&[], &[]).is_empty());
+		assert_eq!(diff_words_u16(&[], &ws), vec![Change {
+			value:   ws.clone(),
+			count:   1,
+			added:   true,
+			removed: false,
+		}]);
+		assert_eq!(diff_words_u16(&u16s(" "), &ws), vec![Change {
+			value:   ws,
+			count:   1,
+			added:   false,
+			removed: false,
+		}]);
+	}
+
+	#[test]
+	fn word_diff_keeps_first_duplicate_after_trimmed_prefix() {
+		assert_eq!(diff_words_u16(&u16s(" .!"), &u16s("\t.?!!")), vec![
+			Change { value: u16s("\t."), count: 1, added: false, removed: false },
+			Change { value: u16s("?"), count: 1, added: true, removed: false },
+			Change { value: u16s("!"), count: 1, added: false, removed: false },
+			Change { value: u16s("!"), count: 1, added: true, removed: false },
 		]);
 	}
 

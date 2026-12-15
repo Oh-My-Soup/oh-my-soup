@@ -6,12 +6,16 @@
 //! TypeScript, and [`crate::live`] shares [`PlaybackStream`] for remote-audio
 //! rendering.
 
-use std::sync::{
-	Arc,
-	atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+use std::{
+	collections::VecDeque,
+	sync::{
+		Arc, Weak,
+		atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+		mpsc::{self, TryRecvError},
+	},
 };
 
-use flume::TryRecvError;
+use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use crate::{
@@ -43,6 +47,11 @@ const PLAYBACK_DRAIN_MARGIN_CALLBACKS: usize = 1;
 // up when audio resumes, so a producer stall is a soft dropout instead of a
 // waveform step (a click). Short enough to stay inaudible as a fade.
 const PLAYBACK_FADE_MS: usize = 5;
+// Three frames of live jitter reserve, a burst of up to five concealed
+// frames, and headroom for device scheduling. Cap both dimensions so
+// neither a backlog nor one large local write can inflate the cache.
+const PLAYBACK_POOL_BLOCKS: usize = 16;
+const PLAYBACK_POOL_SAMPLES: usize = 8_192;
 
 /// Shared render-time state for one playback device: gain, queue depth,
 /// drain, stop.
@@ -57,6 +66,10 @@ pub struct PlaybackState {
 	drained:   AtomicBool,
 	stopped:   AtomicBool,
 	notify:    Notify,
+	/// Only producers touch this queue. The renderer returns a block by
+	/// dropping its Arc; this owner keeps the allocation alive even after
+	/// `finish_input` drops the last writer.
+	pool:      Mutex<VecDeque<Arc<[f32]>>>,
 }
 
 impl PlaybackState {
@@ -67,6 +80,7 @@ impl PlaybackState {
 			drained:   AtomicBool::new(false),
 			stopped:   AtomicBool::new(false),
 			notify:    Notify::new(),
+			pool:      Mutex::new(VecDeque::with_capacity(PLAYBACK_POOL_BLOCKS)),
 		}
 	}
 
@@ -102,27 +116,84 @@ impl PlaybackState {
 	}
 }
 
+struct PlaybackChunk {
+	samples: Arc<[f32]>,
+	len:     usize,
+}
+
 /// Producer endpoint for one native playback device. Cloned into the WebRTC
 /// remote-audio decoder so it can feed the same speaker stream.
 #[derive(Clone)]
 pub struct PlaybackWriter {
-	tx:    flume::Sender<Vec<f32>>,
+	tx:    Arc<mpsc::Sender<PlaybackChunk>>,
 	state: Arc<PlaybackState>,
 }
 
 impl PlaybackWriter {
+	fn channel() -> (Self, mpsc::Receiver<PlaybackChunk>) {
+		let (tx, rx) = mpsc::channel();
+		(Self { tx: Arc::new(tx), state: Arc::new(PlaybackState::new()) }, rx)
+	}
+
 	/// Queue mono floating-point samples without blocking the caller.
 	pub fn write(&self, samples: &[f32]) -> VoiceResult<()> {
-		if samples.is_empty() {
+		self.write_block(
+			samples.len(),
+			|| {
+				if let Some(mut block) = self.take_block(samples.len()) {
+					Arc::get_mut(&mut block).expect("unique playback block")[..samples.len()]
+						.copy_from_slice(samples);
+					block
+				} else {
+					Arc::from(samples)
+				}
+			},
+			|_| {},
+		)
+	}
+
+	/// Playback is FIFO. Once the oldest block has no renderer reference
+	/// it is exclusively ours again; no weak references are ever issued.
+	pub(crate) fn take_block(&self, len: usize) -> Option<Arc<[f32]>> {
+		if len > PLAYBACK_POOL_SAMPLES {
+			return None;
+		}
+		let mut pool = self.state.pool.try_lock()?;
+		if Arc::strong_count(pool.front()?) != 1 {
+			return None;
+		}
+		pool.pop_front().filter(|block| block.len() >= len)
+	}
+
+	/// Queue only the valid prefix of a block, then let live metering see
+	/// exactly the audio accepted by the device queue.
+	pub(crate) fn write_block(
+		&self,
+		len: usize,
+		block: impl FnOnce() -> Arc<[f32]>,
+		observe: impl FnOnce(&[f32]),
+	) -> VoiceResult<()> {
+		if len == 0 {
 			return Ok(());
 		}
 		if self.state.stopped.load(Ordering::Acquire) || self.state.drained.load(Ordering::Acquire) {
 			return Err("Native audio playback is closed".to_owned());
 		}
-		self.state.queued.fetch_add(samples.len(), Ordering::AcqRel);
-		if self.tx.send(samples.to_vec()).is_err() {
-			self.state.queued.fetch_sub(samples.len(), Ordering::AcqRel);
+		let samples = block();
+		let chunk = PlaybackChunk { samples: Arc::clone(&samples), len };
+		self.state.queued.fetch_add(len, Ordering::AcqRel);
+		if self.tx.send(chunk).is_err() {
+			self.state.queued.fetch_sub(len, Ordering::AcqRel);
 			return Err("Native audio playback is closed".to_owned());
+		}
+		observe(&samples[..len]);
+		// Saturation never limits playback admission. Excess blocks retain
+		// the original one-shot lifetime instead of growing the cache.
+		if samples.len() <= PLAYBACK_POOL_SAMPLES
+			&& let Some(mut pool) = self.state.pool.try_lock()
+			&& pool.len() < PLAYBACK_POOL_BLOCKS
+		{
+			pool.push_back(samples);
 		}
 		Ok(())
 	}
@@ -147,12 +218,11 @@ impl PlaybackStream {
 	/// the queue runs dry and fades back in when audio resumes.
 	pub fn start(sample_rate: u32, jitter_buffer_ms: u32) -> VoiceResult<Self> {
 		let sample_rate = audio_sample_rate(sample_rate)?;
-		let state = Arc::new(PlaybackState::new());
-		let (tx, rx) = flume::unbounded::<Vec<f32>>();
+		let (writer, rx) = PlaybackWriter::channel();
 		let config = DeviceConfig { sample_rate, period_ms: PLAYBACK_PERIOD_MS };
 		let mut renderer = Renderer::new(
 			rx,
-			Arc::clone(&state),
+			&writer,
 			(playback_drain_periods(config) as usize) + PLAYBACK_DRAIN_MARGIN_CALLBACKS,
 			sample_rate as usize * jitter_buffer_ms as usize / 1000,
 			sample_rate as usize * PLAYBACK_FADE_MS / 1000,
@@ -160,11 +230,7 @@ impl PlaybackStream {
 		let device = PlaybackDevice::start(config, Box::new(move |output| renderer.fill(output)))
 			.map_err(|error| format!("Failed to open the default speaker: {error}"))?;
 
-		Ok(Self {
-			device: Some(device),
-			writer: Some(PlaybackWriter { tx, state: Arc::clone(&state) }),
-			state,
-		})
+		Ok(Self { device: Some(device), state: Arc::clone(&writer.state), writer: Some(writer) })
 	}
 
 	/// Clone the producer endpoint used by the remote-audio decoder.
@@ -229,9 +295,10 @@ fn audio_sample_rate(sample_rate: u32) -> VoiceResult<u32> {
 /// device loss, stop) marks the stream stopped so `wait_for_drain` waiters
 /// wake instead of outliving the render path.
 struct Renderer {
-	rx:                  flume::Receiver<Vec<f32>>,
+	rx:                  mpsc::Receiver<PlaybackChunk>,
+	writers:             Weak<mpsc::Sender<PlaybackChunk>>,
 	state:               Arc<PlaybackState>,
-	current:             Vec<f32>,
+	current:             Option<PlaybackChunk>,
 	cursor:              usize,
 	empty_callbacks:     usize,
 	drain_callbacks:     usize,
@@ -253,17 +320,18 @@ struct Renderer {
 }
 
 impl Renderer {
-	const fn new(
-		rx: flume::Receiver<Vec<f32>>,
-		state: Arc<PlaybackState>,
+	fn new(
+		rx: mpsc::Receiver<PlaybackChunk>,
+		writer: &PlaybackWriter,
 		drain_callbacks: usize,
 		reserve: usize,
 		fade: usize,
 	) -> Self {
 		Self {
 			rx,
-			state,
-			current: Vec::new(),
+			writers: Arc::downgrade(&writer.tx),
+			state: Arc::clone(&writer.state),
+			current: None,
 			cursor: 0,
 			empty_callbacks: 0,
 			drain_callbacks,
@@ -325,7 +393,7 @@ impl Renderer {
 			// has waited one reserve of callback periods, play even its short
 			// tail instead of holding it for the next turn.
 			if queued < self.reserve
-				&& !self.rx.is_disconnected()
+				&& self.writers.strong_count() != 0
 				&& (queued == 0 || self.buffering_callbacks < self.reserve.div_ceil(output.len()))
 			{
 				return 0;
@@ -337,14 +405,13 @@ impl Renderer {
 		let gain = self.state.gain();
 		let mut output_offset = 0;
 		while output_offset < output.len() {
-			if self.cursor == self.current.len() {
+			if self.current.is_none() {
 				match self.rx.try_recv() {
 					Ok(next) => {
-						self.state.queued.fetch_sub(next.len(), Ordering::AcqRel);
-						self.current = next;
+						self.state.queued.fetch_sub(next.len, Ordering::AcqRel);
+						self.current = Some(next);
 						self.cursor = 0;
 						self.empty_callbacks = 0;
-						continue;
 					},
 					Err(TryRecvError::Empty) => {
 						// Underrun: rebuild the reserve before resuming.
@@ -363,8 +430,9 @@ impl Renderer {
 				}
 			}
 
-			let count = (self.current.len() - self.cursor).min(output.len() - output_offset);
-			let source = &self.current[self.cursor..self.cursor + count];
+			let current = self.current.as_ref().expect("received a playback chunk");
+			let count = (current.len - self.cursor).min(output.len() - output_offset);
+			let source = &current.samples[self.cursor..self.cursor + count];
 			let destination = &mut output[output_offset..output_offset + count];
 			if gain == 1.0 {
 				destination.copy_from_slice(source);
@@ -377,9 +445,13 @@ impl Renderer {
 				self.sounding = true;
 				self.fade_in = 0;
 			}
+			let finished = self.cursor + count == current.len;
 			self.ramp(destination);
 			self.cursor += count;
 			output_offset += count;
+			if finished {
+				self.current = None;
+			}
 		}
 		output_offset
 	}
@@ -473,10 +545,51 @@ mod tests {
 	/// Renderer plus its writer; `fade` zero keeps sample values exact for
 	/// tests that assert queue and reserve mechanics.
 	fn renderer(drain_callbacks: usize, reserve: usize, fade: usize) -> (PlaybackWriter, Renderer) {
-		let state = Arc::new(PlaybackState::new());
-		let (tx, rx) = flume::unbounded();
-		let writer = PlaybackWriter { tx, state: Arc::clone(&state) };
-		(writer, Renderer::new(rx, state, drain_callbacks, reserve, fade))
+		let (writer, rx) = PlaybackWriter::channel();
+		let renderer = Renderer::new(rx, &writer, drain_callbacks, reserve, fade);
+		(writer, renderer)
+	}
+
+	#[test]
+	fn playback_reuses_only_finished_blocks_and_never_plays_the_unused_tail() {
+		let (writer, mut renderer) = renderer(LOCAL_DRAIN_CALLBACKS, 0, 0);
+		let block: Arc<[f32]> = Arc::new([1.0, 2.0, 3.0, 99.0]);
+		let allocation = block.as_ptr();
+		writer
+			.write_block(3, || block, |samples| assert_eq!(samples, &[1.0, 2.0, 3.0]))
+			.expect("stream is open");
+		let mut output = [0.0; 2];
+		renderer.fill(&mut output);
+		assert_eq!(output, [1.0, 2.0]);
+		assert!(writer.take_block(1).is_none(), "last sample is still in use");
+		renderer.fill(&mut output);
+		assert_eq!(output, [3.0, 0.0]);
+
+		writer.write(&[4.0]).expect("stream is open");
+		renderer.fill(&mut output);
+		assert_eq!(output, [4.0, 0.0]);
+		let returned = writer.take_block(4).expect("full block returned");
+		assert_eq!(returned.as_ptr(), allocation);
+	}
+
+	#[test]
+	fn playback_pool_limits_retention_without_limiting_queue_admission() {
+		let (writer, mut renderer) = renderer(LOCAL_DRAIN_CALLBACKS, 0, 0);
+		let mut large = vec![0.5; PLAYBACK_POOL_SAMPLES + 1];
+		writer.write(&large).expect("large writes are accepted");
+		renderer.fill(&mut large);
+		assert!(large.iter().all(|&sample| sample == 0.5));
+		assert!(writer.take_block(1).is_none(), "oversized block was retained");
+
+		let mut output = [0.0; PLAYBACK_POOL_BLOCKS + 3];
+		for i in 0..output.len() {
+			writer.write(&[i as f32]).expect("burst is accepted");
+		}
+		renderer.fill(&mut output);
+		for (i, sample) in output.into_iter().enumerate() {
+			assert_eq!(sample, i as f32);
+		}
+		assert_eq!(std::iter::from_fn(|| writer.take_block(1)).count(), PLAYBACK_POOL_BLOCKS);
 	}
 
 	#[test]

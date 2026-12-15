@@ -1,7 +1,7 @@
 //! zsh/terminfo and zsh/termcap: `echoti`, `echotc`, `$terminfo`,
-//! `$termcap` over the host's terminfo database (`xterm-256color`, `dumb`,
-//! `vt52`, `4410-w` from the system directory; the test shell exports no
-//! `TERMINFO`, `HOME`, nor `TERM` unless a test sets it). Expected output
+//! `$termcap` over the host's terminfo database (`xterm-256color`, `vt52`,
+//! `4410-w`) or a private compiled entry (`dumb`). The test shell exports no
+//! `TERMINFO`, `HOME`, nor `TERM` unless a test sets it. Expected output
 //! comes from `/bin/zsh -f -c` 5.9 run
 //! with `env -i PATH=/usr/bin:/bin`.
 
@@ -14,7 +14,14 @@ use crate::{
 
 /// Run `src` as `zsh -c src`: stdout, stderr, status.
 fn zsh(src: &str) -> (String, String, i32) {
-	let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
+	zsh_env(src, &[])
+}
+
+fn zsh_env(src: &str, env: &[(&str, &[u8])]) -> (String, String, i32) {
+	let mut init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
+	for &(name, value) in env {
+		init.env.push((BString::from(name), BString::from(value)));
+	}
 	let mut rig = Rig::new(FakeHost::new(), init);
 	let status = rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
 	(
@@ -155,10 +162,32 @@ fn scans_list_the_held_terminal() {
 /// `TERM=dumb`: no `cup`, no `colors`; the screen size fallback (`lines` 24).
 #[test]
 fn dumb_terminal() {
-	let (out, err, status) = zsh(
+	// Legacy tic format: names, am, cols#80, 130 string offsets, string table.
+	// Leave lines absent so setupterm supplies the fallback, not the fixture.
+	const DUMB: &[u8] = &{
+		let mut entry = [0xff; 308]; // absent string offsets are -1
+		let (header, body) = entry.split_at_mut(12);
+		header.copy_from_slice(&[0x1a, 1, 24, 0, 2, 0, 1, 0, 130, 0, 8, 0]);
+		let (caps, body) = body.split_at_mut(28);
+		caps.copy_from_slice(b"dumb|80-column dumb tty\0\0\x01\x50\0");
+		let (offsets, strings) = body.split_at_mut(130 * 2);
+		let (offsets, _) = offsets.as_chunks_mut::<2>();
+		offsets[1] = 0i16.to_le_bytes(); // bel
+		offsets[2] = 2i16.to_le_bytes(); // cr
+		offsets[11] = 4i16.to_le_bytes(); // cud1
+		offsets[129] = 6i16.to_le_bytes(); // ind
+		strings.copy_from_slice(b"\x07\0\r\0\n\0\n\0");
+		entry
+	};
+	let db = tempfile::tempdir().unwrap();
+	let leaf = db.path().join("d");
+	std::fs::create_dir(&leaf).unwrap();
+	std::fs::write(leaf.join("dumb"), DUMB).unwrap();
+	let (out, err, status) = zsh_env(
 		"TERM=dumb; echoti cup 1 2; echo $?; echoti colors; echo $?; echotc co; echo $?; print -r \
 		 -- ${(kv)terminfo[(I)co*]}; print -r -- ${#terminfo} ${#termcap} ${+terminfo[colors]} \
 		 ${+terminfo[bw]}; print -r -- ${(qqqq)${(kv)terminfo}}; print -r -- ${(qqqq)${(kv)termcap}}",
+		&[("TERMINFO", db.path().as_os_str().as_encoded_bytes())],
 	);
 	assert_eq!(
 		out,
@@ -208,15 +237,7 @@ fn unknown_or_unset_term() {
 
 /// Run `src` as `zsh -c src` with `TERM=term` in the environment.
 fn zsh_term(src: &str, term: &str) -> (String, String, i32) {
-	let mut init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
-	init.env.push((BString::from("TERM"), BString::from(term)));
-	let mut rig = Rig::new(FakeHost::new(), init);
-	let status = rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
-	(
-		String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned(),
-		String::from_utf8_lossy(&rig.host.stderr.bytes()).into_owned(),
-		status,
-	)
+	zsh_env(src, &[("TERM", term.as_bytes())])
 }
 
 /// With `TERM` exported, the module's boot has ncurses `setupterm` it: listings

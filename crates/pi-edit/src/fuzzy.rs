@@ -7,9 +7,8 @@ use std::{cell::LazyCell, collections::HashMap, fmt::Write, ops::Range};
 use crate::{
 	error::EditError,
 	text::{
-		adjust_indentation, count_leading_whitespace, fuzzy_character, is_non_empty_line, js_trim,
-		js_trim_end, js_trim_start, normalize_for_fuzzy, normalize_to_lf, normalize_unicode,
-		utf16_len,
+		adjust_indentation, count_leading_whitespace, fuzzy_character, js_trim, js_trim_end,
+		js_trim_start, normalize_for_fuzzy, normalize_to_lf, normalize_unicode, utf16_len,
 	},
 };
 
@@ -316,8 +315,12 @@ const fn no_context_match(confidence: f64) -> ContextLineResult {
 	}
 }
 
-#[allow(clippy::suspicious_operation_groupings, reason = "paired index bounds are intentional")]
 fn levenshtein_slices<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+	levenshtein_with_row(a, b, &mut Vec::new())
+}
+
+#[allow(clippy::suspicious_operation_groupings, reason = "paired index bounds are intentional")]
+fn levenshtein_with_row<T: PartialEq>(a: &[T], b: &[T], row: &mut Vec<usize>) -> usize {
 	if a == b {
 		return 0;
 	}
@@ -344,7 +347,8 @@ fn levenshtein_slices<T: PartialEq>(a: &[T], b: &[T]) -> usize {
 		std::mem::swap(&mut longer, &mut shorter);
 	}
 
-	let mut row: Vec<usize> = (0..=shorter.len()).collect();
+	row.clear();
+	row.extend(0..=shorter.len());
 	for (line, a_elem) in longer.iter().enumerate() {
 		let mut diagonal = row[0];
 		row[0] = line + 1;
@@ -732,53 +736,81 @@ fn line_breaks(bytes: &[u8]) -> usize {
 	bytes.split(|byte| *byte == b'\n').count() - 1
 }
 
-fn relative_indent_depths(lines: &[&str]) -> Vec<usize> {
-	let indents: Vec<usize> = lines
-		.iter()
-		.map(|line| count_leading_whitespace(line))
-		.collect();
-	let non_empty_indents: Vec<usize> = lines
-		.iter()
-		.zip(&indents)
-		.filter_map(|(line, indent)| is_non_empty_line(line).then_some(*indent))
-		.collect();
-	let min_indent = non_empty_indents.iter().copied().min().unwrap_or(0);
-	let indent_unit = non_empty_indents
-		.iter()
-		.filter_map(|indent| indent.checked_sub(min_indent))
-		.filter(|step| *step > 0)
-		.min()
-		.unwrap_or(1);
-	lines
-		.iter()
-		.zip(indents)
-		.map(|(line, indent)| {
-			if !is_non_empty_line(line) || indent_unit == 0 {
-				0
-			} else {
-				((indent - min_indent) as f64 / indent_unit as f64).round() as usize
-			}
-		})
-		.collect()
+/// The body and leading whitespace are fixed; depth is relative to each window.
+struct FuzzyRow {
+	body:   String,
+	len:    usize,
+	indent: usize,
 }
 
-fn normalize_lines(lines: &[&str], include_depth: bool) -> Vec<String> {
-	let depths = include_depth.then(|| relative_indent_depths(lines));
-	lines
-		.iter()
-		.enumerate()
-		.map(|(index, line)| {
-			let trimmed = js_trim(line);
-			let prefix = depths
-				.as_ref()
-				.map_or_else(|| "|".to_owned(), |values| format!("{}|", values[index]));
-			if trimmed.is_empty() {
-				prefix
-			} else {
-				prefix + &normalize_for_fuzzy(trimmed)
-			}
-		})
-		.collect()
+impl FuzzyRow {
+	fn new(line: &str) -> Self {
+		let body = normalize_for_fuzzy(line);
+		let len = body.chars().count();
+		Self { body, len, indent: count_leading_whitespace(line) }
+	}
+}
+
+fn normalize_rows(lines: &[&str]) -> Vec<FuzzyRow> {
+	lines.iter().map(|line| FuzzyRow::new(line)).collect()
+}
+
+/// The two smallest distinct non-blank indents determine the base and unit.
+fn relative_depths(rows: &[FuzzyRow]) -> impl Iterator<Item = usize> {
+	let mut base = usize::MAX;
+	let mut next = usize::MAX;
+	for row in rows {
+		if row.len == 0 {
+			continue;
+		}
+		if row.indent < base {
+			next = base;
+			base = row.indent;
+		} else if row.indent > base {
+			next = next.min(row.indent);
+		}
+	}
+	let unit = if next == usize::MAX { 1 } else { next - base };
+	rows.iter().map(move |row| {
+		if row.len == 0 || row.indent == base {
+			0
+		} else {
+			((row.indent - base) as f64 / unit as f64).round() as usize
+		}
+	})
+}
+
+#[derive(Default)]
+struct DistanceScratch {
+	row:    Vec<usize>,
+	left:   Vec<char>,
+	right:  Vec<char>,
+	prefix: String,
+}
+
+impl DistanceScratch {
+	fn bodies(&mut self, a: &FuzzyRow, b: &FuzzyRow) -> usize {
+		if a.len == a.body.len() && b.len == b.body.len() {
+			return levenshtein_with_row(a.body.as_bytes(), b.body.as_bytes(), &mut self.row);
+		}
+		self.left.clear();
+		self.right.clear();
+		self.left.extend(a.body.chars());
+		self.right.extend(b.body.chars());
+		levenshtein_with_row(&self.left, &self.right, &mut self.row)
+	}
+
+	/// Only differing depths need explicit prefixes: edits can cross `|`.
+	fn different_depths(&mut self, a: &FuzzyRow, b: &FuzzyRow, da: usize, db: usize) -> usize {
+		for (buffer, line, depth) in [(&mut self.left, a, da), (&mut self.right, b, db)] {
+			self.prefix.clear();
+			write!(self.prefix, "{depth}|").unwrap();
+			buffer.clear();
+			buffer.extend(self.prefix.chars());
+			buffer.extend(line.body.chars());
+		}
+		levenshtein_with_row(&self.left, &self.right, &mut self.row)
+	}
 }
 
 fn line_offsets(lines: &[&str]) -> Vec<usize> {
@@ -791,120 +823,106 @@ fn line_offsets(lines: &[&str]) -> Vec<usize> {
 	offsets
 }
 
-/// A window at or above the similarity threshold.
-#[derive(Debug)]
+#[derive(Clone, Copy)]
 struct FuzzyCandidate {
 	/// 0-based start line.
-	start:   usize,
+	start:  usize,
 	/// Character edits between the target and the window, summed over lines
 	/// in the normalized scoring space.
-	errors:  usize,
-	matched: FuzzyMatch,
+	errors: usize,
+	score:  f64,
 }
 
-#[derive(Debug)]
+#[derive(Default)]
 struct BestFuzzyMatch {
-	best:            Option<FuzzyMatch>,
+	best:            Option<FuzzyCandidate>,
 	above_threshold: Vec<FuzzyCandidate>,
 }
 
-fn best_fuzzy_match_core(
-	content_lines: &[&str],
-	target_lines: &[&str],
-	offsets: &[usize],
-	threshold: f64,
-	include_depth: bool,
-	excluded_ranges: &[ExcludedRange],
-) -> BestFuzzyMatch {
-	let target_normalized: Vec<Vec<char>> = normalize_lines(target_lines, include_depth)
-		.iter()
-		.map(|line| line.chars().collect())
-		.collect();
-	let mut best = None;
-	let mut best_score = -1.0;
-	let mut above_threshold = Vec::new();
-	for start in 0..=content_lines.len() - target_lines.len() {
-		let start_index = offsets[start];
-		let end_line = start + target_lines.len() - 1;
-		let end_index = (offsets[end_line] + content_lines[end_line].len()).max(start_index + 1);
-		if overlaps_excluded(start_index, end_index, excluded_ranges) {
-			continue;
+impl BestFuzzyMatch {
+	/// Only the highest score can win, and an exact tie stays ambiguous.
+	fn accepted(&self) -> bool {
+		let Some(best) = self.best else { return false };
+		if self.above_threshold.len() < 2 {
+			return self.above_threshold.len() == 1;
 		}
-		let window = &content_lines[start..start + target_lines.len()];
-		let mut errors = 0;
-		let mut total = 0.0;
-		for (target, actual) in target_normalized
-			.iter()
-			.zip(normalize_lines(window, include_depth))
-		{
-			let actual: Vec<char> = actual.chars().collect();
-			let max_len = target.len().max(actual.len());
-			let distance = levenshtein_slices(target, &actual);
-			errors += distance;
-			total += if max_len == 0 {
-				1.0
-			} else {
-				1.0 - distance as f64 / max_len as f64
-			};
+		// The best is the sole window within 2·e*+1 edits of the target
+		// (Wu & Manber, TR 91-11, §3.3) iff every sibling exceeds its band.
+		let mut band = true;
+		let mut second = 0.0_f64;
+		for candidate in &self.above_threshold {
+			if candidate.start != best.start {
+				second = second.max(candidate.score);
+				band &= candidate.errors > 2 * best.errors + 1;
+			}
 		}
-		let score = total / target_lines.len() as f64;
-		let candidate = || FuzzyMatch {
-			actual_text: window.join("\n"),
-			start_index,
-			start_line: start as u32 + 1,
-			confidence: score,
-		};
-		if score >= threshold {
-			above_threshold.push(FuzzyCandidate { start, errors, matched: candidate() });
-		}
-		if score > best_score {
-			best_score = score;
-			best = Some(candidate());
-		}
+		let gap =
+			best.score >= DOMINANT_FUZZY_MIN_CONFIDENCE && best.score - second >= DOMINANT_FUZZY_DELTA;
+		best.score > second && (gap || band)
 	}
-	BestFuzzyMatch { best, above_threshold }
+}
+
+fn depth_prefix_len(depth: usize) -> usize {
+	// Decimal digits followed by `|`.
+	depth.max(1).ilog10() as usize + 2
 }
 
 fn best_fuzzy_match(
-	content: &str,
-	target: &str,
+	lines: &[FuzzyRow],
+	target: &[FuzzyRow],
 	threshold: f64,
-	excluded_ranges: &[ExcludedRange],
+	excluded: impl Fn(usize) -> bool,
+	scratch: &mut DistanceScratch,
 ) -> BestFuzzyMatch {
-	let content_lines: Vec<&str> = content.split('\n').collect();
-	let target_lines: Vec<&str> = target.split('\n').collect();
-	if target.is_empty() || target_lines.len() > content_lines.len() {
-		return BestFuzzyMatch { best: None, above_threshold: Vec::new() };
-	}
-	let offsets = line_offsets(&content_lines);
-	let mut result = best_fuzzy_match_core(
-		&content_lines,
-		&target_lines,
-		&offsets,
-		threshold,
-		true,
-		excluded_ranges,
-	);
-	if result
-		.best
-		.as_ref()
-		.is_some_and(|best| best.confidence < threshold && best.confidence >= FALLBACK_THRESHOLD)
-	{
-		let without_depth = best_fuzzy_match_core(
-			&content_lines,
-			&target_lines,
-			&offsets,
-			threshold,
-			false,
-			excluded_ranges,
-		);
-		if without_depth.best.as_ref().is_some_and(|candidate| {
-			result
-				.best
-				.as_ref()
-				.is_none_or(|best| candidate.confidence > best.confidence)
-		}) {
-			result = without_depth;
+	let target_depths: Vec<_> = relative_depths(target).collect();
+	let mut result = BestFuzzyMatch::default();
+	for include_depth in [true, false] {
+		for (start, window) in lines.windows(target.len()).enumerate() {
+			if excluded(start) {
+				continue;
+			}
+			let mut depths = relative_depths(window);
+			// Removing a shared prefix preserves distance and only shrinks the
+			// denominator. Such windows cannot improve on the first pass.
+			if !include_depth && depths.by_ref().eq(target_depths.iter().copied()) {
+				continue;
+			}
+			let mut errors = 0;
+			let mut total = 0.0;
+			for ((actual, expected), &dt) in window.iter().zip(target).zip(&target_depths) {
+				let (distance, max_len) = if include_depth {
+					let da = depths.next().unwrap();
+					if da == dt {
+						let len = actual.len.max(expected.len) + depth_prefix_len(dt);
+						(scratch.bodies(actual, expected), len)
+					} else {
+						let len =
+							(actual.len + depth_prefix_len(da)).max(expected.len + depth_prefix_len(dt));
+						(scratch.different_depths(actual, expected, da, dt), len)
+					}
+				} else {
+					// The depth-free pass still includes the shared `|`.
+					(scratch.bodies(actual, expected), actual.len.max(expected.len) + 1)
+				};
+				errors += distance;
+				total += 1.0 - distance as f64 / max_len as f64;
+			}
+			let score = total / target.len() as f64;
+			let candidate = FuzzyCandidate { start, errors, score };
+			if score >= threshold {
+				result.above_threshold.push(candidate);
+			}
+			if result.best.is_none_or(|best| score > best.score) {
+				result.best = Some(candidate);
+			}
+		}
+		// Retry only a near miss: no previous window cleared the threshold.
+		// Strict improvement above keeps the first pass on a tie.
+		if !result
+			.best
+			.is_some_and(|best| best.score < threshold && best.score >= FALLBACK_THRESHOLD)
+		{
+			break;
 		}
 	}
 	result
@@ -913,46 +931,50 @@ fn best_fuzzy_match(
 /// Locate `target` in `content`: exact first, then fuzzy when allowed.
 /// Excluded ranges are invisible to both passes.
 pub fn find_match(content: &str, target: &str, options: &FindMatchOptions<'_>) -> MatchOutcome {
-	find_ranked_match(content, target, options, true).0
-}
-
-/// [`find_match`], plus the 0-based start line and score of every
-/// above-threshold fuzzy window, so a caller can tell the best-ranked windows
-/// from the rest. Without `exact`, only whole-line windows are considered:
-/// a byte-level hit inside a line never becomes a line placement.
-fn find_ranked_match(
-	content: &str,
-	target: &str,
-	options: &FindMatchOptions<'_>,
-	exact: bool,
-) -> (MatchOutcome, Vec<(usize, f64)>) {
 	if target.is_empty() {
-		return (MatchOutcome::default(), Vec::new());
+		return MatchOutcome::default();
 	}
-	if exact && let Some(found) = find_exact_match_outcome(content, target, options.excluded_ranges)
-	{
-		return (found, Vec::new());
+	if let Some(found) = find_exact_match_outcome(content, target, options.excluded_ranges) {
+		return found;
 	}
-	let threshold = options.threshold.unwrap_or(DEFAULT_FUZZY_THRESHOLD);
-	let result = best_fuzzy_match(content, target, threshold, options.excluded_ranges);
-	let Some(best) = result.best else {
-		return (MatchOutcome::default(), Vec::new());
+	let lines: Vec<_> = content.split('\n').collect();
+	let target_lines: Vec<_> = target.split('\n').collect();
+	if target_lines.len() > lines.len() {
+		return MatchOutcome::default();
+	}
+	let offsets = line_offsets(&lines);
+	let bounds = |start: usize| {
+		let last = start + target_lines.len() - 1;
+		offsets[start]..offsets[last] + lines[last].len()
 	};
-	let ranks = result
-		.above_threshold
-		.iter()
-		.map(|candidate| (candidate.start, candidate.matched.confidence))
-		.collect();
+	let result = best_fuzzy_match(
+		&normalize_rows(&lines),
+		&normalize_rows(&target_lines),
+		options.threshold.unwrap_or(DEFAULT_FUZZY_THRESHOLD),
+		|start| {
+			let range = bounds(start);
+			overlaps_excluded(range.start, range.end.max(range.start + 1), options.excluded_ranges)
+		},
+		&mut DistanceScratch::default(),
+	);
+	let Some(candidate) = result.best else {
+		return MatchOutcome::default();
+	};
+	let range = bounds(candidate.start);
+	let best = FuzzyMatch {
+		start_index: range.start,
+		start_line:  candidate.start as u32 + 1,
+		actual_text: content[range].to_owned(),
+		confidence:  candidate.score,
+	};
 	let above_threshold_count = result.above_threshold.len();
-	if options.allow_fuzzy && best.confidence >= threshold && above_threshold_count == 1 {
-		return (
-			MatchOutcome {
-				matched: Some(best.clone()),
-				closest: Some(best),
-				..MatchOutcome::default()
-			},
-			ranks,
-		);
+	let accepted = options.allow_fuzzy && result.accepted();
+	if accepted && above_threshold_count == 1 {
+		return MatchOutcome {
+			matched: Some(best.clone()),
+			closest: Some(best),
+			..MatchOutcome::default()
+		};
 	}
 	let (occurrence_lines, occurrence_previews) = if above_threshold_count > 1 {
 		let starts = result
@@ -969,7 +991,7 @@ fn find_ranked_match(
 					.collect(),
 			),
 			Some(preview_windows(
-				&file_lines(content).collect::<Vec<_>>(),
+				&lines[..lines.len() - usize::from(content.ends_with('\n'))],
 				&starts,
 				MAX_RECORDED_MATCHES,
 				OCCURRENCE_PREVIEW_CONTEXT,
@@ -978,48 +1000,15 @@ fn find_ranked_match(
 	} else {
 		(None, None)
 	};
-	// Several windows clear the threshold. Only the best-scoring one may be
-	// taken, and only when it clearly leads: either by the similarity gap, or
-	// as the sole window within 2·e*+1 character edits, e* being the fewest
-	// any window needs. The band adapts Wu & Manber's error schedule (TR
-	// 91-11, §3.3), used there for search cost; exact ties always stay
-	// ambiguous (Ratcliff & Metzener, DDJ 1988: weigh how closely grouped the
-	// candidates are).
-	let mut ranked = result.above_threshold.iter().collect::<Vec<_>>();
-	ranked.sort_by(|a, b| b.matched.confidence.total_cmp(&a.matched.confidence));
-	let fewest = ranked
-		.iter()
-		.map(|candidate| candidate.errors)
-		.min()
-		.unwrap_or(0);
-	let standout = match ranked.as_slice() {
-		[first, second, ..]
-			if options.allow_fuzzy && first.matched.confidence > second.matched.confidence =>
-		{
-			let gap = first.matched.confidence >= DOMINANT_FUZZY_MIN_CONFIDENCE
-				&& first.matched.confidence - second.matched.confidence >= DOMINANT_FUZZY_DELTA;
-			let band = ranked
-				.iter()
-				.filter(|candidate| candidate.errors <= 2 * fewest + 1)
-				.count()
-				== 1
-				&& first.errors == fewest;
-			(gap || band).then(|| first.matched.clone())
-		},
-		_ => None,
-	};
-	(
-		MatchOutcome {
-			dominant_fuzzy: standout.is_some().then_some(true),
-			matched: standout,
-			closest: Some(best),
-			fuzzy_matches: Some(above_threshold_count),
-			occurrence_lines,
-			occurrence_previews,
-			..MatchOutcome::default()
-		},
-		ranks,
-	)
+	MatchOutcome {
+		dominant_fuzzy: accepted.then_some(true),
+		matched: accepted.then(|| best.clone()),
+		closest: Some(best),
+		fuzzy_matches: Some(above_threshold_count),
+		occurrence_lines,
+		occurrence_previews,
+		..MatchOutcome::default()
+	}
 }
 
 fn matches_at<T>(
@@ -1034,29 +1023,29 @@ fn matches_at<T>(
 		.all(|(offset, expected)| compare(&lines[index + offset], expected))
 }
 
-fn fuzzy_score_at(lines: &[String], pattern: &[String], index: usize, min_score: f64) -> f64 {
+fn fuzzy_score_at(
+	lines: &[FuzzyRow],
+	pattern: &[FuzzyRow],
+	index: usize,
+	min_score: f64,
+	scratch: &mut DistanceScratch,
+) -> f64 {
 	let count = pattern.len();
 	let mut total = 0.0;
 	for (offset, pat) in pattern.iter().enumerate() {
 		let line = &lines[index + offset];
-		if line == pat {
+		if line.body == pat.body {
 			total += 1.0;
 			continue;
 		}
 		let remaining = count - offset - 1;
-		let line_len = line.chars().count();
-		let pat_len = pat.chars().count();
-		let max_len = line_len.max(pat_len);
-		let upper_bound = if max_len == 0 {
-			1.0
-		} else {
-			1.0 - line_len.abs_diff(pat_len) as f64 / max_len as f64
-		};
+		let max_len = line.len.max(pat.len);
+		let upper_bound = 1.0 - line.len.abs_diff(pat.len) as f64 / max_len as f64;
 		if (total + upper_bound + remaining as f64) / (count as f64) < min_score {
 			return total / count as f64;
 		}
 		if upper_bound > 0.0 {
-			total += similarity(line, pat);
+			total += 1.0 - scratch.bodies(line, pat) as f64 / max_len as f64;
 		}
 		if (total + remaining as f64) / (count as f64) < min_score {
 			return total / count as f64;
@@ -1106,7 +1095,7 @@ fn strip_comment_prefix(line: &str) -> &str {
 	js_trim_start(without)
 }
 
-type NormalizedSequence = (Vec<String>, Vec<String>);
+type NormalizedSequence = (Vec<FuzzyRow>, Vec<FuzzyRow>);
 
 fn run_sequence_passes(
 	lines: &[&str],
@@ -1150,13 +1139,17 @@ fn run_sequence_passes(
 	}
 	let (lines_normalized, pattern_normalized) = LazyCell::force(normalized);
 	let prefix = collect_indexed_matches(from, to, |index| {
-		matches_at(lines_normalized, pattern_normalized, index, |a, b| norm_starts_with(a, b))
+		matches_at(lines_normalized, pattern_normalized, index, |a, b| {
+			norm_starts_with(&a.body, &b.body)
+		})
 	});
 	if let Some(result) = sequence_result(prefix, 0.965, SequenceMatchStrategy::Prefix) {
 		return Some(result);
 	}
 	let substring = collect_indexed_matches(from, to, |index| {
-		matches_at(lines_normalized, pattern_normalized, index, |a, b| norm_includes(a, b))
+		matches_at(lines_normalized, pattern_normalized, index, |a, b| {
+			norm_includes(&a.body, &b.body)
+		})
 	});
 	sequence_result(substring, 0.94, SequenceMatchStrategy::Substring)
 }
@@ -1268,12 +1261,7 @@ fn seek_in_scope(
 	allow_fuzzy: bool,
 ) -> SequenceSearchResult {
 	let search_start = if eof { max_start } else { 0 };
-	let normalized = LazyCell::new(|| {
-		let normalize = |items: &[&str]| -> Vec<String> {
-			items.iter().map(|line| normalize_for_fuzzy(line)).collect()
-		};
-		(normalize(lines), normalize(pattern))
-	});
+	let normalized = LazyCell::new(|| (normalize_rows(lines), normalize_rows(pattern)));
 	if let Some(result) =
 		run_sequence_passes(lines, pattern, search_start, max_start, allow_fuzzy, &normalized)
 	{
@@ -1291,11 +1279,17 @@ fn seek_in_scope(
 
 	// Windows at or above the threshold, eof-first when anchored at EOF.
 	let (lines_normalized, pattern_normalized) = LazyCell::force(&normalized);
+	let mut scratch = DistanceScratch::default();
 	let scored: Vec<(usize, f64)> = (search_start..=max_start)
 		.chain(0..search_start)
 		.filter_map(|index| {
-			let score =
-				fuzzy_score_at(lines_normalized, pattern_normalized, index, SEQUENCE_FUZZY_THRESHOLD);
+			let score = fuzzy_score_at(
+				lines_normalized,
+				pattern_normalized,
+				index,
+				SEQUENCE_FUZZY_THRESHOLD,
+				&mut scratch,
+			);
 			(score >= SEQUENCE_FUZZY_THRESHOLD).then_some((index, score))
 		})
 		.collect();
@@ -1339,67 +1333,65 @@ fn seek_in_scope(
 		};
 	}
 
-	let pattern_text = pattern.join("\n");
-	let content_text = lines.join("\n");
-	// Whole-line windows only: a byte-level hit inside a line is no placement
-	// of the pattern's lines.
-	let (outcome, ranks) = find_ranked_match(
-		&content_text,
-		&pattern_text,
-		&FindMatchOptions {
-			allow_fuzzy:     true,
-			threshold:       Some(CHARACTER_MATCH_THRESHOLD),
-			excluded_ranges: &[],
-		},
-		false,
+	if pattern == [""] {
+		return no_sequence_match(0.0, None);
+	}
+	// The character pass searches whole LF-delimited rows. Reuse the sequence
+	// bodies unless an input element itself spans multiple rows.
+	let split_rows = |items: &[&str]| {
+		items.iter().any(|line| line.contains('\n')).then(|| {
+			items
+				.iter()
+				.flat_map(|line| line.split('\n'))
+				.map(FuzzyRow::new)
+				.collect::<Vec<_>>()
+		})
+	};
+	let split_lines = split_rows(lines);
+	let split_pattern = split_rows(pattern);
+	let result = best_fuzzy_match(
+		split_lines.as_deref().unwrap_or(lines_normalized),
+		split_pattern.as_deref().unwrap_or(pattern_normalized),
+		CHARACTER_MATCH_THRESHOLD,
+		|_| false,
+		&mut scratch,
 	);
-	let line_of = |byte: usize| content_text[..byte].bytes().filter(|b| *b == b'\n').count();
-	// `find_match` only returns a match that is unique or dominant.
-	if let Some(matched) = outcome.matched.as_ref()
-		&& line_of(matched.start_index) <= max_start
-	{
-		let line_index = line_of(matched.start_index);
+	let Some(best) = result.best else {
+		return no_sequence_match(0.0, None);
+	};
+	if result.accepted() && best.start <= max_start {
+		let line_index = best.start;
 		return SequenceSearchResult {
 			index:         Some(line_index),
-			confidence:    matched.confidence,
+			confidence:    best.score,
 			match_count:   Some(1),
 			match_indices: Some(vec![line_index]),
 			top_indices:   None,
 			strategy:      Some(SequenceMatchStrategy::Character),
 		};
 	}
-	let Some(count) = outcome
-		.occurrences
-		.or(outcome.fuzzy_matches)
-		.filter(|count| *count > 1)
-	else {
+	let count = result.above_threshold.len();
+	if count < 2 {
 		return no_sequence_match(0.0, None);
-	};
-	let mut indices: Vec<usize> = outcome
-		.occurrence_lines
-		.unwrap_or_default()
+	}
+	let indices = result
+		.above_threshold
 		.iter()
-		.map(|line| *line as usize - 1)
+		.map(|candidate| candidate.start)
 		.filter(|index| *index <= max_start)
 		.collect();
-	indices.dedup();
-	// Fuzzy windows rank by score; a line hint may only choose among the best.
-	let best = ranks
+	// A line hint may only choose among the best-scoring windows.
+	let top = result
+		.above_threshold
 		.iter()
-		.map(|(_, score)| *score)
-		.fold(0.0_f64, f64::max);
-	let top = (!ranks.is_empty()).then(|| {
-		ranks
-			.iter()
-			.filter(|(_, score)| *score == best)
-			.map(|(index, _)| *index)
-			.collect()
-	});
+		.filter(|candidate| candidate.score == best.score)
+		.map(|candidate| candidate.start)
+		.collect();
 	SequenceSearchResult {
 		match_indices: Some(indices),
-		top_indices: top,
+		top_indices: Some(top),
 		strategy: Some(SequenceMatchStrategy::Character),
-		..no_sequence_match(best, Some(count))
+		..no_sequence_match(best.score, Some(count))
 	}
 }
 
@@ -1419,16 +1411,15 @@ pub fn find_closest_sequence_match(
 	}
 	let max_start = lines.len() - pattern.len();
 	let search_start = if eof { max_start } else { start };
-	let lines_normalized: Vec<String> = lines.iter().map(|line| normalize_for_fuzzy(line)).collect();
-	let pattern_normalized: Vec<String> = pattern
-		.iter()
-		.map(|line| normalize_for_fuzzy(line))
-		.collect();
+	let lines_normalized = normalize_rows(lines);
+	let pattern_normalized = normalize_rows(pattern);
+	let mut scratch = DistanceScratch::default();
 	let mut best_index = None;
 	let mut best_score = 0.0;
 	if search_start <= max_start {
 		for index in search_start..=max_start {
-			let score = fuzzy_score_at(&lines_normalized, &pattern_normalized, index, best_score);
+			let score =
+				fuzzy_score_at(&lines_normalized, &pattern_normalized, index, best_score, &mut scratch);
 			if score > best_score {
 				best_score = score;
 				best_index = Some(index);
@@ -1437,7 +1428,8 @@ pub fn find_closest_sequence_match(
 	}
 	if eof && search_start > start {
 		for index in start..search_start {
-			let score = fuzzy_score_at(&lines_normalized, &pattern_normalized, index, best_score);
+			let score =
+				fuzzy_score_at(&lines_normalized, &pattern_normalized, index, best_score, &mut scratch);
 			if score > best_score {
 				best_score = score;
 				best_index = Some(index);
@@ -1950,6 +1942,37 @@ mod tests {
 		let varied =
 			find_match("  a\n    b\n   c\n    d", "  a\n    b\n    c\n    d", &options(true));
 		assert!(varied.matched.is_some());
+	}
+
+	#[test]
+	fn character_ties_keep_source_order_but_closest_honors_eof() {
+		let lines = ["雪abcdefghik", "雪abcdefghik"];
+		let pattern = ["雪abcdefghij"];
+		let result = seek_sequence(&lines, &pattern, 0, true, true);
+		assert_eq!(result.strategy, Some(SequenceMatchStrategy::Character));
+		assert_eq!(result.index, None);
+		assert_eq!(result.confidence, 1.0 - 1.0 / 13.0);
+		assert_eq!(result.match_indices, Some(vec![0, 1]));
+		assert_eq!(result.top_indices, Some(vec![0, 1]));
+		assert_eq!(find_closest_sequence_match(&lines, &pattern, None, true).0, Some(1));
+		assert_eq!(find_closest_sequence_match(&lines, &pattern, None, false).0, Some(0));
+	}
+
+	#[test]
+	fn overlapping_windows_rebase_multi_digit_depths_and_keep_source_bytes() {
+		let block = format!("  root\n\u{a0}\n    step\n{}尾", " ".repeat(22));
+		let content = format!("前\n{block}\n");
+		let target = "root\n\n step\n          尾";
+		let found = find_match(&content, target, &options(true));
+		assert_eq!(
+			found.matched,
+			Some(FuzzyMatch {
+				actual_text: block,
+				start_index: "前\n".len(),
+				start_line:  2,
+				confidence:  1.0,
+			})
+		);
 	}
 
 	#[test]

@@ -8,7 +8,7 @@ use std::{
 
 use gix::{
 	bstr::{BStr, BString, ByteSlice},
-	diff::blob::platform::prepare_diff::Operation,
+	diff::blob::{self, platform::prepare_diff::Operation},
 };
 
 use super::{
@@ -33,10 +33,27 @@ struct FileChange {
 	worktree_new: bool,
 }
 
-struct Rendered {
-	text:    String,
-	added:   Option<u32>,
-	removed: Option<u32>,
+enum ChangeContent<'a> {
+	Gitlink,
+	Binary,
+	Text(TextChange<'a>),
+}
+
+struct TextChange<'a> {
+	algorithm: blob::Algorithm,
+	old:       Option<&'a [u8]>,
+	new:       Option<&'a [u8]>,
+}
+
+impl<'a> TextChange<'a> {
+	fn input(&self) -> blob::InternedInput<&'a [u8]> {
+		// Like git's xdiff, keep terminators: CRLF, LF and a missing final
+		// newline are distinct. `Outcome::interned_input()` strips them.
+		blob::InternedInput::new(
+			blob::sources::byte_lines(self.old.unwrap_or_default()),
+			blob::sources::byte_lines(self.new.unwrap_or_default()),
+		)
+	}
 }
 
 impl GitRepo {
@@ -54,13 +71,12 @@ impl GitRepo {
 		// Reuse the first patch's allocation; single-file requests need no
 		// joining copy. Reserve the remaining bytes once for multi-file patches.
 		let mut rendered = rendered.into_iter();
-		let Some(first) = rendered.next() else {
+		let Some(mut text) = rendered.next() else {
 			return Ok(String::new());
 		};
-		let mut text = first.text;
-		text.reserve_exact(rendered.as_slice().iter().map(|item| item.text.len()).sum());
+		text.reserve_exact(rendered.as_slice().iter().map(String::len).sum());
 		for item in rendered {
-			text.push_str(&item.text);
+			text.push_str(&item);
 		}
 		Ok(text)
 	}
@@ -78,16 +94,22 @@ impl GitRepo {
 	pub fn numstat(&self, options: &DiffOptions) -> Result<Vec<NumstatEntry>> {
 		let repo = self.gix()?;
 		let changes = collect_changes(&repo, options)?;
-		let rendered = render_changes(&repo, &changes, 0, false, None)?;
-		Ok(changes
-			.into_iter()
-			.zip(rendered)
-			.map(|(change, rendered)| NumstatEntry {
-				path:    change.new_path,
-				added:   rendered.added,
-				removed: rendered.removed,
-			})
-			.collect())
+		let mut cache = diff_cache(&repo, &changes)?;
+		let mut entries = Vec::with_capacity(changes.len());
+		for change in changes {
+			let (added, removed) = match prepare_change(&repo, &mut cache, &change)? {
+				ChangeContent::Gitlink if change.old_id == change.new_id => (Some(0), Some(0)),
+				ChangeContent::Gitlink => (change.new_mode.map(|_| 1), change.old_mode.map(|_| 1)),
+				ChangeContent::Binary => (None, None),
+				ChangeContent::Text(text) => {
+					let diff = blob::diff_with_slider_heuristics(text.algorithm, &text.input());
+					(Some(diff.count_additions()), Some(diff.count_removals()))
+				},
+			};
+			cache.clear_resource_cache_keep_allocation();
+			entries.push(NumstatEntry { path: change.new_path, added, removed });
+		}
+		Ok(entries)
 	}
 
 	/// Return whether the selected comparison contains at least one change.
@@ -136,7 +158,7 @@ impl GitRepo {
 		let mut cache = repo
 			.diff_resource_cache_for_tree_diff()
 			.map_err(|err| Error::backend("git diff --no-index", err))?;
-		render_change(&repo, &mut cache, &change, 3, binary, None).map(|rendered| rendered.text)
+		render_change(&repo, &mut cache, &change, 3, binary, None)
 	}
 
 	/// Render a commit header and its patch against its first parent.
@@ -190,7 +212,7 @@ impl GitRepo {
 		};
 		let changes = tree_changes(&repo, parent_tree.as_ref(), Some(&tree), &[])?;
 		for rendered in render_changes(&repo, &changes, 3, false, None)? {
-			text.push_str(&rendered.text);
+			text.push_str(&rendered);
 		}
 
 		let mut bytes = text.into_bytes();
@@ -622,13 +644,7 @@ fn map_hunk_error(err: std::io::Error, budget: Option<RenderBudget>) -> Error {
 	}
 }
 
-fn render_changes(
-	repo: &gix::Repository,
-	changes: &[FileChange],
-	context: u32,
-	binary_patch: bool,
-	max_bytes: Option<usize>,
-) -> Result<Vec<Rendered>> {
+fn diff_cache(repo: &gix::Repository, changes: &[FileChange]) -> Result<blob::Platform> {
 	let roots = if changes.iter().any(|change| change.worktree_new) {
 		gix::diff::blob::pipeline::WorktreeRoots {
 			old_root: None,
@@ -637,9 +653,19 @@ fn render_changes(
 	} else {
 		Default::default()
 	};
-	let mut cache = repo
-		.diff_resource_cache(gix::diff::blob::pipeline::Mode::ToGit, roots)
-		.map_err(|err| Error::backend("git diff", err))?;
+	repo
+		.diff_resource_cache(blob::pipeline::Mode::ToGit, roots)
+		.map_err(|err| Error::backend("git diff", err))
+}
+
+fn render_changes(
+	repo: &gix::Repository,
+	changes: &[FileChange],
+	context: u32,
+	binary_patch: bool,
+	max_bytes: Option<usize>,
+) -> Result<Vec<String>> {
+	let mut cache = diff_cache(repo, changes)?;
 	let mut out = Vec::with_capacity(changes.len());
 	let mut total = 0usize;
 	for change in changes {
@@ -655,7 +681,7 @@ fn render_changes(
 		let budget = max_bytes.map(|limit| RenderBudget { limit, already: total });
 		let rendered = render_change(repo, &mut cache, change, context, binary_patch, budget)?;
 		cache.clear_resource_cache_keep_allocation();
-		total += rendered.text.len();
+		total += rendered.len();
 		if let Some(limit) = max_bytes
 			&& total > limit
 		{
@@ -692,21 +718,18 @@ fn change_input_bytes(repo: &gix::Repository, change: &FileChange) -> usize {
 	blob_bytes(change.old_id).saturating_add(new_bytes)
 }
 
-fn render_change(
+fn prepare_change<'a>(
 	repo: &gix::Repository,
-	cache: &mut gix::diff::blob::Platform,
+	cache: &'a mut blob::Platform,
 	change: &FileChange,
-	context: u32,
-	binary_patch: bool,
-	budget: Option<RenderBudget>,
-) -> Result<Rendered> {
+) -> Result<ChangeContent<'a>> {
 	if change
 		.old_mode
 		.iter()
 		.chain(change.new_mode.iter())
 		.all(|mode| mode.kind() == gix::objs::tree::EntryKind::Commit)
 	{
-		return Ok(render_gitlink(change));
+		return Ok(ChangeContent::Gitlink);
 	}
 	let old_kind = change
 		.old_mode
@@ -739,87 +762,91 @@ fn render_change(
 	let prepared = cache
 		.prepare_diff()
 		.map_err(|err| Error::backend("git diff", err))?;
-
-	let mut text = String::new();
-	push_diff_header(&mut text, &change.old_path, &change.new_path);
-	// Callers receive the patch as a `String`, which cannot hold a text hunk of
-	// bytes that are not UTF-8. An appliable (`binary_patch`) render carries
-	// such content as a binary block instead; `git apply` takes either form.
-	let not_utf8 =
-		|data: Option<&[u8]>| data.is_some_and(|bytes| std::str::from_utf8(bytes).is_err());
-	let is_binary = match prepared.operation {
-		Operation::SourceOrDestinationIsBinary => true,
-		Operation::InternalDiff { .. } => {
-			binary_patch
-				&& (not_utf8(prepared.old.data.as_slice()) || not_utf8(prepared.new.data.as_slice()))
-		},
-		Operation::ExternalCommand { .. } => false,
-	};
-	let similarity = if change.similarity == Some(u8::MAX) {
-		compute_similarity(&prepared)
-	} else {
-		change.similarity
-	};
-	append_metadata(&mut text, change, similarity, binary_patch && is_binary);
-
-	if is_binary {
-		if binary_patch {
-			text.push_str("GIT binary patch\n");
-			let old = object_bytes(repo, change.old_id)?;
-			let new = object_bytes(repo, change.new_id)?;
-			append_binary_body(&mut text, &old, &new, budget)?;
-			append_binary_body(&mut text, &new, &old, budget)?;
-		} else {
-			text.push_str("Binary files ");
-			push_old_path(&mut text, change);
-			text.push_str(" and ");
-			push_new_path(&mut text, change);
-			text.push_str(" differ\n");
-		}
-		return Ok(Rendered { text, added: None, removed: None });
-	}
 	match prepared.operation {
-		Operation::SourceOrDestinationIsBinary => unreachable!("binary content is rendered above"),
-		Operation::InternalDiff { algorithm } => {
-			// Tokenize with line terminators kept: git's xdiff treats the
-			// terminator as part of the line, so CRLF content diffs with
-			// literal `\r` bytes and a final line without a newline is a
-			// different line than the same text with one. The convenience
-			// `prepared.interned_input()` strips LF/CRLF and would lose both.
-			let input = gix::diff::blob::InternedInput::new(
-				prepared.old.intern_source(),
-				prepared.new.intern_source(),
-			);
-			let diff = gix::diff::blob::diff_with_slider_heuristics(algorithm, &input);
-			let added = diff.count_additions();
-			let removed = diff.count_removals();
-			if added != 0 || removed != 0 {
-				text.push_str("--- ");
-				push_old_path(&mut text, change);
-				text.push('\n');
-				text.push_str("+++ ");
-				push_new_path(&mut text, change);
-				text.push('\n');
-				let old_data = prepared.old.data.as_slice().unwrap_or_default();
-				let sink = GitHunks::new(&mut text, old_data, budget);
-				gix::diff::blob::UnifiedDiff::new(
-					&diff,
-					&input,
-					sink,
-					gix::diff::blob::unified_diff::ContextSize::symmetrical(context),
-				)
-				.consume()
-				.map_err(|err| map_hunk_error(err, budget))?;
-			}
-			Ok(Rendered { text, added: Some(added), removed: Some(removed) })
-		},
+		Operation::SourceOrDestinationIsBinary => Ok(ChangeContent::Binary),
+		Operation::InternalDiff { algorithm } => Ok(ChangeContent::Text(TextChange {
+			algorithm,
+			old: prepared.old.data.as_slice(),
+			new: prepared.new.data.as_slice(),
+		})),
 		Operation::ExternalCommand { .. } => {
 			Err(Error::backend("git diff", "external diff drivers cannot be rendered in-process"))
 		},
 	}
 }
 
-fn render_gitlink(change: &FileChange) -> Rendered {
+fn render_change(
+	repo: &gix::Repository,
+	cache: &mut blob::Platform,
+	change: &FileChange,
+	context: u32,
+	binary_patch: bool,
+	budget: Option<RenderBudget>,
+) -> Result<String> {
+	let content = prepare_change(repo, cache, change)?;
+	if matches!(content, ChangeContent::Gitlink) {
+		return Ok(render_gitlink(change));
+	}
+	let mut text = String::new();
+	push_diff_header(&mut text, &change.old_path, &change.new_path);
+	let mut similarity = change.similarity;
+	if let ChangeContent::Text(source) = content {
+		// An appliable patch must carry non-UTF-8 text as a binary block;
+		// numstat still compares it as text.
+		let not_utf8 = |data: &[u8]| std::str::from_utf8(data).is_err();
+		let as_binary =
+			binary_patch && (source.old.is_some_and(not_utf8) || source.new.is_some_and(not_utf8));
+		if !as_binary || similarity == Some(u8::MAX) {
+			let input = source.input();
+			let mut diff = blob::Diff::compute(source.algorithm, &input);
+			// Score renames before applying the slider heuristics to the same
+			// diff.
+			if similarity == Some(u8::MAX) {
+				similarity = compute_similarity(&source, &input, &diff);
+			}
+			if !as_binary {
+				append_metadata(&mut text, change, similarity, false);
+				diff.postprocess_lines(&input);
+				if diff.hunks().next().is_some() {
+					text.push_str("--- ");
+					push_old_path(&mut text, change);
+					text.push_str("\n+++ ");
+					push_new_path(&mut text, change);
+					text.push('\n');
+					let sink = GitHunks::new(&mut text, source.old.unwrap_or_default(), budget);
+					blob::UnifiedDiff::new(
+						&diff,
+						&input,
+						sink,
+						blob::unified_diff::ContextSize::symmetrical(context),
+					)
+					.consume()
+					.map_err(|err| map_hunk_error(err, budget))?;
+				}
+				return Ok(text);
+			}
+		}
+	} else if similarity == Some(u8::MAX) {
+		similarity = Some(50);
+	}
+	append_metadata(&mut text, change, similarity, binary_patch);
+	if binary_patch {
+		text.push_str("GIT binary patch\n");
+		let old = object_bytes(repo, change.old_id)?;
+		let new = object_bytes(repo, change.new_id)?;
+		append_binary_body(&mut text, &old, &new, budget)?;
+		append_binary_body(&mut text, &new, &old, budget)?;
+	} else {
+		text.push_str("Binary files ");
+		push_old_path(&mut text, change);
+		text.push_str(" and ");
+		push_new_path(&mut text, change);
+		text.push_str(" differ\n");
+	}
+	Ok(text)
+}
+
+fn render_gitlink(change: &FileChange) -> String {
 	let mut text = String::new();
 	push_diff_header(&mut text, &change.old_path, &change.new_path);
 	// Gitlinks have no content to score, so only an exact-id rename carries a
@@ -831,7 +858,7 @@ fn render_gitlink(change: &FileChange) -> Rendered {
 	append_metadata(&mut text, change, similarity, false);
 	if change.old_id == change.new_id {
 		// Pure rename: git emits only the rename header and counts 0/0.
-		return Rendered { text, added: Some(0), removed: Some(0) };
+		return text;
 	}
 	text.push_str("--- ");
 	push_old_path(&mut text, change);
@@ -850,7 +877,7 @@ fn render_gitlink(change: &FileChange) -> Rendered {
 	if change.new_mode.is_some() {
 		let _ = writeln!(text, "+Subproject commit {}", change.new_id);
 	}
-	Rendered { text, added: change.new_mode.map(|_| 1), removed: change.old_mode.map(|_| 1) }
+	text
 }
 
 fn append_metadata(out: &mut String, change: &FileChange, similarity: Option<u8>, full_ids: bool) {
@@ -891,23 +918,17 @@ fn append_metadata(out: &mut String, change: &FileChange, similarity: Option<u8>
 }
 
 fn compute_similarity(
-	prepared: &gix::diff::blob::platform::prepare_diff::Outcome<'_>,
+	source: &TextChange<'_>,
+	input: &blob::InternedInput<&[u8]>,
+	diff: &blob::Diff,
 ) -> Option<u8> {
-	let Operation::InternalDiff { algorithm } = prepared.operation else {
-		return Some(50);
-	};
-	let input = gix::diff::blob::InternedInput::new(
-		prepared.old.intern_source(),
-		prepared.new.intern_source(),
-	);
-	let diff = gix::diff::blob::Diff::compute(algorithm, &input);
 	let removed_bytes = diff
 		.hunks()
 		.flat_map(|hunk| &input.before[hunk.before.start as usize..hunk.before.end as usize])
 		.map(|token| input.interner[*token].len())
 		.sum::<usize>();
-	let old_len = prepared.old.data.as_slice()?.len();
-	let new_len = prepared.new.data.as_slice()?.len();
+	let old_len = source.old?.len();
+	let new_len = source.new?.len();
 	if old_len.max(new_len) == 0 {
 		return Some(100);
 	}
@@ -2234,6 +2255,19 @@ mod tests {
 			.expect("no-index diff");
 		assert!(tracked.contains("GIT binary patch\n"), "{tracked}");
 		assert!(untracked.contains("GIT binary patch\n"), "{untracked}");
+		let stats = repo
+			.numstat(&DiffOptions {
+				files: vec!["file.txt".to_owned()],
+				binary: true,
+				max_bytes: Some(1),
+				..DiffOptions::default()
+			})
+			.expect("non-UTF-8 text counts are independent of patch options");
+		assert_eq!(stats, vec![NumstatEntry {
+			path:    "file.txt".into(),
+			added:   Some(2),
+			removed: Some(7),
+		}]);
 		repo
 			.apply_patch(&format!("{tracked}{untracked}"), &ApplyOptions {
 				cached: true,
@@ -2243,6 +2277,22 @@ mod tests {
 		let blob = git(dir.path(), &["hash-object", "file.txt"]);
 		assert_eq!(git(dir.path(), &["rev-parse", ":file.txt"]), blob);
 		assert_eq!(git(dir.path(), &["rev-parse", ":new.txt"]), blob);
+	}
+
+	#[test]
+	fn numstat_counts_a_missing_final_newline_on_a_rename() {
+		let dir = fixture();
+		git(dir.path(), &["mv", "file.txt", "renamed.txt"]);
+		fs::write(dir.path().join("renamed.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven")
+			.expect("remove final newline");
+		git(dir.path(), &["add", "renamed.txt"]);
+		let repo = GitRepo::discover(dir.path()).unwrap().unwrap();
+		let options = DiffOptions { cached: true, ..DiffOptions::default() };
+		assert_eq!(repo.numstat(&options).unwrap(), vec![NumstatEntry {
+			path:    "renamed.txt".into(),
+			added:   Some(1),
+			removed: Some(1),
+		}]);
 	}
 
 	#[cfg(unix)]

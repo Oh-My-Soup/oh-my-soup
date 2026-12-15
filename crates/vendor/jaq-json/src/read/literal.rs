@@ -18,16 +18,10 @@ const ETINY: i64 = -999_999_999 - 147_483_648 + 1;
 /// any other number keeps decNumber's canonical text (`decNumberToString`),
 /// so that it prints like jq's literals.
 pub fn number(lit: &[u8]) -> Option<Num> {
-    let int = lit.strip_prefix(b"-").unwrap_or(lit);
-    if matches!(int, [b'0'] | [b'1'..=b'9', ..]) && int.iter().all(u8::is_ascii_digit) {
-        // a plain integer is its own canonical text
-        return core::str::from_utf8(lit).ok().map(Num::from_str);
+    let (neg, body) = crate::num::split_sign(lit);
+    if let Some(n) = Num::plain_integer(neg, body) {
+        return Some(n);
     }
-    let (neg, body) = match lit.split_first() {
-        Some((b'-', rest)) => (true, rest),
-        Some((b'+', rest)) => (false, rest),
-        _ => (false, lit),
-    };
     let mut digits: Vec<u8> = Vec::new();
     let mut dot = None;
     let mut i = 0;
@@ -61,9 +55,8 @@ pub fn number(lit: &[u8]) -> Option<Num> {
         exponent = ETINY;
     }
 
-    if !neg && exponent == 0 {
-        // a plain integer's digits are already canonical (and ASCII)
-        return core::str::from_utf8(&digits).ok().map(Num::from_str);
+    if exponent == 0 {
+        return Num::plain_integer(neg, &digits);
     }
     Some(Num::from_str(&to_string(neg, &digits, exponent)))
 }
@@ -153,21 +146,17 @@ fn to_string(neg: bool, digits: &[u8], exponent: i64) -> String {
     let digit = |d: &u8| char::from(*d);
     let len = digits.len() as i64;
     let adjusted = exponent + len - 1;
-    if exponent <= 0 && adjusted >= -6 {
-        if exponent == 0 {
-            s.extend(digits.iter().map(digit));
+    if exponent < 0 && adjusted >= -6 {
+        let before = len + exponent;
+        if before > 0 {
+            let (int, frac) = digits.split_at(before as usize);
+            s.extend(int.iter().map(digit));
+            s.push('.');
+            s.extend(frac.iter().map(digit));
         } else {
-            let before = len + exponent;
-            if before > 0 {
-                let (int, frac) = digits.split_at(before as usize);
-                s.extend(int.iter().map(digit));
-                s.push('.');
-                s.extend(frac.iter().map(digit));
-            } else {
-                s.push_str("0.");
-                s.extend(core::iter::repeat('0').take((-before) as usize));
-                s.extend(digits.iter().map(digit));
-            }
+            s.push_str("0.");
+            s.extend(core::iter::repeat('0').take((-before) as usize));
+            s.extend(digits.iter().map(digit));
         }
     } else {
         s.push(char::from(digits[0]));

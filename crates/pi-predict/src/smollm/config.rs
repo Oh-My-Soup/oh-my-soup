@@ -48,6 +48,14 @@ pub trait Decoder: Send {
 	/// Fails when the sequence exceeds the model's position limit or the
 	/// device fails; the cache is then empty.
 	fn forward(&mut self, tokens: &[u32], keep_from: usize) -> anyhow::Result<Vec<f32>>;
+	/// Score head or context tokens whose KV stays in the shared prefix.
+	/// Unlike [`Decoder::forward`], this need not make `last_kv` available.
+	///
+	/// # Errors
+	/// Same as [`Decoder::forward`].
+	fn forward_root(&mut self, tokens: &[u32], keep_from: usize) -> anyhow::Result<Vec<f32>> {
+		self.forward(tokens, keep_from)
+	}
 }
 
 /// Hyper-parameters read from `config.json`.

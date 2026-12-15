@@ -98,19 +98,18 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 	acc.iter().sum()
 }
 
-/// `a · b[t]` for four rows of `b` at once: independent accumulator chains
-/// keep the multiply and add pipes busy (the multi-token path is
-/// compute-bound).
+/// `a · b[t]` for several rows of `b` at once: reuse each lane of `a`
+/// across independent accumulator chains.
 #[inline]
 #[allow(
 	clippy::suboptimal_flops,
 	reason = "mul_add is a libm call without target FMA (x86-64-v2 builds)"
 )]
-fn dot4(a: &[f32], b: [&[f32]; 4]) -> [f32; 4] {
+fn dot_rows<const N: usize>(a: &[f32], b: [&[f32]; N]) -> [f32; N] {
 	let (a, _) = a.as_chunks::<8>();
 	let b = b.map(|row| row.as_chunks::<8>().0);
 	assert!(b.iter().all(|row| row.len() == a.len()));
-	let mut acc = [[0f32; 8]; 4];
+	let mut acc = [[0f32; 8]; N];
 	for (i, x) in a.iter().enumerate() {
 		for (acc, row) in acc.iter_mut().zip(&b) {
 			for k in 0..8 {
@@ -143,7 +142,7 @@ fn row_times(
 	w.dequantize_row(j, weights);
 	let mut l = 0;
 	while l + 4 <= n {
-		let values = dot4(weights, [token(l), token(l + 1), token(l + 2), token(l + 3)]);
+		let values = dot_rows(weights, [token(l), token(l + 1), token(l + 2), token(l + 3)]);
 		for (t, value) in values.into_iter().enumerate() {
 			emit(l + t, value);
 		}
@@ -304,6 +303,54 @@ fn rope(x: &mut [f32], head_dim: usize, cos: &[f32], sin: &[f32]) {
 	}
 }
 
+/// Attend to one KV head with `N` sibling queries. Both cache slices start
+/// at that head in the first position, so the last chunk may be short.
+#[allow(
+	clippy::suboptimal_flops,
+	reason = "mul_add is a libm call without target FMA (x86-64-v2 builds)"
+)]
+fn attend<const N: usize>(
+	queries: &[f32],
+	keys: &[f32],
+	values: &[f32],
+	kv_width: usize,
+	scale: f32,
+	scores: &mut Vec<f32>,
+	out: &mut [f32],
+) {
+	let dim = queries.len() / N;
+	let queries: [_; N] = std::array::from_fn(|i| &queries[i * dim..(i + 1) * dim]);
+	// Keep scores position-major so all three passes visit each head's
+	// positions in order while reading each key and value row only once.
+	let mut max = [f32::NEG_INFINITY; N];
+	scores.clear();
+	scores.extend(keys.chunks(kv_width).flat_map(|key| {
+		let row = dot_rows(&key[..dim], queries).map(|dot| dot * scale);
+		for i in 0..N {
+			max[i] = max[i].max(row[i]);
+		}
+		row
+	}));
+	let (scores, _) = scores.as_chunks_mut::<N>();
+	let mut sum = [0f32; N];
+	for row in &mut *scores {
+		for i in 0..N {
+			row[i] = (row[i] - max[i]).exp();
+			sum[i] += row[i];
+		}
+	}
+	out.fill(0.0);
+	for (row, value) in scores.iter().zip(values.chunks(kv_width)) {
+		let value = &value[..dim];
+		for i in 0..N {
+			let w = row[i] / sum[i];
+			for (o, &v) in out[i * dim..(i + 1) * dim].iter_mut().zip(value) {
+				*o += w * v;
+			}
+		}
+	}
+}
+
 /// Dimensions of one forward pass.
 #[derive(Clone, Copy)]
 struct Pass {
@@ -447,13 +494,23 @@ impl Weights {
 		let eps = c.rms_norm_eps as f32;
 		let scale = 1.0 / (head_dim as f32).sqrt();
 		let my_tokens = share(n, tid, threads);
-		let my_slots = share(n * heads, tid, threads);
-		// The last assigned query sees the longest prefix.
-		let max_visible = my_slots
+		// Stripe whole KV groups across workers to balance causal prefix lengths.
+		// Split only the shortest incomplete wave by query head, so even a
+		// single token with fewer KV heads than workers uses the whole pool.
+		let groups = n * kv_heads;
+		let split = groups % threads;
+		let my_slots = std::iter::once(share(split * group, tid, threads)).chain(
+			(split + tid..groups)
+				.step_by(threads)
+				.map(|g| g * group..(g + 1) * group),
+		);
+		// The last range sees the longest prefix and, if there is a full
+		// wave, holds a whole group. Tile larger groups four heads at a time.
+		let capacity = my_slots
 			.clone()
 			.next_back()
-			.map_or(0, |s| pos + s / heads + 1);
-		let mut scores = Vec::with_capacity(max_visible);
+			.map_or(0, |last| (pos + last.end.div_ceil(heads)) * last.len().min(group).min(4));
+		let mut scores = Vec::with_capacity(capacity);
 		// A single token uses Q8 directly and needs only one gate value.
 		let mut row = vec![0f32; if n == 1 { 0 } else { hidden.max(inter) }];
 		let mut single_gate = [0f32];
@@ -509,43 +566,32 @@ impl Weights {
 				values.copy_from_slice(v);
 			}
 			barrier.wait();
-			for slot in my_slots.clone() {
-				let (l, head) = (slot / heads, slot % heads);
-				let visible = pos + l + 1;
-				let offset = (head / group) * head_dim;
-				// SAFETY: queries and KV rows were written before the barrier;
-				// the output slot is this worker's.
-				let (q, keys, values, out) = unsafe {
-					(
-						b.qkv
-							.get(l * qkv_width + head * head_dim..l * qkv_width + (head + 1) * head_dim),
-						b.keys[index].get(0..visible * kv_width),
-						b.values[index].get(0..visible * kv_width),
-						b.attended.get_mut(slot * head_dim..(slot + 1) * head_dim),
-					)
-				};
-				scores.clear();
-				scores.extend(
-					keys
-						.chunks_exact(kv_width)
-						.map(|k| dot_f32(q, &k[offset..offset + head_dim]) * scale),
-				);
-				let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-				let mut sum = 0f32;
-				for s in &mut scores {
-					*s = (*s - max).exp();
-					sum += *s;
-				}
-				out.fill(0.0);
-				#[allow(
-					clippy::suboptimal_flops,
-					reason = "mul_add is a libm call without target FMA (x86-64-v2 builds)"
-				)]
-				for (&p, v) in scores.iter().zip(values.chunks_exact(kv_width)) {
-					let w = p / sum;
-					for (o, &vv) in out.iter_mut().zip(&v[offset..offset + head_dim]) {
-						*o += w * vv;
-					}
+			for slots in my_slots.clone() {
+				let mut slot = slots.start;
+				while slot < slots.end {
+					let (l, head) = (slot / heads, slot % heads);
+					let siblings = (group - head % group).min(slots.end - slot).min(4);
+					let end = slot + siblings;
+					let start = l * qkv_width + head * head_dim;
+					let cache = (head / group) * head_dim..(pos + l + 1) * kv_width;
+					// SAFETY: queries and KV rows were written before the barrier;
+					// slot..end stays within this worker's disjoint range.
+					let (q, keys, values, out) = unsafe {
+						(
+							b.qkv.get(start..start + siblings * head_dim),
+							b.keys[index].get(cache.clone()),
+							b.values[index].get(cache),
+							b.attended.get_mut(slot * head_dim..end * head_dim),
+						)
+					};
+					let kernel = match siblings {
+						1 => attend::<1>,
+						2 => attend::<2>,
+						3 => attend::<3>,
+						_ => attend::<4>,
+					};
+					kernel(q, keys, values, kv_width, scale, &mut scores, out);
+					slot = end;
 				}
 			}
 			barrier.wait();
@@ -763,5 +809,35 @@ pub(super) mod tests {
 		model.forward(&vec![1; limit - 1], limit - 2).expect("fits");
 		assert!(model.forward(&[1, 2], 1).is_err());
 		assert_eq!(model.len, 0);
+	}
+
+	#[test]
+	fn sibling_attention_matches_independent_heads_bit_for_bit() {
+		const DIM: usize = 16;
+		const STRIDE: usize = 2 * DIM;
+		const SCALE: f32 = 0.25;
+		let queries: [f32; 3 * DIM] = std::array::from_fn(|i| (i % 11) as f32 / 5.0 - 1.0);
+		let keys: [f32; 7 * STRIDE] = std::array::from_fn(|i| (i % 13) as f32 / 3.0 - 2.0);
+		let values: [f32; 7 * STRIDE] = std::array::from_fn(|i| (i % 17) as f32 / 8.0 - 1.0);
+		let mut out = [0f32; 3 * DIM];
+		attend::<3>(&queries, &keys[DIM..], &values[DIM..], STRIDE, SCALE, &mut Vec::new(), &mut out);
+
+		for (q, actual) in queries.chunks_exact(DIM).zip(out.chunks_exact(DIM)) {
+			let mut scores = [0f32; 7];
+			for (score, k) in scores.iter_mut().zip(keys.chunks_exact(STRIDE)) {
+				*score = dot_f32(q, &k[DIM..]) * SCALE;
+			}
+			let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+			let weights = scores.map(|s| (s - max).exp());
+			let sum: f32 = weights.iter().sum();
+			for (i, &value) in actual.iter().enumerate() {
+				let expected: f32 = weights
+					.iter()
+					.zip(values.chunks_exact(STRIDE))
+					.map(|(&p, v)| (p / sum) * v[DIM + i])
+					.sum();
+				assert_eq!(value.to_bits(), expected.to_bits());
+			}
+		}
 	}
 }

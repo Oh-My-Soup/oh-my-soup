@@ -2,44 +2,9 @@
 //!
 //! This crate allows you to parse, compile, and execute jq-like filters.
 //!
-//! The example below demonstrates how to use this crate.
-//! See the implementation in the `jaq` crate if you are interested in
-//! more complex use cases, such as lazy JSON file loading, error handling etc.
-//!
-//! ~~~
-//! use jaq_core::{data, unwrap_valr, Compiler, Ctx, Vars};
-//! use jaq_core::load::{Arena, File, Loader};
-//! use jaq_json::{read, Val};
-//!
-//! let input = r#"["Hello", "world"]"#;
-//! let input = read::parse_single(&input.as_bytes()).unwrap();
-//! let program = File { code: ".[]", path: () };
-//!
-//! // named filters, such as `keys`, `map`, ...
-//! let defs = jaq_core::defs().chain(jaq_std::defs()).chain(jaq_json::defs());
-//! let funs = jaq_core::funs().chain(jaq_std::funs()).chain(jaq_json::funs());
-//!
-//! let loader = Loader::new(defs);
-//! let arena = Arena::default();
-//!
-//! // parse the filter
-//! let modules = loader.load(&arena, program).unwrap();
-//!
-//! // compile the filter
-//! let filter = jaq_core::Compiler::default()
-//!     .with_funs(funs)
-//!     .compile(modules)
-//!     .unwrap();
-//!
-//! // context for filter execution
-//! let ctx = Ctx::<data::JustLut<Val>>::new(&filter.lut, Vars::new([]));
-//! // iterator over the output values
-//! let mut out = filter.id.run((ctx, input)).map(unwrap_valr);
-//!
-//! assert_eq!(out.next(), Some(Ok(Val::from("Hello".to_owned()))));;
-//! assert_eq!(out.next(), Some(Ok(Val::from("world".to_owned()))));;
-//! assert_eq!(out.next(), None);;
-//! ~~~
+//! The `jaq-json` crate documents how to compile and run a filter over
+//! JSON values. The example lives there so it can depend on this crate
+//! without introducing a circular dependency.
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

@@ -60,7 +60,7 @@ impl Policy {
     /// protocol nacks.
     #[inline]
     pub fn never() -> Policy {
-        Self::scoped(|_| false).no_budget()
+        Self::scoped(|_| false).no_budget().max_retries_per_request(0)
     }
 
     /// Create a retry policy scoped to requests for a specific host.

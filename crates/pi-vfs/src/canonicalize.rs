@@ -86,23 +86,13 @@ pub(crate) async fn canonicalize<R: Resolver>(
 	let mut visited: HashSet<(PathBuf, PathBuf)> = HashSet::new();
 
 	while let Some(part) = pending.pop_front() {
-		match part {
-			Part::Root(root) => {
-				result.set_root(root);
-				continue;
-			},
-			Part::Cur => continue,
-			Part::Parent => {
-				result.pop();
-				continue;
-			},
-			Part::Normal(name) => result.push(name),
-		}
+		let Some(current) = result.advance(part) else {
+			continue;
+		};
 		if options.resolve == ResolveMode::None {
 			continue;
 		}
-		let current = result.to_path();
-		match resolver.symlink_target(&current).await {
+		match resolver.symlink_target(current).await {
 			Ok(Some(target)) => {
 				for part in parts(&target).into_iter().rev() {
 					pending.push_front(part);
@@ -110,7 +100,7 @@ pub(crate) async fn canonicalize<R: Resolver>(
 				if followed < SYMLINKS_BEFORE_LOOP_CHECK {
 					followed += 1;
 				} else {
-					let dir = parent_path(&current).map_or_default(Path::to_path_buf);
+					let dir = parent_path(current).map_or_default(Path::to_path_buf);
 					if !visited.insert((dir, remaining_path(&pending))) {
 						return Err(symlink_loop());
 					}
@@ -128,7 +118,7 @@ pub(crate) async fn canonicalize<R: Resolver>(
 		}
 	}
 
-	let result = result.to_path();
+	let result = result.into_path();
 	match options.missing {
 		MissingHandling::Existing => {
 			if has_to_be_directory {

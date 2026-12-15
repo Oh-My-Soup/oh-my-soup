@@ -678,6 +678,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn multi_line_empty_match_at_pending_end() {
+        let mut builder = SearcherBuilder::new();
+        builder.line_number(true);
+        builder.multi_line(true).line_terminator(LineTerminator::crlf());
+        // The last x consumes the CRLF. Only the zero-width boundary
+        // before z extends the pending block to the unterminated line.
+        let matcher = RegexMatcher::new(r"x\r\n|x|\b");
+        let case = case("pending end", &builder, matcher, None, true);
+        let data = b"---\r\nxxxx\r\nz";
+        let (result, events) = by_push(&case, data, 1);
+        result.unwrap();
+        assert_eq!(
+            events,
+            [
+                Event::Begin,
+                Event::Matched {
+                    line: Some(2),
+                    offset: 5,
+                    bytes: b"xxxx\r\nz".to_vec(),
+                },
+                Event::Finish {
+                    byte_count: data.len() as u64,
+                    binary_offset: None,
+                },
+            ]
+        );
+    }
+
     fn cases(full: bool) -> Vec<Case> {
         let line = || RegexMatcher::new("foo|baz");
         let multi = || RegexMatcher::new("foo\\nbar|baz");

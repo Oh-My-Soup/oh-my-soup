@@ -59,6 +59,14 @@ enum Lit {
     NaN,
 }
 
+pub(crate) fn split_sign(lit: &[u8]) -> (bool, &[u8]) {
+    match lit {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, lit),
+    }
+}
+
 impl Dec {
     fn is_zero(&self) -> bool {
         self.digits == b"0"
@@ -77,12 +85,7 @@ impl Dec {
     /// `[sign] (digits [. [digits]] | . digits) [(e|E) [sign] digits]`,
     /// `Inf`, `Infinity` or `NaN`, case-insensitively for the latter.
     fn parse(s: &str) -> Option<Lit> {
-        let b = s.as_bytes();
-        let (neg, b) = match b.first() {
-            Some(b'-') => (true, &b[1..]),
-            Some(b'+') => (false, &b[1..]),
-            _ => (false, b),
-        };
+        let (neg, b) = split_sign(s.as_bytes());
         if b.eq_ignore_ascii_case(b"inf") || b.eq_ignore_ascii_case(b"infinity") {
             return Some(Lit::Inf(neg));
         }
@@ -277,6 +280,36 @@ impl Num {
         Self::BigInt(i.into())
     }
 
+    /// Parse the magnitude before applying the sign: even `isize::MIN`
+    /// is a BigInt literal, and negative zero retains its decimal sign.
+    pub(crate) fn plain_integer(neg: bool, digits: &[u8]) -> Option<Self> {
+        if digits.is_empty() {
+            return None;
+        }
+        let mut n = 0isize;
+        for (i, &c) in digits.iter().enumerate() {
+            let digit = c.wrapping_sub(b'0');
+            if digit > 9 {
+                return None;
+            }
+            let Some(next) = n.checked_mul(10).and_then(|v| v.checked_add(isize::from(digit))) else {
+                // Leave exponent limits to the decimal parser. BigInt accepts
+                // underscores, so validate the remaining digits first.
+                if digits.len() > DEC_EMAX as usize + 1 || !digits[i + 1..].iter().all(u8::is_ascii_digit) {
+                    return None;
+                }
+                let big = BigInt::parse_bytes(digits, 10)?;
+                return Some(Self::big_int(if neg { -big } else { big }));
+            };
+            n = next;
+        }
+        Some(if neg && n == 0 {
+            Self::Dec(String::from("-0").into())
+        } else {
+            Self::Int(if neg { -n } else { n })
+        })
+    }
+
     /// Parse a number literal as jq does (`jv_number_with_literal`),
     /// keeping it exact.
     ///
@@ -284,19 +317,14 @@ impl Num {
     /// large exponents) yield infinite doubles.
     /// Return `None` if `s` is not in decNumber's numeric syntax.
     pub fn try_from_str(s: &str) -> Option<Self> {
+        let (neg, body) = split_sign(s.as_bytes());
+        if let Some(n) = Self::plain_integer(neg, body) {
+            return Some(n);
+        }
         Some(match Dec::parse(s)? {
             Lit::NaN => Self::Float(f64::NAN),
             Lit::Inf(neg) => Self::Float(if neg { f64::NEG_INFINITY } else { f64::INFINITY }),
-            Lit::Fin(d) if d.exp == 0 && !(d.neg && d.is_zero()) => {
-                let digits = core::str::from_utf8(&d.digits).unwrap_or("0");
-                match digits.parse::<isize>() {
-                    Ok(i) => Self::Int(if d.neg { -i } else { i }),
-                    Err(_) => {
-                        let i = digits.parse::<BigInt>().unwrap_or_default();
-                        Self::big_int(if d.neg { -i } else { i })
-                    }
-                }
-            }
+            Lit::Fin(d) if d.exp == 0 => return Self::plain_integer(d.neg, &d.digits),
             Lit::Fin(d) => Self::Dec(d.to_canonical().into()),
         })
     }
@@ -597,6 +625,26 @@ impl fmt::Display for Num {
                 _ => f.write_str("null"),
             },
         }
+    }
+}
+
+#[test]
+fn integer_literal_representations() {
+    let parsers: [fn(&str) -> Option<Num>; 2] = [
+        Num::try_from_str,
+        |s| crate::read::number(s.as_bytes()),
+    ];
+    for parse in parsers {
+        assert!(matches!(parse("+00042"), Some(Num::Int(42))));
+        assert!(matches!(parse("-00042"), Some(Num::Int(-42))));
+        assert!(matches!(parse("-000"), Some(Num::Dec(s)) if *s == "-0"));
+        assert!(matches!(parse(&isize::MAX.to_string()), Some(Num::Int(isize::MAX))));
+        for s in [isize::MIN.to_string(), isize::MIN.unsigned_abs().to_string()] {
+            assert!(matches!(parse(&s), Some(Num::BigInt(n)) if n.to_string() == s));
+        }
+        assert!(parse("999999999999999999999999_1").is_none());
+        assert!(parse("+-1").is_none());
+        assert!(matches!(parse("-1.20e2"), Some(Num::Int(-120))));
     }
 }
 

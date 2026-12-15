@@ -65,6 +65,16 @@ enum FieldSep {
 	Regex(Rc<AwkRegex>),
 }
 
+/// Field boundaries for one record, using the FS and paragraph mode in
+/// effect when it was read. `Some(record.len())` can still yield a trailing
+/// empty field; only `None` means there is nothing left to scan.
+struct FieldSplit {
+	sep:       FieldSep,
+	paragraph: bool,
+	next:      Option<usize>,
+	spans:     Vec<(usize, usize)>,
+}
+
 pub(super) type Array = FxHashMap<Bytes, Value>;
 
 /// One user-function activation.
@@ -133,12 +143,8 @@ pub(super) struct Interp<'a> {
 	record:       Vec<u8>,
 	scratch:      Vec<u8>,
 	record_str:   bool,
-	split_done:   bool,
-	spans:        Vec<(usize, usize)>,
+	field_split:  FieldSplit,
 	fields:       Option<Vec<Value>>,
-	nf:           usize,
-	split_fs:     FieldSep,
-	split_para:   bool,
 
 	nr:           Value,
 	fnr:          Value,
@@ -211,73 +217,112 @@ fn shell(script: &[u8]) -> ShellCommand {
 	ShellCommand::line(os_string(script))
 }
 
-/// Splits `text` per `sep` into byte spans; with `newline_too` (paragraph
-/// mode and a one-character `FS`), newlines also separate fields.
-fn split_spans(text: &[u8], sep: &FieldSep, newline_too: bool, spans: &mut Vec<(usize, usize)>) {
-	spans.clear();
-	match sep {
-		FieldSep::Space => {
-			let mut i = 0;
-			loop {
-				while i < text.len() && is_blank(text[i]) {
-					i += 1;
-				}
-				if i >= text.len() {
-					break;
-				}
-				let start = i;
-				while i < text.len() && !is_blank(text[i]) {
-					i += 1;
-				}
-				spans.push((start, i));
-			}
-		},
-		_ if text.is_empty() => {},
-		FieldSep::Chars(chars) if chars.is_empty() => {
-			let mut i = 0;
-			while i < text.len() {
-				let len = char_prefix(&text[i..], 1).max(1);
-				spans.push((i, i + len));
-				i += len;
-			}
-		},
-		FieldSep::Chars(chars) => {
-			let mut start = 0;
-			for at in memchr::memmem::find_iter(text, &chars[..]) {
-				spans.push((start, at));
-				start = at + chars.len();
-			}
-			spans.push((start, text.len()));
-			if newline_too {
-				let whole = std::mem::take(spans);
-				for (s, e) in whole {
-					let mut start = s;
-					for at in memchr::memchr_iter(b'\n', &text[s..e]) {
-						let end = s + at;
-						let end = if end > start && text[end - 1] == b'\r' { end - 1 } else { end };
-						spans.push((start, end));
-						start = s + at + 1;
+impl FieldSplit {
+	fn new(sep: FieldSep) -> Self {
+		Self { sep, paragraph: false, next: Some(0), spans: Vec::new() }
+	}
+
+	fn reset(&mut self, sep: FieldSep, paragraph: bool) {
+		self.sep = sep;
+		self.paragraph = paragraph;
+		self.next = Some(0);
+		self.spans.clear();
+	}
+
+	/// Scan only through the requested one-based field, or to EOF for `NF`.
+	fn ensure(&mut self, text: &[u8], through: usize) {
+		if self.spans.len() >= through {
+			return;
+		}
+		let Some(mut start) = self.next.take() else { return };
+		if text.is_empty() {
+			return;
+		}
+		match &self.sep {
+			FieldSep::Space => {
+				while self.spans.len() < through {
+					while start < text.len() && is_blank(text[start]) {
+						start += 1;
 					}
-					spans.push((start, e));
+					if start >= text.len() {
+						return;
+					}
+					let mut end = start + 1;
+					while end < text.len() && !is_blank(text[end]) {
+						end += 1;
+					}
+					self.spans.push((start, end));
+					start = end + 1;
 				}
-			}
-		},
-		FieldSep::Regex(regex) => {
-			let mut start = 0;
-			let mut pos = 0;
-			while pos <= text.len() {
-				match regex.find_at(text, pos) {
-					Some((s, e)) if e > s => {
-						spans.push((start, s));
-						start = e;
-						pos = e;
-					},
-					Some((s, _)) => pos = s + 1,
-					None => break,
+				self.next = (start < text.len()).then_some(start);
+			},
+			FieldSep::Chars(chars) if chars.is_empty() => {
+				while start < text.len() && self.spans.len() < through {
+					let end = start + char_prefix(&text[start..], 1).max(1);
+					self.spans.push((start, end));
+					start = end;
 				}
-			}
-			spans.push((start, text.len()));
-		},
+				self.next = (start < text.len()).then_some(start);
+			},
+			FieldSep::Chars(chars) if self.paragraph => {
+				// A literal FS takes precedence over a paragraph newline.
+				// Only the latter consumes an immediately preceding CR.
+				let base = start;
+				for offset in memchr::memchr2_iter(chars[0], b'\n', &text[base..]) {
+					let at = base + offset;
+					if at < start {
+						continue;
+					}
+					if text[at..].starts_with(chars) {
+						self.spans.push((start, at));
+						start = at + chars.len();
+					} else if text[at] == b'\n' {
+						let end = if at > start && text[at - 1] == b'\r' { at - 1 } else { at };
+						self.spans.push((start, end));
+						start = at + 1;
+					} else {
+						continue;
+					}
+					if self.spans.len() == through {
+						self.next = Some(start);
+						return;
+					}
+				}
+				self.spans.push((start, text.len()));
+			},
+			FieldSep::Chars(chars) => {
+				let base = start;
+				for offset in memchr::memmem::find_iter(&text[base..], &chars[..]) {
+					let at = base + offset;
+					self.spans.push((start, at));
+					start = at + chars.len();
+					if self.spans.len() == through {
+						self.next = Some(start);
+						return;
+					}
+				}
+				self.spans.push((start, text.len()));
+			},
+			FieldSep::Regex(regex) => {
+				let mut pos = start;
+				while pos <= text.len() {
+					match regex.find_at(text, pos) {
+						Some((s, e)) if e > s => {
+							self.spans.push((start, s));
+							if self.spans.len() == through {
+								self.next = Some(e);
+								return;
+							}
+							start = e;
+							pos = e;
+						},
+						Some((s, _)) => pos = s + 1,
+						None => break,
+					}
+				}
+				self.spans.push((start, text.len()));
+			},
+		}
 	}
 }
 
@@ -300,12 +345,8 @@ impl<'a> Interp<'a> {
 			record: Vec::new(),
 			scratch: Vec::new(),
 			record_str: false,
-			split_done: false,
-			spans: Vec::new(),
+			field_split: FieldSplit::new(FieldSep::Space),
 			fields: None,
-			nf: 0,
-			split_fs: FieldSep::Space,
-			split_para: false,
 			nr: Value::Num(0.0),
 			fnr: Value::Num(0.0),
 			filename: Value::Null,
@@ -616,15 +657,18 @@ impl<'a> Interp<'a> {
 		if args.is_empty() {
 			line.extend_from_slice(&self.record);
 		}
-		for (index, arg) in args.iter().enumerate() {
+		for (index, mut arg) in args.iter().enumerate() {
 			if index > 0 {
 				line.extend_from_slice(&self.ofs);
 			}
-			let value = self.eval(arg)?;
-			match &value {
-				Value::Null => {},
-				Value::Num(n) => push_number(&mut line, *n, &self.ofmt),
-				Value::Str(s) | Value::StrNum(s) => line.extend_from_slice(s),
+			while let Expr::Group(inner) = arg {
+				arg = inner;
+			}
+			if let Expr::Field(expr) = arg {
+				let field = self.field_index(expr)?;
+				self.push_field(field, &mut line);
+			} else {
+				self.eval(arg)?.push_str(&mut line, &self.ofmt);
 			}
 		}
 		line.extend_from_slice(&self.ors);
@@ -859,8 +903,8 @@ impl<'a> Interp<'a> {
 		Ok(match op {
 			BinOp::Concat => {
 				let mut out = Vec::new();
-				self.push_str(left, &mut out);
-				self.push_str(right, &mut out);
+				left.push_str(&mut out, &self.convfmt);
+				right.push_str(&mut out, &self.convfmt);
 				Value::string(out)
 			},
 			BinOp::Eq => Value::boolean(ordering(self) == Some(Ordering::Equal)),
@@ -895,14 +939,6 @@ impl<'a> Interp<'a> {
 		}
 	}
 
-	fn push_str(&self, value: &Value, out: &mut Vec<u8>) {
-		match value {
-			Value::Null => {},
-			Value::Num(n) => push_number(out, *n, &self.convfmt),
-			Value::Str(s) | Value::StrNum(s) => out.extend_from_slice(s),
-		}
-	}
-
 	/// An array subscript: one value, or several joined with `SUBSEP`.
 	fn subscript(&mut self, index: &[Expr]) -> R<Bytes> {
 		if let [single] = index {
@@ -915,7 +951,7 @@ impl<'a> Interp<'a> {
 				key.extend_from_slice(&self.subsep);
 			}
 			let value = self.eval(expr)?;
-			self.push_str(&value, &mut key);
+			value.push_str(&mut key, &self.convfmt);
 		}
 		Ok(Rc::from(key))
 	}
@@ -1035,8 +1071,13 @@ impl<'a> Interp<'a> {
 	fn get_special(&mut self, special: Special) -> Value {
 		match special {
 			Special::Nf => {
-				self.ensure_fields();
-				Value::Num(self.nf as f64)
+				let nf = if let Some(fields) = &self.fields {
+					fields.len()
+				} else {
+					self.field_split.ensure(&self.record, usize::MAX);
+					self.field_split.spans.len()
+				};
+				Value::Num(nf as f64)
 			},
 			Special::Nr => self.nr.clone(),
 			Special::Fnr => self.fnr.clone(),
@@ -1096,10 +1137,8 @@ impl<'a> Interp<'a> {
 	/// Resets field state after `self.record` changed.
 	fn record_changed(&mut self, is_str: bool) {
 		self.record_str = is_str;
-		self.split_done = false;
 		self.fields = None;
-		self.split_fs = self.fs_sep.clone();
-		self.split_para = matches!(self.rs_sep, RecordSep::Paragraph);
+		self.field_split.reset(self.fs_sep.clone(), matches!(self.rs_sep, RecordSep::Paragraph));
 	}
 
 	fn set_record(&mut self, text: &[u8], is_str: bool) {
@@ -1108,21 +1147,18 @@ impl<'a> Interp<'a> {
 		self.record_changed(is_str);
 	}
 
-	fn ensure_fields(&mut self) {
-		if self.split_done {
-			return;
-		}
-		self.split_done = true;
-		let newline_too = self.split_para && matches!(&self.split_fs, FieldSep::Chars(c) if !c.is_empty());
-		split_spans(&self.record, &self.split_fs, newline_too, &mut self.spans);
-		self.nf = self.spans.len();
+	/// An unmodified input field, without allocating an AWK string.
+	fn field_bytes(&mut self, index: usize) -> Option<&[u8]> {
+		self.field_split.ensure(&self.record, index);
+		self.field_split.spans.get(index - 1).map(|&(s, e)| &self.record[s..e])
 	}
 
 	/// Switches from spans into the record to owned field values.
-	fn own_fields(&mut self) -> &mut Vec<Value> {
-		self.ensure_fields();
-		let (record, spans) = (&self.record, &self.spans);
-		self.fields.get_or_insert_with(|| spans.iter().map(|&(s, e)| Value::strnum(&record[s..e])).collect())
+	fn own_fields(&mut self, through: usize) -> &mut Vec<Value> {
+		self.fields.get_or_insert_with(|| {
+			self.field_split.ensure(&self.record, through);
+			self.field_split.spans.iter().take(through).map(|&(s, e)| Value::strnum(&self.record[s..e])).collect()
+		})
 	}
 
 	fn field_index(&mut self, expr: &Expr) -> R<usize> {
@@ -1140,16 +1176,21 @@ impl<'a> Interp<'a> {
 		if index == 0 {
 			return if self.record_str { Value::str(&self.record) } else { Value::strnum(&self.record) };
 		}
-		self.ensure_fields();
-		if index > self.nf {
-			return Value::Null;
+		if let Some(fields) = &self.fields {
+			return fields.get(index - 1).cloned().unwrap_or(Value::Null);
 		}
-		match &self.fields {
-			Some(fields) => fields[index - 1].clone(),
-			None => {
-				let (s, e) = self.spans[index - 1];
-				Value::strnum(&self.record[s..e])
-			},
+		self.field_bytes(index).map_or(Value::Null, Value::strnum)
+	}
+
+	fn push_field(&mut self, index: usize, out: &mut Vec<u8>) {
+		if index == 0 {
+			out.extend_from_slice(&self.record);
+		} else if let Some(fields) = &self.fields {
+			if let Some(value) = fields.get(index - 1) {
+				value.push_str(out, &self.ofmt);
+			}
+		} else if let Some(bytes) = self.field_bytes(index) {
+			out.extend_from_slice(bytes);
 		}
 	}
 
@@ -1159,20 +1200,16 @@ impl<'a> Interp<'a> {
 			self.set_record(&text, true);
 			return;
 		}
-		let fields = self.own_fields();
+		let fields = self.own_fields(usize::MAX);
 		if index > fields.len() {
 			fields.resize(index, Value::Null);
 		}
 		fields[index - 1] = value;
-		let nf = fields.len();
-		self.nf = nf;
 		self.rebuild_record();
 	}
 
 	fn set_nf(&mut self, nf: usize) {
-		let fields = self.own_fields();
-		fields.resize(nf, Value::Null);
-		self.nf = nf;
+		self.own_fields(nf).resize(nf, Value::Null);
 		self.rebuild_record();
 	}
 
@@ -1185,7 +1222,7 @@ impl<'a> Interp<'a> {
 				if index > 0 {
 					record.extend_from_slice(&self.ofs);
 				}
-				self.push_str(field, &mut record);
+				field.push_str(&mut record, &self.convfmt);
 			}
 		}
 		self.record = record;
@@ -1599,8 +1636,9 @@ impl<'a> Interp<'a> {
 				self.field_sep(&sep)?
 			},
 		};
-		let mut spans = Vec::new();
-		split_spans(&text, &sep, false, &mut spans);
+		let mut split = FieldSplit::new(sep);
+		split.ensure(&text, usize::MAX);
+		let spans = split.spans;
 		let slot = self.array_index(array)?;
 		let target = &mut self.arrays[slot];
 		target.clear();
@@ -1786,14 +1824,48 @@ mod tests {
 	#[test]
 	fn field_splitting_modes() {
 		let spans = |text: &str, sep: FieldSep| {
-			let mut spans = Vec::new();
-			split_spans(text.as_bytes(), &sep, false, &mut spans);
-			spans.iter().map(|&(s, e)| text[s..e].to_owned()).collect::<Vec<_>>()
+			let mut split = FieldSplit::new(sep);
+			split.ensure(text.as_bytes(), usize::MAX);
+			split.spans.iter().map(|&(s, e)| text[s..e].to_owned()).collect::<Vec<_>>()
 		};
 		assert_eq!(spans("  a \t b\n", FieldSep::Space), ["a", "b"]);
 		assert_eq!(spans("a::b", FieldSep::Chars(Rc::from(&b":"[..]))), ["a", "", "b"]);
 		assert_eq!(spans("", FieldSep::Chars(Rc::from(&b":"[..]))), Vec::<String>::new());
 		assert_eq!(spans("abc", FieldSep::Chars(Rc::from(&b""[..]))), ["a", "b", "c"]);
 		assert_eq!(spans(" a  b", FieldSep::Regex(Rc::new(AwkRegex::new(b" +").unwrap()))), ["", "a", "b"]);
+	}
+
+	#[test]
+	fn projection_stops_at_the_requested_field_and_resumes() {
+		for (text, sep) in [
+			(b"a b c", FieldSep::Space),
+			(b"a,b,c", FieldSep::Chars(Rc::from(&b","[..]))),
+		] {
+			let mut split = FieldSplit::new(sep);
+			split.ensure(text, 1);
+			assert_eq!(split.spans, [(0, 1)]);
+			split.ensure(text, 2);
+			split.ensure(text, 1);
+			assert_eq!(split.spans, [(0, 1), (2, 3)]);
+			split.ensure(text, usize::MAX);
+			assert_eq!(split.spans, [(0, 1), (2, 3), (4, 5)]);
+		}
+	}
+
+	#[test]
+	fn print_preserves_input_bytes_and_formats_modified_fields() {
+		let program = r#"BEGIN {
+			FS = ","; OFS = "|"; OFMT = "%.1f"; CONVFMT = "%.3f"
+			$0 = "007,,\xff\x00,"
+			i = 1; print $(i++), i
+			FS = ":"; print $3, $1, $2
+			$2 = 1.234; print $2, $0, NF, $4, $9
+			NF = 1; print $0, $2, NF
+			RS = ""; $0 = "a:b\r\nc:"; print $1
+			RS = "\n"; FS = ","; print $3, NF, $4
+		}"#;
+		let (code, capture) = crate::host::run_util::<super::super::Awk>(&[program], "", std::env::temp_dir());
+		assert_eq!((code, capture.err()), (0, String::new()));
+		assert_eq!(capture.stdout(), b"007|2\n\xff\0|007|\n1.2|007|1.234|\xff\0||4||\n007||1\na\nc|4|\n");
 	}
 }

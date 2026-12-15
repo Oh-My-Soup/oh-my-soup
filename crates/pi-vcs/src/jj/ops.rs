@@ -2,14 +2,14 @@
 //! working-copy label, status summary, and git-format diffs.
 
 use std::{
-	collections::{BTreeMap, BTreeSet, BinaryHeap},
+	collections::{BTreeSet, BinaryHeap},
 	future::Future,
 	path::PathBuf,
 	pin::Pin,
 	sync::Arc,
 };
 
-use futures::TryStreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _};
 use jj_lib::{
 	backend::CommitId,
 	commit::Commit,
@@ -42,12 +42,17 @@ use crate::{
 const DIFF_CONTEXT: usize = 3;
 
 #[derive(Debug)]
-struct TreeChange {
-	before_path:    RepoPathBuf,
-	after_path:     RepoPathBuf,
-	before:         MergedTreeValue,
-	after:          MergedTreeValue,
-	copy_operation: Option<&'static str>,
+struct TreeChange<'a> {
+	after_path: RepoPathBuf,
+	before:     MergedTreeValue,
+	after:      MergedTreeValue,
+	copy:       Option<(&'static str, &'a RepoPath)>,
+}
+
+impl TreeChange<'_> {
+	fn before_path(&self) -> &RepoPath {
+		self.copy.map_or(&self.after_path, |(_, source)| source)
+	}
 }
 
 impl JjWorkspace {
@@ -133,7 +138,7 @@ impl JjWorkspace {
 				else {
 					return Ok(StatusSummary::default());
 				};
-				let changes = collect_changes(&before, &after, &copies, &[], "jj status")?;
+				let changes = collect_changes(&before, &after, &copies, &[], "jj status").await?;
 				let mut summary = StatusSummary::default();
 				for change in changes {
 					if change.before.is_absent() {
@@ -158,7 +163,8 @@ impl JjWorkspace {
 				else {
 					return Ok(String::new());
 				};
-				let changes = collect_changes(&before, &after, &copies, &pathspecs, "jj status")?;
+				let changes =
+					collect_changes(&before, &after, &copies, &pathspecs, "jj status").await?;
 				Ok(render_status_porcelain(&changes, nul_terminated))
 			})
 		})
@@ -174,7 +180,7 @@ impl JjWorkspace {
 				else {
 					return Ok(String::new());
 				};
-				let changes = collect_changes(&before, &after, &copies, &files, "jj diff")?;
+				let changes = collect_changes(&before, &after, &copies, &files, "jj diff").await?;
 				render_git_diff(repo.as_ref(), &before, &after, changes).await
 			})
 		})
@@ -190,9 +196,10 @@ impl JjWorkspace {
 				else {
 					return Ok(Vec::new());
 				};
-				Ok(collect_changes(&before, &after, &copies, &files, "jj diff")?
+				Ok(collect_changes(&before, &after, &copies, &files, "jj diff")
+					.await?
 					.into_iter()
-					.map(|change| change.after_path.as_internal_file_string().to_owned())
+					.map(|change| change.after_path.into_internal_string())
 					.collect())
 			})
 		})
@@ -208,7 +215,7 @@ impl JjWorkspace {
 				else {
 					return Ok(Vec::new());
 				};
-				let changes = collect_changes(&before, &after, &copies, &files, "jj diff")?;
+				let changes = collect_changes(&before, &after, &copies, &files, "jj diff").await?;
 				render_numstat(repo.as_ref(), &before, &after, changes).await
 			})
 		})
@@ -308,10 +315,15 @@ impl JjWorkspace {
 					.get_commit_async(wc_id)
 					.await
 					.map_err(|err| Error::backend("jj files", err))?;
-				Ok(tree_entries(&commit.tree(), "jj files")?
-					.into_keys()
-					.map(|path| path.as_internal_file_string().to_owned())
-					.collect())
+				commit
+					.tree()
+					.entries()
+					.map(|(path, value)| {
+						value
+							.map(|_| path.into_internal_string())
+							.map_err(|err| Error::backend("jj files", err))
+					})
+					.collect()
 			})
 		})
 	}
@@ -626,110 +638,76 @@ async fn working_copy_trees(
 	Ok(Some((parent_tree, commit.tree(), copies)))
 }
 
-fn tree_entries(
-	tree: &MergedTree,
-	context: &'static str,
-) -> Result<BTreeMap<RepoPathBuf, MergedTreeValue>> {
-	tree
-		.entries()
-		.map(|(path, value)| {
-			value
-				.map(|value| (path, value))
-				.map_err(|err| Error::backend(context, err))
-		})
-		.collect()
-}
-
-fn collect_changes(
+async fn collect_changes<'a>(
 	before_tree: &MergedTree,
 	after_tree: &MergedTree,
-	copies: &CopyRecords,
+	copies: &'a CopyRecords,
 	files: &[String],
 	context: &'static str,
-) -> Result<Vec<TreeChange>> {
-	let before = tree_entries(before_tree, context)?;
-	let after = tree_entries(after_tree, context)?;
+) -> Result<Vec<TreeChange<'a>>> {
+	// diff_stream skips equal subtrees and yields files in RepoPath order.
+	// Resolve records only for additions: a merged parent may already contain
+	// the target or lack the source, even when a single parent reports a copy.
+	let mut stream = before_tree.diff_stream(after_tree, &EverythingMatcher);
 	let mut changes = Vec::new();
-	let mut removed: BTreeSet<RepoPathBuf> = before
-		.keys()
-		.filter(|path| !after.contains_key(*path))
-		.cloned()
-		.collect();
-
-	for (path, after_value) in &after {
-		if let Some(before_value) = before.get(path) {
-			if before_value != after_value && path_selected(path, path, files) {
-				changes.push(TreeChange {
-					before_path:    path.clone(),
-					after_path:     path.clone(),
-					before:         before_value.clone(),
-					after:          after_value.clone(),
-					copy_operation: None,
-				});
+	let mut renamed = BTreeSet::new();
+	while let Some(entry) = stream.next().await {
+		let Diff { mut before, after } = entry.values.map_err(|err| Error::backend(context, err))?;
+		let mut copy = None;
+		if before.is_absent()
+			&& let Some(record) = copies.for_target(&entry.path)
+		{
+			let source: &RepoPath = &record.source;
+			let original = before_tree
+				.path_value(source)
+				.await
+				.map_err(|err| Error::backend(context, err))?;
+			if original.is_file_like() {
+				let current = after_tree
+					.path_value(source)
+					.await
+					.map_err(|err| Error::backend(context, err))?;
+				// Only the first target consumes a deletion, even when a path
+				// filter excludes it. Later targets are copies of the same file.
+				let operation = if !current.is_file_like() && renamed.insert(source) {
+					"rename"
+				} else {
+					"copy"
+				};
+				copy = Some((operation, source));
+				before = original;
 			}
-			continue;
 		}
-
-		let source = copies
-			.for_target(path)
-			.map(|record| &record.source)
-			.filter(|source_path| before.contains_key(*source_path));
-		if let Some(source_path) = source {
-			let operation = if removed.remove(source_path) {
-				"rename"
-			} else {
-				"copy"
-			};
-			if path_selected(source_path, path, files) {
-				changes.push(TreeChange {
-					before_path:    source_path.clone(),
-					after_path:     path.clone(),
-					before:         before[source_path].clone(),
-					after:          after_value.clone(),
-					copy_operation: Some(operation),
-				});
-			}
-		} else if path_selected(path, path, files) {
-			changes.push(TreeChange {
-				before_path:    path.clone(),
-				after_path:     path.clone(),
-				before:         MergedTreeValue::absent(),
-				after:          after_value.clone(),
-				copy_operation: None,
-			});
+		let change = TreeChange { after_path: entry.path, before, after, copy };
+		if path_selected(change.before_path(), &change.after_path, files) {
+			changes.push(change);
 		}
 	}
-
-	for path in removed {
-		if path_selected(&path, &path, files) {
-			changes.push(TreeChange {
-				before_path:    path.clone(),
-				after_path:     path.clone(),
-				before:         before[&path].clone(),
-				after:          MergedTreeValue::absent(),
-				copy_operation: None,
-			});
-		}
+	// A deletion can precede its target. Suppress it only for an actual rename.
+	if !renamed.is_empty() {
+		changes.retain(|change| {
+			!change.after.is_absent() || !renamed.contains(change.after_path.as_ref())
+		});
 	}
-	changes.sort_by(|left, right| left.after_path.cmp(&right.after_path));
 	Ok(changes)
 }
-fn render_status_porcelain(changes: &[TreeChange], nul_terminated: bool) -> String {
+
+fn render_status_porcelain(changes: &[TreeChange<'_>], nul_terminated: bool) -> String {
 	let mut output = String::new();
 	for change in changes {
 		output.push_str(status_code(change));
 		output.push(' ');
-		let before_path = change.before_path.as_internal_file_string();
+		let before_path = change.before_path().as_internal_file_string();
 		let after_path = change.after_path.as_internal_file_string();
 		if nul_terminated {
 			output.push_str(after_path);
 			output.push('\0');
-			if change.copy_operation.is_some() {
+			if change.copy.is_some() {
 				output.push_str(before_path);
 				output.push('\0');
 			}
 		} else {
-			if change.copy_operation.is_some() {
+			if change.copy.is_some() {
 				output.push_str(before_path);
 				output.push_str(" -> ");
 			}
@@ -740,13 +718,13 @@ fn render_status_porcelain(changes: &[TreeChange], nul_terminated: bool) -> Stri
 	output
 }
 
-fn status_code(change: &TreeChange) -> &'static str {
+fn status_code(change: &TreeChange<'_>) -> &'static str {
 	if change.after.as_resolved().is_none() {
 		return "UU";
 	}
-	match change.copy_operation {
-		Some("rename") => "R ",
-		Some("copy") => "C ",
+	match change.copy {
+		Some(("rename", _)) => "R ",
+		Some(("copy", _)) => "C ",
 		_ if change.before.is_absent() => "A ",
 		_ if change.after.is_absent() => "D ",
 		_ => "M ",
@@ -777,7 +755,7 @@ async fn render_numstat(
 	repo: &dyn Repo,
 	before_tree: &MergedTree,
 	after_tree: &MergedTree,
-	changes: Vec<TreeChange>,
+	changes: Vec<TreeChange<'_>>,
 ) -> Result<Vec<NumstatEntry>> {
 	let options = conflict_materialize_options(repo);
 	let mut entries = Vec::with_capacity(changes.len());
@@ -804,11 +782,7 @@ async fn render_numstat(
 			}
 			(Some(added), Some(removed))
 		};
-		entries.push(NumstatEntry {
-			path: change.after_path.as_internal_file_string().to_owned(),
-			added,
-			removed,
-		});
+		entries.push(NumstatEntry { path: change.after_path.into_internal_string(), added, removed });
 	}
 	Ok(entries)
 }
@@ -829,12 +803,12 @@ async fn materialize_diff_parts(
 	repo: &dyn Repo,
 	before_tree: &MergedTree,
 	after_tree: &MergedTree,
-	change: &TreeChange,
+	change: &TreeChange<'_>,
 	options: &ConflictMaterializeOptions,
 ) -> Result<(GitDiffPart, GitDiffPart)> {
 	let before_value = materialize_tree_value(
 		repo.store(),
-		&change.before_path,
+		change.before_path(),
 		change.before.clone(),
 		before_tree.labels(),
 	)
@@ -848,7 +822,7 @@ async fn materialize_diff_parts(
 	)
 	.await
 	.map_err(|err| Error::backend("jj diff", err))?;
-	let before_part = git_diff_part(&change.before_path, before_value, options)
+	let before_part = git_diff_part(change.before_path(), before_value, options)
 		.await
 		.map_err(|err| Error::backend("jj diff", err))?;
 	let after_part = git_diff_part(&change.after_path, after_value, options)
@@ -865,7 +839,7 @@ async fn render_git_diff(
 	repo: &dyn Repo,
 	before_tree: &MergedTree,
 	after_tree: &MergedTree,
-	changes: Vec<TreeChange>,
+	changes: Vec<TreeChange<'_>>,
 ) -> Result<String> {
 	let materialize_options = conflict_materialize_options(repo);
 	let mut output = Vec::new();
@@ -873,7 +847,7 @@ async fn render_git_diff(
 		let (before_part, after_part) =
 			materialize_diff_parts(repo, before_tree, after_tree, &change, &materialize_options)
 				.await?;
-		let before_path = change.before_path.as_internal_file_string();
+		let before_path = change.before_path().as_internal_file_string();
 		let after_path = change.after_path.as_internal_file_string();
 		output.extend_from_slice(format!("diff --git a/{before_path} b/{after_path}\n").as_bytes());
 		match (before_part.mode, after_part.mode) {
@@ -890,7 +864,7 @@ async fn render_git_diff(
 				);
 			},
 			(Some(before_mode), Some(after_mode)) => {
-				if let Some(operation) = change.copy_operation {
+				if let Some((operation, _)) = change.copy {
 					output.extend_from_slice(format!("{operation} from {before_path}\n").as_bytes());
 					output.extend_from_slice(format!("{operation} to {after_path}\n").as_bytes());
 				}
@@ -990,6 +964,73 @@ mod tests {
 	use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
 	use super::*;
+
+	#[test]
+	fn tree_diff_resolves_shared_copy_sources_before_filtering() {
+		use jj_lib::{
+			backend::{CopyRecord, TreeValue},
+			merged_tree_builder::MergedTreeBuilder,
+		};
+
+		let temp = tempfile::tempdir().unwrap();
+		init_internal_jj(temp.path());
+		fs::write(temp.path().join("original"), "content\n").unwrap();
+		let workspace = JjWorkspace::require(temp.path()).unwrap();
+		workspace
+			.with_repo(true, "jj diff", |workspace, repo| {
+				Box::pin(async move {
+					let source_commit = repo
+						.view()
+						.get_wc_commit_id(workspace.workspace_name())
+						.unwrap();
+					let before = repo
+						.store()
+						.get_commit_async(source_commit)
+						.await
+						.unwrap()
+						.tree();
+					let path = |name: &str| RepoPathBuf::from_internal_string(name).unwrap();
+					let source = path("original");
+					let value = before.path_value(&source).await.unwrap();
+					let Some(TreeValue::File { id, .. }) = value.as_normal() else {
+						panic!("expected a file");
+					};
+					let mut builder = MergedTreeBuilder::new(before.clone());
+					builder.set_or_remove(source.clone(), MergedTreeValue::absent());
+					builder.set_or_remove(path("target/first"), value.clone());
+					builder.set_or_remove(path("target.second"), value.clone());
+					let after = builder.write_tree().await.unwrap();
+					let mut tx = repo.start_transaction();
+					let target = tx
+						.repo_mut()
+						.new_commit(vec![source_commit.clone()], after.clone())
+						.write()
+						.await
+						.unwrap();
+					let mut copies = CopyRecords::default();
+					copies.add_records(["target.second", "target/first"].map(|name| CopyRecord {
+						source:        source.clone(),
+						source_commit: source_commit.clone(),
+						source_file:   id.clone(),
+						target:        path(name),
+						target_commit: target.id().clone(),
+					}));
+					let selected =
+						collect_changes(&before, &after, &copies, &["original".into()], "jj diff")
+							.await?;
+					assert_eq!(
+						render_status_porcelain(&selected, false),
+						"R  original -> target/first\nC  original -> target.second\n"
+					);
+					let copy =
+						collect_changes(&before, &after, &copies, &["target.second".into()], "jj diff")
+							.await?;
+					assert_eq!(render_status_porcelain(&copy, false), "C  original -> target.second\n");
+					Ok(())
+				})
+			})
+			.unwrap();
+	}
 
 	fn init_internal_jj(root: &Path) {
 		let settings = user_settings().unwrap();

@@ -200,32 +200,29 @@ const fn is_js_whitespace(c: char) -> bool {
 	)
 }
 
-/// Lowercased word set per the TS `jaccardSimilarity` tokenizer:
-/// `text.toLowerCase().split(/\s+/).filter(Boolean)` into a `Set`.
-/// Returned sorted and deduplicated for merge-based intersection counting.
-fn word_set(text: &str) -> Vec<Box<str>> {
-	let lower = text.to_lowercase();
+/// Borrow words from a fully lowercased candidate, matching the TS
+/// `.split(/\s+/).filter(Boolean)` and `Set` before Jaccard intersection.
+fn word_set(lower: &str) -> Vec<&str> {
 	let mut words: Vec<&str> = lower
 		.split(is_js_whitespace)
 		.filter(|w| !w.is_empty())
 		.collect();
 	words.sort_unstable();
 	words.dedup();
-	// Only distinct words need owned storage after `lower` is dropped.
-	words.into_iter().map(Box::from).collect()
+	words
 }
 
 /// Jaccard similarity of two sorted, deduplicated word sets. Matches the TS
 /// `jaccardSimilarity`: `0` when either set is empty, otherwise
 /// `|A ∩ B| / (|A| + |B| - |A ∩ B|)` with exact integer counts.
-fn jaccard_sorted(a: &[Box<str>], b: &[Box<str>]) -> f64 {
+fn jaccard_sorted(a: &[&str], b: &[&str]) -> f64 {
 	if a.is_empty() || b.is_empty() {
 		return 0.0;
 	}
 	let mut intersection = 0usize;
 	let (mut i, mut j) = (0usize, 0usize);
 	while i < a.len() && j < b.len() {
-		match a[i].cmp(&b[j]) {
+		match a[i].cmp(b[j]) {
 			core::cmp::Ordering::Less => i += 1,
 			core::cmp::Ordering::Greater => j += 1,
 			core::cmp::Ordering::Equal => {
@@ -271,13 +268,16 @@ pub fn mmr_rerank_indices(
 	if limit == 0 || count == 0 {
 		return Ok(Uint32Array::new(Vec::new()));
 	}
-	let mut sets = Vec::with_capacity(count);
+	// Lowercase whole strings for contextual mappings (e.g. final sigma).
+	// Keep them alive across selection so each word is just a borrowed slice.
+	let mut lowered = Vec::with_capacity(count);
 	for index in 0..contents.len() {
 		let content = contents
 			.get::<JsString>(index)?
 			.ok_or_else(|| Error::new(Status::InvalidArg, "contents changed during reranking"))?;
-		sets.push(word_set(&js::utf8(content)?));
+		lowered.push(js::utf8(content)?.to_lowercase());
 	}
+	let sets: Vec<_> = lowered.iter().map(|text| word_set(text)).collect();
 	let selected = mmr_select_indices(&sets, scores.as_ref(), lambda_param, limit);
 	Ok(Uint32Array::new(selected))
 }
@@ -289,7 +289,7 @@ pub fn mmr_rerank_indices(
 	reason = "mul_add rounds differently; bit-exact with the TS loops is the contract"
 )]
 fn mmr_select_indices(
-	sets: &[Vec<Box<str>>],
+	sets: &[Vec<&str>],
 	scores: &[f64],
 	lambda_param: f64,
 	limit: usize,
@@ -347,8 +347,8 @@ mod tests {
 
 	#[test]
 	fn word_set_matches_js_tokenizer() {
-		let set = word_set("Hello\u{00a0}WORLD hello\u{feff}world");
-		assert_eq!(set, vec![Box::from("hello"), Box::from("world")]);
+		let lower = "Hello\u{00a0}WORLD hello\u{feff}world ΟΣ İ".to_lowercase();
+		assert_eq!(word_set(&lower), ["hello", "i\u{307}", "world", "ος"]);
 		assert!(word_set("").is_empty());
 		assert!(word_set(" \t\n").is_empty());
 		assert!(!is_js_whitespace('\u{200b}')); // ZWSP is not JS \s

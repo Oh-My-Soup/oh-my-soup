@@ -367,19 +367,36 @@ impl File {
 					self.pos = 0;
 				}
 				let window = Fill::new(buf, self.size, limit);
-				while let Some(end) = window.next(buf) {
-					let len = buf.len();
-					buf.resize(end, 0);
-					let read = file.read_async(&mut buf[len..]).await;
-					buf.truncate(len + *read.as_ref().unwrap_or(&0));
-					if !Fill::more(read)? {
-						break;
+				let mut dst = ProviderRead { buf, filled: 0, pos: &mut self.pos };
+				while let Some(end) = window.next(dst.buf) {
+					// Keep the initialized tail across short and interrupted reads.
+					dst.buf.resize(end, 0);
+					while dst.filled < end {
+						let read = file.read_async(&mut dst.buf[dst.filled..]).await;
+						dst.filled += *read.as_ref().unwrap_or(&0);
+						if !Fill::more(read)? {
+							return Ok(());
+						}
 					}
 				}
-				self.pos = buf.len() as u64;
 				Ok(())
 			},
 		}
+	}
+}
+
+/// Expose only completed reads and keep the provider cursor in sync, even
+/// if a later read fails or the future is dropped while awaiting it.
+struct ProviderRead<'a> {
+	buf:    &'a mut Vec<u8>,
+	filled: usize,
+	pos:    &'a mut u64,
+}
+
+impl Drop for ProviderRead<'_> {
+	fn drop(&mut self) {
+		self.buf.truncate(self.filled);
+		*self.pos = self.filled as u64;
 	}
 }
 
@@ -734,6 +751,27 @@ async fn list_with(
 		(Imp::Provider(fs), DirRepr::Provider(path)) => provider::list(fs, path, detail, out).await,
 		_ => Err(foreign_dir()),
 	}
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn provider_read_into_grows_and_truncates_at_eof() {
+	let path = Path::new("mem://root/file");
+	let (_, vfs) = crate::testing::MemFs::with_files(&[("mem://root/file", "")]);
+	let mut session = Fs::new(&vfs, path).session();
+	let (mut empty, _) = session.open_file(path).await.unwrap();
+	let data = "abcdefghij".repeat(500);
+	vfs.write(path, data.as_bytes()).await.unwrap();
+	let mut buf = Vec::new();
+	empty.read_into(&mut buf, u64::MAX).await.unwrap();
+	assert_eq!(buf, data.as_bytes());
+
+	let (mut shrunk, _) = session.open_file(path).await.unwrap();
+	vfs.write(path, b"short").await.unwrap();
+	shrunk.read_into(&mut buf, u64::MAX).await.unwrap();
+	assert_eq!(buf, b"short");
+	shrunk.read_into(&mut buf, 2).await.unwrap();
+	assert_eq!(buf, b"sh");
 }
 
 #[cfg(test)]

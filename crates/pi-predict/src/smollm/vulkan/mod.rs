@@ -81,7 +81,9 @@ impl Layout {
 			weight_words: words(weights)? as usize,
 			scratch_words: words(attention.max(fused + batch * 2 * inter))? as usize,
 			kv_words: words(positions * stride as u64)? as usize,
-			io_words: words(batch * vocab + stride as u64)? as usize,
+			// Uploads reserve CHUNK ids before staged restores. After embed,
+			// the same IO holds the kept logits and optional final KV row.
+			io_words: words((batch * vocab).max(CHUNK as u64) + stride as u64)? as usize,
 			stride,
 			tmp: tmp as u32,
 			fused: fused as u32,
@@ -204,15 +206,14 @@ fn prepare(passes: &mut [Pass], pos: usize, n: usize, kept: usize) -> &[Pass] {
 	passes
 }
 
-/// A Vulkan decoder with a position-major KV cache and one host snapshot.
+/// A Vulkan decoder with a position-major KV cache.
 pub(super) struct VulkanLlama {
 	gpu:       Gpu,
 	passes:    Vec<Pass>,
 	vocab:     usize,
 	positions: usize,
 	len:       usize,
-	snapshot:  Vec<f32>,
-	fresh:     bool,
+	stride:    usize,
 }
 
 impl VulkanLlama {
@@ -234,8 +235,7 @@ impl VulkanLlama {
 			vocab: weights.config().vocab_size,
 			positions: weights.config().max_position_embeddings,
 			len: 0,
-			snapshot: vec![0.0; layout.stride as usize],
-			fresh: false,
+			stride: layout.stride as usize,
 		})
 	}
 }
@@ -248,32 +248,46 @@ impl Decoder for VulkanLlama {
 	fn truncate(&mut self, len: usize) {
 		if len < self.len {
 			self.len = len;
-			self.fresh = false;
+			self.gpu.truncate(len * self.stride);
 		}
 	}
 
 	fn last_kv(&self) -> anyhow::Result<KvRow> {
-		ensure!(self.fresh, "no KV snapshot since the last cut");
-		Ok(KvRow::Host(self.snapshot.as_slice().into()))
+		ensure!(self.len > 0, "no KV snapshot since the last cut");
+		Ok(KvRow::Host(self.gpu.last_kv()?))
 	}
 
 	fn restore(&mut self, at: usize, row: &KvRow) -> anyhow::Result<()> {
 		let len = std::mem::take(&mut self.len);
-		self.fresh = false;
 		let KvRow::Host(row) = row;
 		ensure!(at <= len && at < self.positions, "invalid KV restore position {at}");
-		ensure!(row.len() == self.snapshot.len(), "KV row of another model");
-		self.gpu.restore(at * row.len(), row)?;
-		self.snapshot.copy_from_slice(row);
+		ensure!(row.len() == self.stride, "KV row of another model");
+		self.gpu.restore(at * self.stride, row)?;
 		self.len = at + 1;
-		self.fresh = true;
 		Ok(())
 	}
 
+	fn forward_root(&mut self, tokens: &[u32], keep_from: usize) -> anyhow::Result<Vec<f32>> {
+		self.forward_inner(tokens, keep_from, false)
+	}
+
 	fn forward(&mut self, tokens: &[u32], keep_from: usize) -> anyhow::Result<Vec<f32>> {
+		self.forward_inner(tokens, keep_from, true)
+	}
+}
+
+impl VulkanLlama {
+	fn forward_inner(
+		&mut self,
+		tokens: &[u32],
+		keep_from: usize,
+		snapshot_last: bool,
+	) -> anyhow::Result<Vec<f32>> {
 		// Commit the new length and snapshot only after the final submission.
 		let mut pos = std::mem::take(&mut self.len);
-		self.fresh = false;
+		// A failed restore or forward leaves len zero. Never submit its staged
+		// suffix as part of the next, unrelated sequence.
+		self.gpu.truncate(pos * self.stride);
 		ensure!(keep_from < tokens.len(), "nothing to score");
 		ensure!(
 			tokens.len() <= self.positions - pos,
@@ -291,25 +305,71 @@ impl Decoder for VulkanLlama {
 		let mut remaining = output.as_mut_slice();
 		let keep = pos + keep_from;
 		let end = pos + tokens.len();
-		let stride = self.snapshot.len();
+		let stride = self.stride;
 		for ids in tokens.chunks(CHUNK) {
 			let next = pos + ids.len();
 			let kept = next.saturating_sub(keep.max(pos));
 			let passes = prepare(&mut self.passes, pos, ids.len(), kept);
 			let (rows, rest) = remaining.split_at_mut(kept * self.vocab);
-			let snapshot = if next == end {
-				self.snapshot.as_mut_slice()
+			let snapshot = if snapshot_last && next == end {
+				(next - 1) * stride..next * stride
 			} else {
-				&mut []
+				0..0
 			};
-			self
-				.gpu
-				.run(ids, passes, rows, (next - 1) * stride, snapshot)?;
+			self.gpu.run(ids, passes, rows, snapshot)?;
 			remaining = rest;
 			pos = next;
 		}
 		self.len = end;
-		self.fresh = true;
 		Ok(output)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{
+		super::config::tests::{random_weights, tiny_config},
+		*,
+	};
+
+	#[test]
+	fn staged_snapshots_survive_cuts_and_root_forwards_publish_no_snapshot() {
+		// With 12 logits and a 256-word KV stride, two restores fit alongside
+		// ids. The third forces a transfer before the next dispatch.
+		let mut weights = random_weights(&tiny_config(12), 5);
+		let mut gpu = match VulkanLlama::load(&mut weights) {
+			Ok(model) => model,
+			Err(error)
+				if error.is::<Unavailable>()
+					&& std::env::var("PI_SMOLLM_DEVICE").as_deref() != Ok("vulkan") =>
+			{
+				return;
+			},
+			Err(error) => panic!("Vulkan setup failed: {error:#}"),
+		};
+		let mut saved = Vec::new();
+		for token in 1..=3 {
+			gpu.forward(&[token], 0).expect("score");
+			saved.push(gpu.last_kv().expect("snapshot"));
+		}
+		let expected = gpu.forward(&[4], 0).expect("uninterrupted");
+		gpu.truncate(0);
+		gpu.forward_root(&[9, 10, 11], 2)
+			.expect("overwrite device cache");
+		gpu.restore(0, &saved[0]).expect("first");
+		gpu.restore(1, &saved[2]).expect("temporary sibling");
+		gpu.truncate(1);
+		assert!(gpu.last_kv().is_err());
+		gpu.restore(1, &saved[1]).expect("replace sibling");
+		let staged = gpu.last_kv().expect("snapshot before submission");
+		gpu.restore(2, &saved[2]).expect("flush full run");
+		let replay = gpu.forward_root(&[4], 0).expect("replay");
+		assert_eq!(replay, expected);
+		assert!(gpu.last_kv().is_err());
+		gpu.truncate(1);
+		gpu.forward_root(&[9, 10], 1).expect("overwrite sibling");
+		gpu.restore(1, &staged).expect("replay staged snapshot");
+		gpu.restore(2, &saved[2]).expect("third");
+		assert_eq!(gpu.forward(&[4], 0).expect("branch"), expected);
 	}
 }

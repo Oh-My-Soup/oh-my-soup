@@ -230,22 +230,29 @@ impl File for PipeWriter {
 
 /// A read-only in-memory document (here-documents, here-strings) with a
 /// shared read position, so duplicated fds and `read` see one offset.
-pub struct MemBuf {
-	data: Arc<[u8]>,
-	pos:  Arc<Mutex<usize>>,
+#[derive(Clone)]
+pub struct MemBuf(Arc<Document>);
+
+struct Document {
+	data: Vec<u8>,
+	pos:  Mutex<usize>,
 }
 
 impl MemBuf {
 	/// A document over `data`.
-	pub fn new(data: impl Into<Arc<[u8]>>) -> Self {
-		Self { data: data.into(), pos: Arc::new(Mutex::new(0)) }
+	pub fn new(data: Vec<u8>) -> Self {
+		Self::at(data, 0)
+	}
+
+	fn at(data: Vec<u8>, pos: usize) -> Self {
+		Self(Arc::new(Document { data, pos: Mutex::new(pos) }))
 	}
 }
 
 impl File for MemBuf {
 	fn poll_read(&mut self, _cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-		let mut pos = self.pos.lock();
-		let rest = self.data.get(*pos..).unwrap_or_default();
+		let mut pos = self.0.pos.lock();
+		let rest = self.0.data.get(*pos..).unwrap_or_default();
 		let n = rest.len().min(buf.len());
 		buf[..n].copy_from_slice(&rest[..n]);
 		*pos += n;
@@ -261,8 +268,8 @@ impl File for MemBuf {
 	}
 
 	fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-		let mut pos = self.pos.lock();
-		let len = self.data.len() as i64;
+		let mut pos = self.0.pos.lock();
+		let len = self.0.data.len() as i64;
 		let next = match to {
 			SeekFrom::Start(n) => i64::try_from(n).unwrap_or(i64::MAX),
 			SeekFrom::End(d) => len + d,
@@ -281,7 +288,7 @@ impl File for MemBuf {
 	}
 
 	fn dup(&self) -> io::Result<Box<dyn File>> {
-		Ok(Box::new(Self { data: Arc::clone(&self.data), pos: Arc::clone(&self.pos) }))
+		Ok(Box::new(self.clone()))
 	}
 }
 
@@ -361,7 +368,7 @@ impl MemFile {
 		match self {
 			Self::PipeRead(r) => (Arc::as_ptr(&r.0).addr(), MemEnd::Read),
 			Self::PipeWrite(w) => (Arc::as_ptr(&w.0).addr(), MemEnd::Write),
-			Self::Buf(b) => (Arc::as_ptr(&b.pos).addr(), MemEnd::Whole),
+			Self::Buf(b) => (Arc::as_ptr(&b.0).addr(), MemEnd::Whole),
 			Self::Capture(c) => (c.key(), MemEnd::Whole),
 		}
 	}
@@ -376,7 +383,7 @@ impl MemFile {
 					waiting: !s.waiters.is_empty(),
 				}
 			},
-			Self::Buf(b) => MemImage::Buf { data: b.data.to_vec(), pos: *b.pos.lock() },
+			Self::Buf(b) => MemImage::Buf { data: b.0.data.clone(), pos: *b.0.pos.lock() },
 			Self::Capture(c) => c.image(),
 		}
 	}
@@ -392,7 +399,7 @@ impl MemFile {
 				w.0.lock().writers += 1;
 				Self::PipeWrite(PipeWriter(Arc::clone(&w.0)))
 			},
-			Self::Buf(b) => Self::Buf(MemBuf { data: Arc::clone(&b.data), pos: Arc::clone(&b.pos) }),
+			Self::Buf(b) => Self::Buf(b.clone()),
 			Self::Capture(c) => Self::Capture(c.clone()),
 		}
 	}
@@ -494,9 +501,7 @@ impl MemObj {
 					..PipeState::default()
 				})))
 			},
-			MemImage::Buf { data, pos } => {
-				Self::Buf(MemBuf { data: data.into(), pos: Arc::new(Mutex::new(pos)) })
-			},
+			MemImage::Buf { data, pos } => Self::Buf(MemBuf::at(data, pos)),
 			MemImage::Capture { data } => Self::Capture(Capture(Arc::new(Mutex::new(data)))),
 		}
 	}
@@ -512,9 +517,7 @@ impl MemObj {
 				s.lock().writers += 1;
 				Some(MemFile::PipeWrite(PipeWriter(Arc::clone(s))))
 			},
-			(Self::Buf(b), MemEnd::Whole) => {
-				Some(MemFile::Buf(MemBuf { data: Arc::clone(&b.data), pos: Arc::clone(&b.pos) }))
-			},
+			(Self::Buf(b), MemEnd::Whole) => Some(MemFile::Buf(b.clone())),
 			(Self::Capture(c), MemEnd::Whole) => Some(MemFile::Capture(c.clone())),
 			_ => None,
 		}
@@ -597,13 +600,36 @@ mod tests {
 
 	#[test]
 	fn membuf_dups_share_the_offset() {
-		let mut a = MemBuf::new(&b"hello"[..]);
+		let mut a = MemBuf::new(b"hello".to_vec());
 		let mut b = a.dup().unwrap();
 		let mut buf = [0; 2];
 		let _ = a.poll_read(&mut cx(), &mut buf);
 		let _ = b.poll_read(&mut cx(), &mut buf);
 		assert_eq!(&buf, b"ll");
 		assert_eq!(a.seek(SeekFrom::Current(-1)).unwrap(), 3);
+	}
+
+	#[test]
+	fn document_offsets_are_per_install_and_shared_after_restore() {
+		let data = b"hello".to_vec();
+		let ptr = data.as_ptr();
+		let doc = MemBuf::new(data);
+		assert_eq!(doc.0.data.as_ptr(), ptr);
+		let mut first = MemFile::Buf(doc);
+		let mut second = MemFile::Buf(MemBuf::new(b"hello".to_vec()));
+		assert_ne!(first.key(), second.key());
+		assert_eq!(first.dup_end().seek(SeekFrom::Start(2)).unwrap(), 2);
+		assert_eq!(second.seek(SeekFrom::Current(0)).unwrap(), 0);
+
+		let image = first.image();
+		assert_eq!(image, MemImage::Buf { data: b"hello".to_vec(), pos: 2 });
+		let restored = MemObj::rebuild(image, Waker::noop());
+		let mut a = restored.end(MemEnd::Whole).unwrap();
+		let mut b = restored.end(MemEnd::Whole).unwrap();
+		assert_eq!(a.key(), b.key());
+		assert_eq!(a.seek(SeekFrom::Current(1)).unwrap(), 3);
+		assert_eq!(b.seek(SeekFrom::Current(0)).unwrap(), 3);
+		assert_eq!(first.seek(SeekFrom::Current(0)).unwrap(), 2);
 	}
 }
 

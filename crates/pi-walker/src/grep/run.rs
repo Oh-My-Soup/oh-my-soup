@@ -107,19 +107,20 @@ struct Scratch {
 	buf:     Vec<u8>,
 }
 
-/// Appends `matches` to `out` with `path` attached (cloned for all but the
-/// last).
-fn attach(path: String, matches: impl Iterator<Item = Match>, out: &mut Vec<Match>) {
-	let mut matches = matches.peekable();
-	while let Some(mut m) = matches.next() {
-		if matches.peek().is_none() {
-			m.path = path;
-			out.push(m);
-			return;
+/// Attaches `path` as matches are consumed, moving it into the last one.
+fn attached(
+	mut path: String,
+	matches: impl ExactSizeIterator<Item = Match>,
+) -> impl ExactSizeIterator<Item = Match> {
+	let len = matches.len();
+	matches.enumerate().map(move |(index, mut m)| {
+		if index + 1 == len {
+			m.path = std::mem::take(&mut path);
+		} else {
+			m.path.clone_from(&path);
 		}
-		m.path.clone_from(&path);
-		out.push(m);
-	}
+		m
+	})
 }
 
 /// The entry a matching file contributes outside content mode.
@@ -136,27 +137,34 @@ fn file_entry(mode: Mode, path: String, count: u64) -> Match {
 	}
 }
 
-/// One file's results as sink batches: content matches in batches of at most
-/// [`SINK_BATCH`], otherwise one entry.
-fn batches(mode: Mode, path: &str, matches: Vec<Match>, count: u64) -> Vec<Vec<Match>> {
+/// Wait for sink capacity before attaching paths or collecting each batch.
+async fn send_batches(
+	sink: &mpsc::Sender<Vec<Match>>,
+	mode: Mode,
+	path: String,
+	matches: Vec<Match>,
+	count: u64,
+) -> Result<(), GrepError> {
+	let reserve = async || {
+		sink
+			.reserve()
+			.await
+			.map_err(|_| GrepError::Sink(SINK_CLOSED.to_owned()))
+	};
 	if mode != Mode::Content {
-		return vec![vec![file_entry(mode, path.to_owned(), count)]];
+		reserve().await?.send(vec![file_entry(mode, path, count)]);
+	} else if !matches.is_empty() {
+		let mut rest = attached(path, matches.into_iter());
+		while rest.len() > SINK_BATCH {
+			let permit = reserve().await?;
+			permit.send(rest.by_ref().take(SINK_BATCH).collect());
+		}
+		// Consuming the iterator directly lets a single batch reuse the match
+		// vector.
+		let permit = reserve().await?;
+		permit.send(rest.collect());
 	}
-	let mut out = Vec::new();
-	let mut rest = matches.into_iter().peekable();
-	while rest.peek().is_some() {
-		out.push(
-			rest
-				.by_ref()
-				.take(SINK_BATCH)
-				.map(|mut m| {
-					path.clone_into(&mut m.path);
-					m
-				})
-				.collect(),
-		);
-	}
-	out
+	Ok(())
 }
 
 /// The smaller of two optional caps.
@@ -267,16 +275,11 @@ async fn file_root<M: Matcher + Sync>(
 		binary_matches: Vec::new(),
 	};
 	if let Some(sink) = sink {
-		for batch in batches(opts.mode, &path, matches, outcome.count) {
-			sink
-				.send(batch)
-				.await
-				.map_err(|_| GrepError::Sink(SINK_CLOSED.to_owned()))?;
-		}
+		send_batches(sink, opts.mode, path, matches, outcome.count).await?;
 		return Ok(result);
 	}
 	if opts.mode == Mode::Content {
-		attach(path, matches.into_iter(), &mut result.matches);
+		result.matches = attached(path, matches.into_iter()).collect();
 	} else {
 		result
 			.matches
@@ -464,7 +467,7 @@ fn aggregate(
 						.into_iter()
 						.skip(skip as usize)
 						.take(selected as usize);
-					attach(hit.path, selection, &mut result.matches);
+					result.matches.extend(attached(hit.path, selection));
 					emitted += selected;
 				}
 				if hit.limit_reached && skipped >= offset {
@@ -892,12 +895,7 @@ async fn unbounded(
 				streamed.files_with_matches += 1;
 				streamed.total_matches += hit.count;
 				streamed.limit_reached |= hit.limit_reached;
-				for batch in batches(shared.mode, &hit.path, hit.matches, hit.count) {
-					sink
-						.send(batch)
-						.await
-						.map_err(|_| GrepError::Sink(SINK_CLOSED.to_owned()))?;
-				}
+				send_batches(sink, shared.mode, hit.path, hit.matches, hit.count).await?;
 			}
 		}
 	}

@@ -487,8 +487,13 @@ fn append_utf8(buf: &mut String, bytes: Vec<u8>) -> io::Result<usize> {
 	let text = String::from_utf8(bytes).map_err(|_| {
 		io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")
 	})?;
-	buf.push_str(&text);
-	Ok(text.len())
+	let len = text.len();
+	if buf.capacity() == 0 {
+		*buf = text;
+	} else {
+		buf.push_str(&text);
+	}
+	Ok(len)
 }
 
 impl File {
@@ -954,17 +959,29 @@ impl Seek for File {
 	}
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+	#[cfg(unix)]
 	use std::os::fd::AsFd;
 
 	use super::*;
+
+	#[test]
+	fn utf8_reads_append_complete_text_or_leave_the_destination_unchanged() {
+		let mut text = String::new();
+		assert_eq!(append_utf8(&mut text, "é".as_bytes().to_vec()).unwrap(), 2);
+		assert_eq!(append_utf8(&mut text, b"nd".to_vec()).unwrap(), 2);
+		let err = append_utf8(&mut text, b"partial\xff".to_vec()).unwrap_err();
+		assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+		assert_eq!(text, "énd");
+	}
 
 	/// The null device reads as EOF at once, but `poll` never reports it
 	/// readable on macOS and the BSDs, so a cancellable read of it must not
 	/// wait for readiness: there `timeout 1 cat /dev/null` waited for the limit
 	/// and exited 124. A file bound to a token after its open and one the
 	/// scoped open typed both read it without polling; `/dev/zero` still polls.
+	#[cfg(unix)]
 	#[test]
 	fn cancellable_reads_of_the_null_device_never_poll() {
 		let null = std::fs::File::open("/dev/null").unwrap();
@@ -984,6 +1001,7 @@ mod tests {
 	/// Of the null device, `/dev/zero`, a regular file and a pipe, only the
 	/// reads of `/dev/zero` and the pipe can block, by metadata and by
 	/// descriptor alike.
+	#[cfg(unix)]
 	#[test]
 	fn readiness_predicates_exempt_regular_files_and_the_null_device() {
 		let null = std::fs::File::open("/dev/null").unwrap();

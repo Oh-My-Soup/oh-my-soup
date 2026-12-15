@@ -11,6 +11,7 @@ use onig::{MatchParam, Regex, RegexOptions, Region, SearchOptions, Syntax};
 /// Codepoint offsets of byte positions in `s`, for positions visited in
 /// mostly ascending order, counted as jq does: a position inside a
 /// character counts that character.
+#[derive(Clone, Copy)]
 struct Cps<'a> {
     s: &'a [u8],
     /// start of the last character counted
@@ -19,7 +20,7 @@ struct Cps<'a> {
     cp: usize,
 }
 
-impl Cps<'_> {
+impl<'a> Cps<'a> {
     fn at(&mut self, pos: usize) -> usize {
         if pos <= self.prev {
             (self.prev, self.byte, self.cp) = (0, 0, 0);
@@ -31,6 +32,32 @@ impl Cps<'_> {
         }
         self.cp
     }
+
+    /// Keep the global cursor independent of captures, which can overlap or
+    /// extend past the match. Only lookbehind needs `at`'s full rewind.
+    fn capture_offsets(mut self) -> impl FnMut(usize) -> usize + 'a {
+        let start = self;
+        move |pos| {
+            if pos <= self.prev {
+                self = start;
+            }
+            self.at(pos)
+        }
+    }
+}
+
+#[test]
+fn unicode_capture_offsets() {
+    let mut cps = Cps { s: "éa水𝄞b".as_bytes(), prev: 0, byte: 0, cp: 0 };
+    assert_eq!(cps.at(3), 2);
+    let mut offset = cps.capture_offsets();
+    assert_eq!(cps.at(10), 4);
+    assert_eq!((offset(3), offset(10)), (2, 4));
+    assert_eq!((offset(6), offset(10)), (3, 4)); // nested
+    assert_eq!((offset(0), offset(3)), (0, 2)); // lookbehind
+    assert_eq!((offset(4), offset(5)), (3, 3)); // inside 水
+    assert_eq!((offset(10), offset(11)), (4, 5)); // lookahead
+    assert_eq!(cps.at(10), 4);
 }
 
 fn obj<V: ValT>(fields: impl IntoIterator<Item = (&'static str, V)>) -> V {
@@ -124,6 +151,7 @@ fn match_impl<V: ValT>(input: &V, re: &V, mods: &V, test: bool) -> ValR<V> {
         }
         let (beg0, end0) = region.pos(0).unwrap_or((0, 0));
         let idx = cps.at(beg0);
+        let mut offset = cps.capture_offsets();
         let len = cps.at(end0) - idx;
         let captures = (1..region.len()).map(|i| match region.pos(i) {
             None => obj([
@@ -133,16 +161,16 @@ fn match_impl<V: ValT>(input: &V, re: &V, mods: &V, test: bool) -> ValR<V> {
                 ("name", name(i)),
             ]),
             Some((b, e)) if b == e || beg0 == end0 => obj([
-                ("offset", num(cps.at(b))),
+                ("offset", num(offset(b))),
                 ("string", V::from(String::new())),
                 ("length", num(0)),
                 ("name", name(i)),
             ]),
             Some((b, e)) => {
-                let off = cps.at(b);
+                let off = offset(b);
                 obj([
                     ("offset", num(off)),
-                    ("length", num(cps.at(e) - off)),
+                    ("length", num(offset(e) - off)),
                     ("string", text(&bytes[b..e])),
                     ("name", name(i)),
                 ])

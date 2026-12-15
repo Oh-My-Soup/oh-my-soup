@@ -15,7 +15,7 @@
 //! refined only when a partial token is expanded, so it is an upper bound and
 //! the confidence is conservative.
 
-use std::{cmp::Ordering, collections::BinaryHeap, sync::Arc};
+use std::{cmp::Ordering, collections::BinaryHeap, ops::Range, sync::Arc};
 
 use super::tokenizer::TokenBytes;
 use crate::prose::is_word_char;
@@ -24,15 +24,17 @@ use crate::prose::is_word_char;
 pub struct TokenIndex {
 	/// The tokenizer's byte arena; only ids listed in `sorted` are read as
 	/// text.
-	tokens:       Arc<TokenBytes>,
-	/// Tokens whose text starts with a word character (continue a word).
-	cont_ids:     Vec<u32>,
-	/// Every other token, including specials and partial characters: each
-	/// ends the word.
-	boundary_ids: Vec<u32>,
+	tokens: Arc<TokenBytes>,
+	free:   Arc<FreeIds>,
 	/// Ids of the text tokens sorted by text bytes (ties by id), for "starts
 	/// with" and exact-text ranges.
-	sorted:       Vec<u32>,
+	sorted: Vec<u32>,
+}
+
+/// An index's partition depends on both the vocabulary and its text filter.
+struct FreeIds {
+	cont_ids:     Vec<u32>,
+	boundary_ids: Vec<u32>,
 }
 
 impl TokenIndex {
@@ -56,7 +58,7 @@ impl TokenIndex {
 		}
 		// Stable over ascending ids, so equal texts stay in id order.
 		sorted.sort_by(|&a, &b| tokens.get(a).cmp(tokens.get(b)));
-		Self { tokens, cont_ids, boundary_ids, sorted }
+		Self { tokens, free: Arc::new(FreeIds { cont_ids, boundary_ids }), sorted }
 	}
 
 	/// Text of an id; empty for ids whose bytes are not valid UTF-8.
@@ -153,13 +155,90 @@ impl Default for SearchParams {
 	}
 }
 
+enum Logits {
+	Single(Vec<f32>),
+	Batch(Arc<Vec<f32>>, Range<usize>),
+}
+
+impl Logits {
+	fn scores(&self) -> &[f32] {
+		match self {
+			Self::Single(values) => values,
+			Self::Batch(values, range) => &values[range.clone()],
+		}
+	}
+}
+
+/// One decoder row. Single-token forwards keep their allocation directly;
+/// multi-token forwards share it across all their memoized paths.
+pub struct Row {
+	logits: Logits,
+	free:   Option<FreeSummary>,
+}
+
+struct FreeSummary {
+	ids:      Arc<FreeIds>,
+	boundary: Option<f64>,
+	width:    usize,
+	best:     Vec<(u32, f32)>,
+}
+
+impl Row {
+	pub const fn new(values: Vec<f32>) -> Self {
+		Self { logits: Logits::Single(values), free: None }
+	}
+
+	pub const fn shared(values: Arc<Vec<f32>>, range: Range<usize>) -> Self {
+		Self { logits: Logits::Batch(values, range), free: None }
+	}
+
+	pub fn scores(&self) -> &[f32] {
+		self.logits.scores()
+	}
+
+	/// Prefix-constrained expansions never touch these vocabulary-wide scans.
+	/// The stop probability and free children are needed independently.
+	fn free(&mut self, index: &TokenIndex, stop: bool, k: usize) -> (Option<f64>, &[(u32, f32)]) {
+		if !stop && k == 0 {
+			return (None, &[]);
+		}
+		if self
+			.free
+			.as_ref()
+			.is_some_and(|s| !Arc::ptr_eq(&s.ids, &index.free))
+		{
+			self.free = None;
+		}
+		let summary = self.free.get_or_insert_with(|| FreeSummary {
+			ids:      Arc::clone(&index.free),
+			boundary: None,
+			width:    0,
+			best:     Vec::new(),
+		});
+		let row = self.logits.scores();
+		let boundary = stop.then(|| {
+			*summary
+				.boundary
+				.get_or_insert_with(|| logsumexp(row, &index.free.boundary_ids))
+		});
+		if k == 0 {
+			return (boundary, &[]);
+		}
+		if summary.width != k {
+			top_k(row, &index.free.cont_ids, k, &mut summary.best);
+			summary.width = k;
+		}
+		(boundary, &summary.best)
+	}
+}
+
 /// Next-token log-probabilities after the context plus a token path.
 pub trait Rows {
 	/// Log-probabilities over the vocabulary after `path`.
 	///
 	/// # Errors
 	/// Propagates model failures.
-	fn row(&mut self, path: &[u32]) -> anyhow::Result<Arc<[f32]>>;
+	fn row(&mut self, path: &[u32]) -> anyhow::Result<&mut Row>;
 }
 
 struct Node {
@@ -240,9 +319,10 @@ pub fn complete_nbest(
 			break;
 		}
 		expanded += 1;
-		let row = rows.row(&node.path)?;
+		let entry = rows.row(&node.path)?;
 		let node_mass = logp.exp();
 		if !node.remaining.is_empty() {
+			let row = entry.scores();
 			let r = node.remaining.as_str();
 			let (cand, ends) = index.prefix_children(r);
 			// Z keeps "the prefix is the whole word" (tokens that spell r then
@@ -252,7 +332,7 @@ pub fn complete_nbest(
 				mass -= node_mass;
 				continue;
 			}
-			mass = node_mass.mul_add(logsumexp(&row, &kept).exp_m1(), mass);
+			mass = node_mass.mul_add(logsumexp(row, &kept).exp_m1(), mass);
 			let mut ranked: Vec<(u32, f32)> = cand.iter().map(|&id| (id, row[id as usize])).collect();
 			ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
 			for &(id, lp) in ranked.iter().take(params.top_prefix) {
@@ -270,9 +350,14 @@ pub fn complete_nbest(
 			}
 			continue;
 		}
-		if !node.out.is_empty() {
+		let width = if node.out.chars().count() >= params.max_chars {
+			0
+		} else {
+			params.top_free
+		};
+		let (boundary, best) = entry.free(index, !node.out.is_empty(), width);
+		if let Some(boundary) = boundary {
 			// "Stop here": the word ends before the next token.
-			let boundary = logsumexp(&row, &index.boundary_ids);
 			push(
 				&mut heap,
 				node.cost - boundary,
@@ -282,10 +367,7 @@ pub fn complete_nbest(
 				true,
 			);
 		}
-		if node.out.chars().count() >= params.max_chars {
-			continue;
-		}
-		for (id, lp) in top_k(&row, &index.cont_ids, params.top_free) {
+		for &(id, lp) in best {
 			let (run, closed) = word_run(index.text(id));
 			let mut path = node.path.clone();
 			path.push(id);
@@ -319,8 +401,9 @@ pub fn complete_nbest(
 }
 
 /// The `k` highest `row[id]` over `ids`, best first.
-fn top_k(row: &[f32], ids: &[u32], k: usize) -> Vec<(u32, f32)> {
-	let mut best: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
+fn top_k(row: &[f32], ids: &[u32], k: usize, best: &mut Vec<(u32, f32)>) {
+	best.clear();
+	best.reserve(k + 1);
 	for &id in ids {
 		let lp = row[id as usize];
 		if best.len() == k && best.last().is_some_and(|&(_, worst)| lp <= worst) {
@@ -330,7 +413,6 @@ fn top_k(row: &[f32], ids: &[u32], k: usize) -> Vec<(u32, f32)> {
 		best.insert(at, (id, lp));
 		best.truncate(k);
 	}
-	best
 }
 
 #[cfg(test)]
@@ -342,13 +424,14 @@ mod tests {
 	/// A toy LM over a handful of token texts: `table[path]` lists
 	/// `(token, probability)`; the rest of the mass is spread evenly.
 	struct Toy {
-		vocab: usize,
-		table: HashMap<Vec<u32>, Vec<(u32, f32)>>,
-		calls: usize,
+		vocab:   usize,
+		table:   HashMap<Vec<u32>, Vec<(u32, f32)>>,
+		calls:   usize,
+		current: Option<Row>,
 	}
 
 	impl Rows for Toy {
-		fn row(&mut self, path: &[u32]) -> anyhow::Result<Arc<[f32]>> {
+		fn row(&mut self, path: &[u32]) -> anyhow::Result<&mut Row> {
 			self.calls += 1;
 			let listed = self.table.get(path).cloned().unwrap_or_default();
 			let rest = 1.0 - listed.iter().map(|(_, p)| p).sum::<f32>();
@@ -357,7 +440,7 @@ mod tests {
 			for (id, p) in listed {
 				row[id as usize] = p.ln();
 			}
-			Ok(row.into())
+			Ok(self.current.insert(Row::new(row)))
 		}
 	}
 
@@ -386,7 +469,23 @@ mod tests {
 				(path.iter().map(|t| id(t)).collect(), next.iter().map(|&(t, p)| (id(t), p)).collect())
 			})
 			.collect();
-		Toy { vocab: TEXTS.len(), table, calls: 0 }
+		Toy { vocab: TEXTS.len(), table, calls: 0, current: None }
+	}
+
+	#[test]
+	fn free_expansions_preserve_ties_and_respect_width_and_text_filter() {
+		let tokens = Arc::new([".", "a", "b", "c"].iter().collect());
+		let all = TokenIndex::new(Arc::clone(&tokens), 4, |_| true);
+		let filtered = TokenIndex::new(tokens, 4, |id| id != 1);
+		let mut row = Row::new(vec![-3.0, -1.0, -1.0, -2.0]);
+		assert_eq!(row.free(&all, false, 1), (None, &[(1, -1.0)][..]));
+		let tied = [(1, -1.0), (2, -1.0)];
+		assert_eq!(row.free(&all, true, 2), (Some(-3.0), tied.as_slice()));
+		assert_eq!(row.free(&all, true, 0), (Some(-3.0), &[][..]));
+		assert_eq!(row.free(&all, true, 2), (Some(-3.0), tied.as_slice()));
+		assert_eq!(row.free(&all, false, 1), (None, &[(1, -1.0)][..]));
+		let mass = logsumexp(row.scores(), &[0, 1]);
+		assert_eq!(row.free(&filtered, true, 1), (Some(mass), &[(2, -1.0)][..]));
 	}
 
 	#[test]
@@ -446,13 +545,14 @@ mod tests {
 		let texts = [" the.", " the", "re", "."];
 		let index = index_of(&texts);
 		let mut lm = Toy {
-			vocab: texts.len(),
-			table: HashMap::from([
+			vocab:   texts.len(),
+			table:   HashMap::from([
 				(vec![], vec![(0, 0.8), (1, 0.2)]),
 				(vec![1], vec![(2, 0.9)]),
 				(vec![1, 2], vec![(3, 0.9)]),
 			]),
-			calls: 0,
+			calls:   0,
+			current: None,
 		};
 		let alts =
 			complete_nbest(&index, SearchParams::default(), " the", 1, &mut lm).expect("search");

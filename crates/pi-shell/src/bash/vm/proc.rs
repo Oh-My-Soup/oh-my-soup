@@ -1498,8 +1498,9 @@ pub struct ExecState {
 	pub tag:         CmdTag,
 	pub t0:          u64,
 	pub argv:        Vec<BString>,
-	/// The words are expanded (`argv`, `compound` are final).
-	pub expanded:    bool,
+	/// Completed source words (not fields). At a Bash word boundary the
+	/// word log is rebased to that word; at the end only globbing remains.
+	pub next_word:   u32,
 	/// argv indexes of compound-assignment words (`declare a=(…)`).
 	pub compound:    Vec<u32>,
 	/// Fields still to pathname-expand: `(argv index, escaped pattern)`.

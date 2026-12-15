@@ -267,6 +267,12 @@ impl GitRepo {
 	/// subprocess capture. The in-process fallback ignores the cap: it builds
 	/// the rendering itself and has nothing to drain.
 	fn status_porcelain_capped(&self, options: &StatusOptions, limit: usize) -> Result<String> {
+		let args = Self::status_args(options);
+		cli_text_owned_capped(self.root(), &args, super::cli::COMMAND_TIMEOUT, limit)
+			.or_else(|err| self.status_fallback(options, err))
+	}
+
+	fn status_args(options: &StatusOptions) -> Vec<String> {
 		let mut args = vec!["status".to_owned(), "--porcelain".to_owned()];
 		args.push(match options.untracked {
 			UntrackedMode::No => "--untracked-files=no".to_owned(),
@@ -280,11 +286,14 @@ impl GitRepo {
 			args.push("--".to_owned());
 			args.extend(options.pathspecs.iter().cloned());
 		}
-		match cli_text_owned_capped(self.root(), &args, super::cli::COMMAND_TIMEOUT, limit) {
-			Err(err) if !self.is_reftable() && super::cli::prefers_in_process(&err) => {
-				self.status_porcelain_gix(options)
-			},
-			result => result,
+		args
+	}
+
+	fn status_fallback(&self, options: &StatusOptions, err: Error) -> Result<String> {
+		if !self.is_reftable() && super::cli::prefers_in_process(&err) {
+			self.status_porcelain_gix(options)
+		} else {
+			Err(err)
 		}
 	}
 
@@ -415,25 +424,21 @@ impl GitRepo {
 
 	/// Count staged, unstaged, and untracked status entries.
 	pub fn status_summary(&self) -> Result<StatusSummary> {
-		let text = self.status_porcelain(&StatusOptions {
-			untracked: UntrackedMode::Normal,
-			..Default::default()
-		})?;
-		let mut summary = StatusSummary::default();
-		for line in text.lines().filter(|line| line.len() >= 2) {
-			let bytes = line.as_bytes();
-			if bytes[0] == b'?' && bytes[1] == b'?' {
-				summary.untracked += 1;
-			} else {
-				if bytes[0] != b' ' {
-					summary.staged += 1;
-				}
-				if bytes[1] != b' ' {
-					summary.unstaged += 1;
-				}
-			}
+		let options = StatusOptions::default();
+		let args = Self::status_args(&options);
+		let mut counter = PorcelainCounter::default();
+		if let Err(err) = super::cli::run_sync_observed(
+			self.root(),
+			&args,
+			super::cli::COMMAND_TIMEOUT,
+			&mut |chunk| counter.push(chunk),
+		) {
+			let text = self.status_fallback(&options, err)?;
+			// Discard any partial output from the failed command.
+			counter = PorcelainCounter::default();
+			counter.push(text.as_bytes());
 		}
-		Ok(summary)
+		Ok(counter.summary)
 	}
 
 	/// Whether the repository's own config file contains `key`, without
@@ -553,9 +558,9 @@ impl GitRepo {
 		}
 		let repo = self.gix()?;
 		let mut out = Vec::new();
-		for id in self.walk_commit_ids("HEAD", count)? {
+		for id in walk_commit_ids(&repo, "HEAD")?.take(count) {
 			let commit = repo
-				.find_commit(id)
+				.find_commit(id?)
 				.map_err(|err| Error::backend("git log", err))?;
 			out.push(commit_subject(&commit).map_err(|err| Error::backend("git log", err))?);
 		}
@@ -586,9 +591,9 @@ impl GitRepo {
 		}
 		let mut out = Vec::new();
 		let repo = self.gix()?;
-		for id in self.walk_commit_ids("HEAD", count)? {
+		for id in walk_commit_ids(&repo, "HEAD")?.take(count) {
 			let commit = repo
-				.find_commit(id)
+				.find_commit(id?)
 				.map_err(|err| Error::backend("git log", err))?;
 			let short = commit
 				.short_id()
@@ -678,7 +683,12 @@ impl GitRepo {
 		}
 		let mut out = Vec::new();
 		let repo = self.gix()?;
-		for id in self.walk_commit_ids(rev, usize::MAX)? {
+		let walk = walk_commit_ids(&repo, rev)?;
+		if limit == 0 {
+			return Ok(out);
+		}
+		for id in walk {
+			let id = id?;
 			let commit = repo
 				.find_commit(id)
 				.map_err(|err| Error::backend("git rev-list", err))?;
@@ -1041,31 +1051,67 @@ impl GitRepo {
 		}
 		Ok(None)
 	}
+}
 
-	/// The first `limit` commits reachable from `rev`, newest first. Like
-	/// `git log -n<limit>`, the walk stops there, so older history is never
-	/// read.
-	fn walk_commit_ids(&self, rev: &str, limit: usize) -> Result<Vec<gix::ObjectId>> {
-		let repo = self.gix()?;
-		let id = repo
-			.rev_parse_single(rev)
-			.map_err(|err| Error::backend("git rev-list", err))?
-			.detach();
-		repo
-			.rev_walk([id])
-			.sorting(gix::revision::walk::Sorting::ByCommitTime(
-				gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
-			))
-			.all()
-			.map_err(|err| Error::backend("git rev-list", err))?
-			.take(limit)
-			.map(|item| {
-				item
-					.map(|info| info.id)
-					.map_err(|err| Error::backend("git rev-list", err))
-			})
-			.collect()
+/// Non-NUL porcelain quotes newlines in paths. Keep only the XY prefix
+/// across reads, counting it as soon as both columns are available so an
+/// unterminated final record counts too.
+#[derive(Default)]
+struct PorcelainCounter {
+	summary: StatusSummary,
+	xy:      [u8; 2],
+	used:    usize,
+}
+
+impl PorcelainCounter {
+	fn push(&mut self, mut chunk: &[u8]) {
+		while !chunk.is_empty() {
+			let end = chunk.find_byte(b'\n').unwrap_or(chunk.len());
+			if self.used < 2 {
+				let take = (2 - self.used).min(end);
+				self.xy[self.used..self.used + take].copy_from_slice(&chunk[..take]);
+				self.used += take;
+				if self.used == 2 {
+					let [x, y] = self.xy;
+					if [x, y] == *b"??" {
+						self.summary.untracked += 1;
+					} else if y != b'\r' {
+						self.summary.staged += u32::from(x != b' ');
+						self.summary.unstaged += u32::from(y != b' ');
+					}
+				}
+			}
+			if end == chunk.len() {
+				break;
+			}
+			self.used = 0;
+			chunk = &chunk[end + 1..];
+		}
 	}
+}
+
+/// Walk reachable commits newest first. Callers stop at their own boundary:
+/// a number of commits for log, or a number of matching paths for rev-list.
+fn walk_commit_ids(
+	repo: &gix::Repository,
+	rev: &str,
+) -> Result<impl Iterator<Item = Result<gix::ObjectId>>> {
+	let id = repo
+		.rev_parse_single(rev)
+		.map_err(|err| Error::backend("git rev-list", err))?
+		.detach();
+	let walk = repo
+		.rev_walk([id])
+		.sorting(gix::revision::walk::Sorting::ByCommitTime(
+			gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
+		))
+		.all()
+		.map_err(|err| Error::backend("git rev-list", err))?;
+	Ok(walk.map(|item| {
+		item
+			.map(|info| info.id)
+			.map_err(|err| Error::backend("git rev-list", err))
+	}))
 }
 
 fn nonempty(value: &str) -> Option<String> {
@@ -1293,11 +1339,11 @@ fn commit_subject(
 		.trim_end_matches('\n')
 		.to_owned())
 }
-fn tree_entry_id(tree: &gix::Tree<'_>, path: &str) -> Result<Option<String>> {
+fn tree_entry_id(tree: &gix::Tree<'_>, path: &str) -> Result<Option<gix::ObjectId>> {
 	Ok(tree
 		.lookup_entry_by_path(path)
 		.map_err(|e| Error::backend("git rev-list", e))?
-		.map(|e| e.id().detach().to_string()))
+		.map(|e| e.id().detach()))
 }
 fn parse_commit_details(raw: &str) -> CommitDetails {
 	let mut fields = raw.splitn(6, '\0');
@@ -1403,6 +1449,8 @@ mod tests {
 		let first = repo.head_sha()?.ok_or("missing HEAD")?;
 		commit(dir.path(), "two", "two\n", "second")?;
 		commit(dir.path(), "three", "three\n", "third")?;
+		let third = repo.head_sha()?.ok_or("missing HEAD")?;
+		assert!(repo.rev_list_touching("HEAD", "three", 0)?.is_empty());
 		assert_eq!(repo.log_subjects(1)?, ["third"]);
 		assert!(repo.log_subjects(0)?.is_empty());
 		assert!(repo.log_onelines(0)?.is_empty());
@@ -1426,10 +1474,40 @@ mod tests {
 		assert_eq!(repo.log_subjects(1)?, ["third"]);
 		assert_eq!(repo.log_onelines(1)?.len(), 1);
 		assert!(repo.log_subjects(0)?.is_empty());
+		assert_eq!(repo.rev_list_touching("HEAD", "three", 1)?, [third]);
+		assert!(repo.rev_list_touching("HEAD", "absent", 1).is_err());
 		for result in [repo.log_subjects(3), repo.log_onelines(3)] {
 			assert!(matches!(result, Err(Error::Backend { context: "git rev-list", .. })));
 		}
 		Ok(())
+	}
+
+	#[test]
+	fn touching_compares_against_first_parent_but_walks_both_branches() -> TestResult {
+		let (dir, repo) = repo()?;
+		let root = dir.path();
+		commit(root, "base", "base\n", "base")?;
+		git(root, &["checkout", "-b", "feature"])?;
+		commit(root, "target", "added\n", "add target")?;
+		let feature = repo.head_sha()?.ok_or("missing feature HEAD")?;
+		git(root, &["checkout", "main"])?;
+		git(root, &["merge", "--no-ff", "-m", "merge feature", "feature"])?;
+		let merge = repo.head_sha()?.ok_or("missing merge HEAD")?;
+		commit(root, "other", "other\n", "unrelated")?;
+		assert_eq!(repo.rev_list_touching("HEAD", "target", 2)?, [merge, feature]);
+		Ok(())
+	}
+
+	#[test]
+	fn porcelain_counts_survive_split_columns_paths_and_unterminated_lines() {
+		let bytes = b"?? untracked\r\nM  staged\n\nX\n M unstaged\nUU conflict\nR  old -> new\n??";
+		for size in 1..=bytes.len() {
+			let mut counter = PorcelainCounter::default();
+			for chunk in bytes.chunks(size) {
+				counter.push(chunk);
+			}
+			assert_eq!(counter.summary, StatusSummary { staged: 3, unstaged: 2, untracked: 2 });
+		}
 	}
 
 	#[test]

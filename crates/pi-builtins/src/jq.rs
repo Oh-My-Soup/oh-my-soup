@@ -1091,15 +1091,27 @@ def tonumber: tonumber_;
 mod read {
 	use std::{
 		cell::{Cell, RefCell},
-		io::{self, BufRead, Read},
-		path::Path,
-		rc::Rc,
+		io::{self, BufRead, BufReader, Read},
+		path::{Path, PathBuf},
 	};
 
 	use jaq_json::read::{Flags, Parser, utf8};
 	use pi_vfs::BlockingFs;
 
-	use super::{Cli, Val};
+	use super::{Cli, Host, Session, Val, strerror};
+
+	/// Windows denies opening a directory instead of failing the first read.
+	fn open_file(fs: &BlockingFs, path: &Path) -> io::Result<pi_vfs::File> {
+		let result = fs.open(path);
+		#[cfg(windows)]
+		if let Err(e) = &result
+			&& e.kind() == io::ErrorKind::PermissionDenied
+			&& fs.metadata(path).is_ok_and(|m| m.file_type().is_dir())
+		{
+			return Err(io::ErrorKind::IsADirectory.into());
+		}
+		result
+	}
 
 	/// Read a whole file through the injected filesystem into owned bytes.
 	///
@@ -1107,7 +1119,7 @@ mod read {
 	/// truncation of a mapped file would SIGBUS the whole host.
 	pub fn load_file(fs: &BlockingFs, path: &Path) -> io::Result<Vec<u8>> {
 		let mut bytes = Vec::new();
-		fs.open(path)?.read_to_end(&mut bytes)?;
+		open_file(fs, path)?.read_to_end(&mut bytes)?;
 		Ok(bytes)
 	}
 
@@ -1128,11 +1140,6 @@ mod read {
 		Ok(Val::utf8_str(utf8::lossy(load_file(fs, path)?)))
 	}
 
-	pub type Vals<'a> = Box<dyn Iterator<Item = io::Result<Val>> + 'a>;
-
-	/// The contents of a file operand, as [`load_file`] returns them.
-	pub type Loaded = Vec<u8>;
-
 	/// Where the current input came from, for `input_filename` and
 	/// `input_line_number`. Updated by the input stream as it reads.
 	#[derive(Default)]
@@ -1140,7 +1147,7 @@ mod read {
 		/// The file operand as given, `"<stdin>"`, or `null` before any input.
 		pub filename: RefCell<Val>,
 		/// Newline-terminated lines of that input read so far.
-		pub lines:    Rc<Cell<usize>>,
+		pub lines:    Cell<usize>,
 	}
 
 	impl Position {
@@ -1150,28 +1157,21 @@ mod read {
 		}
 	}
 
-	/// Input values read from stdin, which is only read as values are asked
-	/// for.
-	pub fn stdin<'a>(cli: &Cli, read: impl BufRead + 'a, pos: &'a Position) -> Vals<'a> {
-		let read: Source<'a> = Box::new(read);
-		let name = Val::from(String::from("<stdin>"));
-		Box::new(Inputs::new(cli, Box::new(core::iter::once((name, read))), pos))
+	/// Reuse the same buffer across operands. Switch only after EOF or a read
+	/// failure, when the buffer is empty. Every `-` uses the original fd 0.
+	struct Source<'a> {
+		host: &'a mut Host,
+		file: Option<pi_vfs::File>,
 	}
 
-	/// Input values read from the file operands, which jq treats as one stream:
-	/// `input` reads across files, a value may even continue from one file into
-	/// the next, and `-s` slurps all of them into one value. `files` yields each
-	/// operand when the stream reaches it, and its contents are dropped once read.
-	pub fn files<'a>(
-		cli: &Cli,
-		files: impl Iterator<Item = (Val, Loaded)> + 'a,
-		pos: &'a Position,
-	) -> Vals<'a> {
-		let files = files.map(|(name, bytes)| (name, Box::new(io::Cursor::new(bytes)) as Source<'a>));
-		Box::new(Inputs::new(cli, Box::new(files), pos))
+	impl Read for Source<'_> {
+		fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+			match &mut self.file {
+				Some(file) => file.read(buf),
+				None => self.host.stdin.read(buf),
+			}
+		}
 	}
-
-	type Source<'a> = Box<dyn BufRead + 'a>;
 
 	/// Most bytes one `fgets` call of jq reads (its buffer of 4096 bytes keeps
 	/// room for a UTF-8 sequence and the NUL).
@@ -1181,19 +1181,12 @@ mod read {
 	/// `jq_util_input_read_more`: a line, or [`GETS_MAX`] bytes completed to a
 	/// whole UTF-8 sequence. Returns whether the chunk ends a line and whether
 	/// reading hit the end of input.
-	fn gets(read: &mut dyn BufRead, buf: &mut Vec<u8>) -> io::Result<(bool, bool)> {
-		fn fill(read: &mut dyn BufRead) -> io::Result<&[u8]> {
-			loop {
-				match read.fill_buf() {
-					Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
-					// reborrow to return the buffer out of the loop
-					Ok(_) => return read.fill_buf(),
-					Err(e) => return Err(e),
-				}
-			}
-		}
+	fn gets(read: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<(bool, bool)> {
 		loop {
-			let available = fill(read)?;
+			let available = match read.fill_buf() {
+				Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+				result => result?,
+			};
 			if available.is_empty() {
 				return Ok((false, true));
 			}
@@ -1212,7 +1205,10 @@ mod read {
 		}
 		let mut missing = utf8::missing_bytes(buf).unwrap_or(0);
 		while missing > 0 {
-			let available = fill(read)?;
+			let available = match read.fill_buf() {
+				Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+				result => result?,
+			};
 			if available.is_empty() {
 				return Ok((false, true));
 			}
@@ -1224,37 +1220,80 @@ mod read {
 		Ok((false, false))
 	}
 
-	/// The operands, read one after another in chunks.
+	enum State {
+		Start,
+		Reading,
+		Eof,
+	}
+
+	/// The first remaining operand is the current one. No operands means
+	/// implicit stdin, whose read errors (unlike explicit `-`) end the run.
 	struct Reader<'a> {
-		files:   Box<dyn Iterator<Item = (Val, Source<'a>)> + 'a>,
-		current: Option<Source<'a>>,
-		at_eof:  bool,
-		buf:     Vec<u8>,
-		pos:     &'a Position,
+		files:    &'a [PathBuf],
+		source:   BufReader<Source<'a>>,
+		state:    State,
+		buf:      Vec<u8>,
+		session:  &'a Session,
+		failures: &'a Cell<bool>,
 	}
 
 	impl Reader<'_> {
-		/// Read the next chunk into `buf`, moving on to the next operand at the
-		/// end of one; returns whether all input is read
-		/// (`jq_util_input_read_more`).
+		fn failed(&mut self, name: &Path, e: &io::Error) {
+			let msg = if e.kind() == io::ErrorKind::IsADirectory {
+				format!("jq: error: {}\n", strerror(e))
+			} else {
+				format!("jq: error: Could not open file {}: {}\n", name.display(), strerror(e))
+			};
+			self.session.write_stderr(msg.as_bytes());
+			self.failures.set(true);
+			self.state = State::Eof;
+		}
+
+		/// Read the next chunk into `buf`, returning true only at the end of
+		/// the whole stream. A failed operand is skipped within the current
+		/// input request; the main loop checks `failures` before the next one.
 		fn read_more(&mut self) -> io::Result<bool> {
-			if self.current.is_none() || self.at_eof {
-				self.current = None;
-				if let Some((name, read)) = self.files.next() {
-					self.pos.enter(name);
-					self.current = Some(read);
-					self.at_eof = false;
+			loop {
+				self.buf.clear();
+				if matches!(self.state, State::Eof) {
+					self.source.get_mut().file = None;
+					if self.files.len() <= 1 {
+						return Ok(true);
+					}
+					self.files = &self.files[1..];
+					self.state = State::Start;
 				}
-			}
-			self.buf.clear();
-			if let Some(read) = &mut self.current {
-				let (newline, eof) = gets(read, &mut self.buf)?;
-				self.at_eof = eof;
+				let file = self.files.first().filter(|path| path.as_os_str() != "-");
+				let name = file.map_or(Path::new("<stdin>"), PathBuf::as_path);
+				if matches!(self.state, State::Start) && let Some(path) = file {
+					let source = self.source.get_mut();
+					match open_file(source.host.fs(), &source.host.resolve(path)) {
+						Ok(file) => source.file = Some(file),
+						Err(e) => {
+							self.failed(name, &e);
+							continue;
+						},
+					}
+				}
+				let (newline, eof) = match gets(&mut self.source, &mut self.buf) {
+					Ok(chunk) => chunk,
+					Err(e) if self.files.is_empty() => return Err(e),
+					Err(e) => {
+						self.failed(name, &e);
+						continue;
+					},
+				};
+				// An open can succeed for a directory. Don't change the position
+				// until even the first read has succeeded.
+				if matches!(self.state, State::Start) {
+					self.session.input.enter(Val::from(name.display().to_string()));
+				}
+				self.state = if eof { State::Eof } else { State::Reading };
 				if newline {
-					self.pos.lines.update(|n| n + 1);
+					self.session.input.lines.update(|n| n + 1);
 				}
+				return Ok(false);
 			}
-			Ok(self.current.is_none())
 		}
 	}
 
@@ -1266,17 +1305,18 @@ mod read {
 
 	/// jq's input state (`jq_util_input_state`, src/util.c): one parser for
 	/// all operands, or none for `-R`.
-	struct Inputs<'a> {
+	pub(super) struct Inputs<'a> {
 		reader:  Reader<'a>,
 		parser:  Option<Parser>,
 		slurped: Option<Slurped>,
 	}
 
 	impl<'a> Inputs<'a> {
-		fn new(
-			cli: &Cli,
-			files: Box<dyn Iterator<Item = (Val, Source<'a>)> + 'a>,
-			pos: &'a Position,
+		pub(super) fn new(
+			cli: &'a Cli,
+			host: &'a mut Host,
+			session: &'a Session,
+			failures: &'a Cell<bool>,
 		) -> Self {
 			let flags = Flags {
 				seq:           cli.seq,
@@ -1287,7 +1327,14 @@ mod read {
 				if cli.raw_input { Slurped::Text(Vec::new()) } else { Slurped::Values(Vec::new()) }
 			});
 			Self {
-				reader: Reader { files, current: None, at_eof: false, buf: Vec::new(), pos },
+				reader: Reader {
+					files: &cli.files,
+					source: BufReader::new(Source { host, file: None }),
+					state: State::Start,
+					buf: Vec::new(),
+					session,
+					failures,
+				},
 				parser: (!cli.raw_input).then(|| Parser::new(flags)),
 				slurped,
 			}
@@ -1904,8 +1951,8 @@ fn real_main(
 	out: &output::Output,
 	session: &Session,
 ) -> (i32, bool) {
-	let fs = host.fs().clone();
-	let (vars, mut ctx): (Vec<String>, Vec<Val>) = match binds(cli, &fs, host, &session.env) {
+	let fs = host.fs();
+	let (vars, mut ctx): (Vec<String>, Vec<Val>) = match binds(cli, fs, host, &session.env) {
 		Ok(binds) => binds.into_iter().unzip(),
 		Err(msg) => {
 			session.write_stderr(msg.as_bytes());
@@ -1916,7 +1963,7 @@ fn real_main(
 	let (path, code) = match cli.filter.as_ref().expect("a program") {
 		cli::Filter::FromFile(name) => {
 			let shown = name.display().to_string();
-			let code = match read::load_file(&fs, &host.resolve(name)) {
+			let code = match read::load_file(fs, &host.resolve(name)) {
 				Ok(code) => code,
 				Err(e) => {
 					session.write_stderr(format!("jq: {}\n", load_error(&shown, &e)).as_bytes());
@@ -1931,7 +1978,7 @@ fn real_main(
 		},
 		cli::Filter::Inline(filter) => (PathBuf::from("<inline>"), filter.clone()),
 	};
-	let mut program = match filter::parse_compile(&fs, &path, &code, &vars, &cli.library_path) {
+	let mut program = match filter::parse_compile(fs, &path, &code, &vars, &cli.library_path) {
 		Ok(program) => program,
 		Err(reports) => {
 			session.write_stderr(compile_errors(&reports).as_bytes());
@@ -1976,39 +2023,17 @@ fn real_main(
 
 	// file operands that could not be read, as jq's `jq_util_input_errors`
 	let failures = Cell::new(false);
-	let read_error = if cli.files.is_empty() {
-		let stdin = io::BufReader::new(&mut host.stdin);
-		let inputs = read::stdin(cli, stdin, &session.input);
-		filter::run(cli.null_input, &program, &ctx, session, inputs, || false, &mut process, &mut parse_error)
-	} else {
-		// Like jq, open each operand when the input stream reaches it; one that
-		// cannot be read is reported, and the run stops before the next input.
-		let operands: Vec<_> = cli.files.iter().map(|name| (name, host.resolve(name))).collect();
-		let stdin = &mut host.stdin;
-		let files = operands.into_iter().filter_map(|(name, path)| {
-			let (name, loaded) = if name.as_os_str() == "-" {
-				let mut bytes = Vec::new();
-				(String::from("<stdin>"), io::Read::read_to_end(stdin, &mut bytes).map(|_| bytes))
-			} else {
-				(name.display().to_string(), read::load_file(&fs, &path))
-			};
-			match loaded {
-				Ok(bytes) => Some((Val::from(name), bytes)),
-				Err(e) => {
-					let msg = if e.kind() == io::ErrorKind::IsADirectory {
-						format!("jq: error: {}\n", strerror(&e))
-					} else {
-						format!("jq: error: Could not open file {name}: {}\n", strerror(&e))
-					};
-					session.write_stderr(msg.as_bytes());
-					failures.set(true);
-					None
-				},
-			}
-		});
-		let inputs = read::files(cli, files, &session.input);
-		filter::run(cli.null_input, &program, &ctx, session, inputs, || failures.get(), &mut process, &mut parse_error)
-	};
+	let inputs = read::Inputs::new(cli, host, session, &failures);
+	let read_error = filter::run(
+		cli.null_input,
+		&program,
+		&ctx,
+		session,
+		inputs,
+		|| failures.get(),
+		&mut process,
+		&mut parse_error,
+	);
 	let mut ret = ret.get();
 	if let Some(e) = read_error {
 		session.write_stderr(format!("jq: error: {}\n", strerror(&e)).as_bytes());
@@ -2874,6 +2899,31 @@ mod tests {
 		let args = ["-c", "[., input_filename]", "-", "b.json"];
 		let (code, out, _) = run_jq_in(dir.path().to_path_buf(), HashMap::new(), &args, "7\n");
 		assert_eq!((code, out.as_str()), (0, "[7,\"<stdin>\"]\n[{\"b\":3},\"b.json\"]\n"));
+	}
+
+	#[test]
+	fn explicit_stdin_halt_leaves_the_tail_unread() {
+		let mut input = vec![b' '; 128 * 1024];
+		input[..2].copy_from_slice(b"1\n");
+		let (mut host, capture) = Host::for_test("jq", input, ".");
+		let jq = Jq::try_parse_from(["jq", "., halt", "-", "missing.json"]).expect("parse jq");
+		assert_eq!(jq.run(&mut host), 0);
+		assert_eq!(capture.out(), "1\n");
+		assert_eq!(capture.err(), "");
+		let mut byte = [0];
+		io::Read::read_exact(&mut host.stdin, &mut byte).expect("halt should not drain stdin");
+		assert_eq!(byte, [b' ']);
+	}
+
+	#[test]
+	fn raw_line_spans_utf8_chunk_and_repeated_stdin_operands() {
+		let dir = tempfile::TempDir::new().expect("tempdir");
+		let prefix = format!("{}€", "x".repeat(4090));
+		std::fs::write(dir.path().join("prefix"), &prefix).expect("write prefix");
+		let args = ["-Rc", "[., input_filename, input_line_number]", "prefix", "-", "-"];
+		let (code, out, err) = run_jq_in(dir.path().to_path_buf(), HashMap::new(), &args, "tail\n");
+		assert_eq!((code, err.as_str()), (0, ""));
+		assert_eq!(out, format!("[\"{prefix}tail\",\"<stdin>\",1]\n"));
 	}
 
 	#[test]

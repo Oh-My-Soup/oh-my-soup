@@ -166,18 +166,16 @@ impl ReplacementTemplate {
 		Self { parts, max_group_number: max_group_number.try_into().unwrap() }
 	}
 
-	/// Apply the template to the given RE captures.
-	/// Example:
-	/// let result = regex.replace_all(input, |caps: &Captures| {
-	///    template.apply_captures(&command, caps) });
-	/// Returns an error if a backreference in the template was not matched by
-	/// the RE.
-	pub fn apply_captures(&self, command: &Command, caps: &Captures) -> SedResult<String> {
-		let mut result = String::new();
-
-		// Invalid group numbers may end here through (unkown at compile time)
-		// reused REs.
-		if self.max_group_number > caps.len() - 1 {
+	/// Append a replacement, using the whole match already fetched for its offsets.
+	pub fn append_captures(
+		&self,
+		result: &mut String,
+		command: &Command,
+		m: &Match,
+		caps: &Captures,
+	) -> SedResult<()> {
+		// A reused RE's group count is unknown at compile time.
+		if self.max_group_number >= caps.len() {
 			return runtime_error(
 				&command.location,
 				format!("invalid reference \\{} on command's RHS", self.max_group_number),
@@ -187,25 +185,21 @@ impl ReplacementTemplate {
 		for part in &self.parts {
 			match part {
 				ReplacementPart::Literal(s) => result.push_str(s),
-
-				ReplacementPart::WholeMatch => {
-					result.push_str(caps.get(0)?.map_or_default(|m| m.as_str()));
-				},
-
+				ReplacementPart::WholeMatch => result.push_str(m.as_str()),
 				ReplacementPart::Group(n) => {
 					let i: usize = (*n).try_into().unwrap();
-					result.push_str(caps.get(i)?.map_or_default(|m| m.as_str()));
+					if let Some(group) = caps.get(i)? {
+						result.push_str(group.as_str());
+					}
 				},
 			}
 		}
 
-		Ok(result)
+		Ok(())
 	}
 
-	/// Apply the template to the given RE single match.
-	pub fn apply_match(&self, m: &Match) -> String {
-		let mut result = String::new();
-
+	/// Append a replacement that needs no capture groups.
+	pub fn append_match(&self, result: &mut String, m: &Match) {
 		for part in &self.parts {
 			match part {
 				ReplacementPart::Literal(s) => result.push_str(s),
@@ -217,7 +211,6 @@ impl ReplacementTemplate {
 				},
 			}
 		}
-		result
 	}
 }
 
@@ -352,24 +345,20 @@ mod tests {
 	use super::*;
 	use crate::sed::fast_io::IOChunk;
 
-	// Return the captures for the RE applied to the specified string
-	fn caps_for<'a>(re: &str, chunk: &'a mut IOChunk) -> Captures<'a> {
-		Regex::new(re)
-			.unwrap()
-			.captures(chunk)
-			.unwrap()
-			.expect("captures")
+	fn render(template: &ReplacementTemplate, re: &str, input: &str) -> SedResult<String> {
+		let chunk = IOChunk::new_from_str(input);
+		let caps = Regex::new(re).unwrap().captures(&chunk)?.expect("captures");
+		let m = caps.get(0)?.unwrap();
+		let mut result = String::new();
+		template.append_captures(&mut result, &Command::default(), &m, &caps)?;
+		Ok(result)
 	}
 
 	#[test]
 	// s/foo//
 	fn test_empty_template() {
 		let template = ReplacementTemplate::default();
-		let input = &mut IOChunk::new_from_str("foo");
-		let caps = caps_for("foo", input);
-		let cmd = Command::default();
-
-		let result = template.apply_captures(&cmd, &caps).unwrap();
+		let result = render(&template, "foo", "foo").unwrap();
 		assert_eq!(result, "");
 	}
 
@@ -377,11 +366,7 @@ mod tests {
 	// s/abc/hello/
 	fn test_literal_only() {
 		let template = ReplacementTemplate::new(vec![ReplacementPart::Literal("hello".into())]);
-		let input = &mut IOChunk::new_from_str("abc");
-		let caps = caps_for("abc", input);
-		let cmd = Command::default();
-
-		let result = template.apply_captures(&cmd, &caps).unwrap();
+		let result = render(&template, "abc", "abc").unwrap();
 		assert_eq!(result, "hello");
 	}
 
@@ -392,11 +377,7 @@ mod tests {
 			ReplacementPart::Literal("got: ".into()),
 			ReplacementPart::WholeMatch,
 		]);
-		let input = &mut IOChunk::new_from_str("foo42");
-		let caps = caps_for(r"foo\d+", input);
-		let cmd = Command::default();
-
-		let result = template.apply_captures(&cmd, &caps).unwrap();
+		let result = render(&template, r"foo\d+", "foo42").unwrap();
 		assert_eq!(result, "got: foo42");
 	}
 
@@ -407,11 +388,7 @@ mod tests {
 			ReplacementPart::Literal("number: ".into()),
 			ReplacementPart::Group(1),
 		]);
-		let input = &mut IOChunk::new_from_str("foo42");
-		let caps = caps_for(r"foo(\d+)", input);
-		let cmd = Command::default();
-
-		let result = template.apply_captures(&cmd, &caps).unwrap();
+		let result = render(&template, r"foo(\d+)", "foo42").unwrap();
 		assert_eq!(result, "number: 42");
 	}
 
@@ -424,11 +401,7 @@ mod tests {
 			ReplacementPart::Literal(", value: ".into()),
 			ReplacementPart::Group(2),
 		]);
-		let input = &mut IOChunk::new_from_str("x:123");
-		let caps = caps_for(r"(\w+):(\d+)", input);
-		let cmd = Command::default();
-
-		let result = template.apply_captures(&cmd, &caps).unwrap();
+		let result = render(&template, r"(\w+):(\d+)", "x:123").unwrap();
 		assert_eq!(result, "key: x, value: 123");
 	}
 
@@ -441,11 +414,7 @@ mod tests {
 			ReplacementPart::Literal(", value: ".into()),
 			ReplacementPart::Group(3),
 		]);
-		let input = &mut IOChunk::new_from_str("x:123");
-		let caps = caps_for(r"(\w+):(\d+)", input);
-		let cmd = Command::default();
-
-		let result = template.apply_captures(&cmd, &caps);
+		let result = render(&template, r"(\w+):(\d+)", "x:123");
 		assert!(result.is_err());
 
 		let msg = result.unwrap_err().to_string();
@@ -8047,9 +8016,7 @@ fn substitute(
 				Ok(Some(m)) => {
 					text = Some(pattern.as_str()?);
 					result.push_str(&text.unwrap()[last_end..m.start()]);
-
-					let replacement = sub.replacement.apply_match(&m);
-					result.push_str(&replacement);
+					sub.replacement.append_match(&mut result, &m);
 					replaced = true;
 					last_end = m.end();
 					Ok(())
@@ -8066,9 +8033,7 @@ fn substitute(
 					let m = caps.get(0)?.unwrap();
 					text = Some(pattern.as_str()?);
 					result.push_str(&text.unwrap()[last_end..m.start()]);
-
-					let replacement = sub.replacement.apply_captures(command, &caps)?;
-					result.push_str(&replacement);
+					sub.replacement.append_captures(&mut result, command, &m, &caps)?;
 					replaced = true;
 					last_end = m.end();
 					Ok(())
@@ -8088,7 +8053,6 @@ fn substitute(
 					};
 					let m = caps.get(0)?.unwrap();
 
-					// Always write the unmatched text before this match.
 					if text.is_none() {
 						text = Some(pattern.as_str()?);
 					}
@@ -8096,23 +8060,19 @@ fn substitute(
 					if !text.unwrap().is_char_boundary(m.start()) {
 						continue;
 					}
-					count += 1;
-					result.push_str(&text.unwrap()[last_end..m.start()]);
-
-					if sub.occurrence == 0 || count == sub.occurrence {
-						let replacement = sub.replacement.apply_captures(command, &caps)?;
-						result.push_str(&replacement);
-						replaced = true;
-					} else {
-						// Not the target match — leave the match unchanged.
-						result.push_str(m.as_str());
+					// For a numbered substitution, copy the entire prefix once,
+					// and only if we actually reach the requested occurrence.
+					if sub.occurrence != 0 {
+						count += 1;
+						if count != sub.occurrence {
+							continue;
+						}
 					}
-
+					result.push_str(&text.unwrap()[last_end..m.start()]);
+					sub.replacement.append_captures(&mut result, command, &m, &caps)?;
+					replaced = true;
 					last_end = m.end();
-
-					// Early exit if only a specific occurrence,
-					// (likely 1) needed replacing.
-					if count == sub.occurrence {
+					if sub.occurrence != 0 {
 						break 'captures Ok(());
 					}
 				}
@@ -8304,11 +8264,9 @@ fn process_file(
 
 	// Loop over the input lines as pattern space.
 	'lines: while let Some(mut pattern) = reader.get_line()? {
-		// snapshot-backed input never
-		// touches the (cancel-aware) stdin reader, so poll the host cancel
-		// flag here to keep long file runs abortable.
+		// Snapshot-backed input never touches the cancel-aware stdin reader.
 		if host.is_cancelled() {
-			break;
+			return Ok(());
 		}
 		context.line_number += 1;
 		context.substitution_made = false;
@@ -8355,16 +8313,18 @@ fn process_file(
 						.append_elements
 						.push(AppendElement::Text(text.clone()));
 				},
-				'b' => {
-					// Branch to the specified label or end if none is given.
-					let target = extract_variant!(command, BranchTarget);
-					if target.is_some() {
-						// New command to execute
-						current.clone_from(target);
-						continue;
+				't' if !context.substitution_made => {},
+				'b' | 't' => {
+					if command.code == 't' {
+						context.substitution_made = false;
 					}
-					// Branch to the end of the script.
-					break;
+					// A branch can loop forever without reading another line.
+					if host.is_cancelled() {
+						return Ok(());
+					}
+					// An unlabeled branch ends the script for this line.
+					current.clone_from(extract_variant!(command, BranchTarget));
+					continue;
 				},
 				'c' => {
 					// At range end replace pattern space with text and
@@ -8384,6 +8344,9 @@ fn process_file(
 				'D' => {
 					// Delete up to \n and start a new cycle without new input.
 					if let Some(pos) = pattern.as_str()?.find('\n') {
+						if host.is_cancelled() {
+							return Ok(());
+						}
 						let (s, _) = pattern.fields_mut()?;
 						s.drain(..=pos);
 						current.clone_from(&commands);
@@ -8477,20 +8440,6 @@ fn process_file(
 				},
 				's' => {
 					substitute(&mut pattern, &command, context, output, host)?;
-				},
-				't' if !context.substitution_made => { /* Do nothing. */ },
-				't' => {
-					// Branch to the specified label or end if none is given
-					// if a substitution was made since last cycle or t.
-					let target = extract_variant!(command, BranchTarget);
-					context.substitution_made = false;
-					if target.is_some() {
-						// New command to execute
-						current.clone_from(target);
-						continue;
-					}
-					// Branch to the end of the script.
-					break;
 				},
 				'w' => {
 					// Append the pattern space to the specified file.
@@ -8607,6 +8556,14 @@ pub fn process_all_files(
 
 		context.input_name = path.quote().to_string();
 		process_file(commands.clone(), &mut reader, output, context, host)?;
+		if host.is_cancelled() {
+			// Drop an unfinished -i temporary file instead of committing it
+			// with end(). Only ordinary stdout should publish completed lines.
+			if !context.in_place {
+				output.flush()?;
+			}
+			break;
+		}
 
 		// Handle any N command remains.
 		if context.last_file
@@ -9597,6 +9554,30 @@ mod tests {
 	}
 
 	#[test]
+	fn builtin_expands_optional_groups_only_at_selected_matches() {
+		for (script, expected) in [
+			(r"s/(a)?b/[&:\1]/g", "é[ab:a][b:]#[ab:a]é\n"),
+			(r"s/(a)?b/[&:\1]/2", "éab[b:]#abé\n"),
+			(r"s/(a)?b/[&:\1]/4", "éabb#abé\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(&["-E", script], "éabb#abé\n", "/");
+			assert_eq!(code, 0, "{}", capture.err());
+			assert_eq!(capture.out(), expected, "{script}");
+		}
+	}
+
+	#[test]
+	fn builtin_checks_reused_regex_groups_at_the_selected_occurrence() {
+		let script = r"/x/s//\1/2";
+		let (code, capture) = crate::host::run_util::<Sed>(&[script], "x\n", "/");
+		assert_eq!(code, 0, "{}", capture.err());
+		assert_eq!(capture.out(), "x\n");
+		let (code, capture) = crate::host::run_util::<Sed>(&[script], "xx\n", "/");
+		assert_ne!(code, 0);
+		assert!(capture.err().contains(r"invalid reference \1"), "{}", capture.err());
+	}
+
+	#[test]
 	fn builtin_substitutes_only_plus_prefixed_lines() {
 		// THE OBSERVABLE DEFECT this change exists for, covered end to end:
 		// argument parsing, BRE compilation and substitution together.
@@ -9696,6 +9677,45 @@ mod tests {
 		assert_eq!(std::fs::read_to_string(dir.path().join("file.txt")).unwrap(), "y marks\n");
 	}
 
+	#[test]
+	fn cancellation_stops_branch_loops_without_committing_partial_edits() {
+		use std::{
+			sync::{atomic::Ordering, mpsc},
+			thread,
+			time::{Duration, Instant},
+		};
+
+		for script in [":a;ba", ":a;s/x/x/;ta"] {
+			let dir = tempfile::tempdir().unwrap();
+			let path = dir.path().join("file.txt");
+			std::fs::write(&path, "x\nx\n").unwrap();
+			let (mut host, capture) = Host::for_test("sed", "", dir.path());
+			let cancel = host.cancel_flag_for_test();
+			let stdout = capture.stdout_buffer();
+			// Finish one edit, then signal on stdout from inside the second
+			// cycle so cancellation cannot be caught by the line-entry poll.
+			let matches = get_test_matches(&[
+				"--in-place=.bak", "-u", "-e", "1s/x/y/;1n", "-e", "w /dev/stdout", "-e", script, "file.txt",
+			]);
+			let (tx, rx) = mpsc::channel();
+			let worker = thread::spawn(move || {
+				let code = Sed { matches }.run(&mut host);
+				tx.send(code).unwrap();
+			});
+			let timeout = Duration::from_secs(2);
+			let deadline = Instant::now() + timeout;
+			while !stdout.lock().ends_with(b"\n") && Instant::now() < deadline {
+				thread::sleep(Duration::from_millis(5));
+			}
+			cancel.store(true, Ordering::Relaxed);
+			let code = rx.recv_timeout(timeout).expect("sed branch loop ignored cancellation");
+			worker.join().unwrap();
+			assert_eq!(code, 0, "{script}: {}", capture.err());
+			assert_eq!(capture.out(), "x\n", "{script}");
+			assert_eq!(std::fs::read_to_string(path).unwrap(), "x\nx\n", "{script}");
+			assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "{script}");
+		}
+	}
 
 	#[test]
 	fn builtin_resolves_script_and_write_paths() {

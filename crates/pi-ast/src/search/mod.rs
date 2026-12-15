@@ -17,7 +17,6 @@ use std::{
 	collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
 	fmt, io,
 	num::NonZero,
-	ops::ControlFlow,
 	path::{Path, PathBuf},
 	pin::{Pin, pin},
 	sync::{
@@ -564,35 +563,61 @@ pub async fn find_page(
 	query: &Query<'_>,
 	page: Page,
 ) -> Result<FindPage, Error> {
-	let mut window = Window::new(page);
+	// The ordered consumer counts every match, so no lookahead hit is needed.
+	let end = if page.limit == 0 {
+		0
+	} else {
+		page.offset.saturating_add(page.limit)
+	};
+	let mut window = Window::with_capacity(page, end);
+	let full = Arc::new(AtomicBool::new(end == 0));
+	let count_only = Arc::clone(&full);
 	let mut displays = Vec::new();
 	let mut files_with_matches = 0;
 	let captures = query.captures;
 	let job = move |ast: &Ast, patterns: &[&Pattern], halt: &HaltFlag| -> Result<_, Error> {
-		let mut local = Window::new(page);
+		let mut local = Window::with_capacity(page, end);
 		for pattern in patterns {
 			check(halt)?;
 			for matched in ast.root().find_all((*pattern).clone()) {
 				check(halt)?;
-				local.offer(0, &matched, captures);
+				if count_only.load(Ordering::Relaxed) {
+					local.total += 1;
+				} else {
+					local.offer(0, &matched, captures);
+				}
 			}
+		}
+		if count_only.load(Ordering::Relaxed) {
+			local.heap = BinaryHeap::new();
 		}
 		Ok(local)
 	};
-	let report = scan(fs, candidates, query, job, |candidate, _, _, local| {
-		let before = window.total;
-		window.absorb(displays.len(), local);
-		if window.total > before {
-			files_with_matches += 1;
+	let report = scan(fs, candidates, query, job, |display, local| {
+		if local.total == 0 {
+			return;
 		}
-		displays.push(candidate.display);
-		Ok(ControlFlow::Continue(()))
+		files_with_matches += 1;
+		if window.total < end {
+			window.absorb(displays.len(), local);
+			displays.push(display);
+			if window.total >= end {
+				// Only the ordered prefix can rule out every outstanding file.
+				// A stale read in a worker merely retains extra matches.
+				full.store(true, Ordering::Relaxed);
+			}
+		} else {
+			window.total += local.total;
+		}
 	})
 	.await?;
 	let total_matches = window.total;
-	let (retained, limit_reached) = window.into_page();
-	let hits = retained
+	let limit_reached = total_matches.saturating_sub(page.offset) > page.limit;
+	let hits = window
+		.heap
+		.into_sorted_vec()
 		.into_iter()
+		.skip(page.offset)
 		.map(|retained| Hit {
 			display: displays[retained.key.file].clone(),
 			matched: retained.matched,
@@ -1215,14 +1240,14 @@ where
 
 /// Resolves and compiles, then reads and parses every file that has a
 /// runnable pattern on the current runtime, runs `job` over its patterns, and
-/// hands the outputs to `visit` in candidate order until it breaks. Per-file
-/// problems become warnings.
+/// hands the outputs and display names to `visit` in candidate order.
+/// Per-file problems become warnings.
 async fn scan<T, J>(
 	fs: &Fs,
 	candidates: Vec<Candidate>,
 	query: &Query<'_>,
 	job: J,
-	mut visit: impl FnMut(Candidate, SupportLang, String, T) -> Result<ControlFlow<()>, Error>,
+	mut visit: impl FnMut(String, T),
 ) -> Result<Report, Error>
 where
 	T: Send + 'static,
@@ -1252,17 +1277,21 @@ where
 				Arc::clone(&job),
 				scan_halt.clone(),
 			);
-			async move { ((), task.await) }
+			async move {
+				// Unlike Finder, pages need neither the full path nor the source
+				// while completed jobs wait in the ordered queue.
+				let result = task.await.map(|Scanned { candidate, warnings, parsed }| {
+					(warnings, parsed.map(|(_, _, output)| (candidate.display, output)))
+				});
+				((), result)
+			}
 		},
 	));
 	while let Some(scanned) = tasks.next().await {
-		let Scanned { candidate, warnings: found, parsed } = scanned?;
+		let (found, parsed) = scanned?;
 		warnings.extend(found);
-		let Some((language, source, output)) = parsed else {
-			continue;
-		};
-		if visit(candidate, language, source, output)?.is_break() {
-			break;
+		if let Some((display, output)) = parsed {
+			visit(display, output);
 		}
 	}
 	Ok(Report {
@@ -1422,8 +1451,8 @@ impl PartialOrd for Retained {
 	}
 }
 
-/// The best `offset + limit + 1` matches seen so far (one past the page, to
-/// tell whether more exist); a match is materialized only when it enters.
+/// The best `capacity` matches seen so far; a match is materialized only
+/// when it enters.
 struct Window {
 	page:     Page,
 	capacity: usize,
@@ -1434,13 +1463,12 @@ struct Window {
 
 impl Window {
 	const fn new(page: Page) -> Self {
-		Self {
-			page,
-			capacity: page.offset.saturating_add(page.limit).saturating_add(1),
-			heap: BinaryHeap::new(),
-			total: 0,
-			sequence: 0,
-		}
+		// Single-source searches keep one past the page to detect truncation.
+		Self::with_capacity(page, page.offset.saturating_add(page.limit).saturating_add(1))
+	}
+
+	const fn with_capacity(page: Page, capacity: usize) -> Self {
+		Self { page, capacity, heap: BinaryHeap::new(), total: 0, sequence: 0 }
 	}
 
 	/// Counts `matched` in file `file` and keeps it if it ranks in the window.
@@ -1495,5 +1523,55 @@ impl Window {
 			.take(self.page.limit)
 			.collect();
 		(page, limit_reached)
+	}
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread")]
+async fn paged_counts_and_diagnostics_agree_with_streaming_at_window_edges() {
+	let first = "foo(1);\nfoo(2);\n";
+	let (_mem, fs) = crate::testing::MemFs::with_files(&[
+		("mem://root/a.ts", first),
+		("mem://root/b.ts", "const b = 0;\n"),
+		("mem://root/c.ts", "foo(3);\n"),
+	]);
+	let candidates: Vec<_> = ["a.ts", "b.ts", "missing.ts", "c.ts"]
+		.into_iter()
+		.map(|name| Candidate { path: format!("mem://root/{name}").into(), display: name.into() })
+		.collect();
+	let query = Query {
+		patterns:   &["foo($A)".to_string()],
+		lang:       None,
+		selector:   None,
+		strictness: MatchStrictness::Smart,
+		captures:   true,
+	};
+	let mut finder = find(&fs, candidates.clone(), &query);
+	let mut hits = Vec::new();
+	while let Some(file) = finder.next().await {
+		let file = file.expect("stream succeeds");
+		if file.display == "a.ts" {
+			assert_eq!(file.source, first);
+		}
+		hits.extend(
+			file
+				.matches
+				.into_iter()
+				.map(|matched| Hit { display: file.display.clone(), matched }),
+		);
+	}
+	let report = finder.report();
+	assert_eq!(report.files_searched, 4);
+	assert_eq!(report.warnings.len(), 1);
+	assert_eq!(hits.len(), 3);
+	for (offset, limit) in [(0, 1), (1, 0), (3, 0), (1, 2), (1, usize::MAX), (usize::MAX, 1)] {
+		let page = find_page(&fs, candidates.clone(), &query, Page { offset, limit })
+			.await
+			.expect("page succeeds");
+		assert_eq!(page.report, report);
+		assert_eq!(page.files_with_matches, 2);
+		assert_eq!(page.total_matches, hits.len());
+		assert_eq!(page.limit_reached, hits.len().saturating_sub(offset) > limit);
+		assert!(page.hits.iter().eq(hits.iter().skip(offset).take(limit)));
 	}
 }

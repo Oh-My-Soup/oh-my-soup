@@ -507,7 +507,7 @@ impl<D: DataT> Native<D> {
 /// `reduce`) produces no output until its input iterator is exhausted.
 fn stop_on_cancel<'a, D: DataT, T: 'a>(
     data: D::Data<'a>,
-    values: ValXs<'a, T, D::V<'a>>,
+    values: impl Iterator<Item = ValX<'a, T, D::V<'a>>> + 'a,
 ) -> ValXs<'a, T, D::V<'a>> {
     // keep the upper size bound of `values`: `next_if_one` relies on it to
     // move values instead of cloning them, which keeps updates in place
@@ -537,18 +537,23 @@ impl Id {
             return too_deep();
         }
         let cancel = D::CHECK_CANCELLATION.then(|| cv.0.data.clone());
+        // Wrap singletons before boxing so cancellation costs no extra allocation.
+        let single = |cancel, value| match cancel {
+            Some(data) => stop_on_cancel::<D, _>(data, once(value)),
+            None => box_once(value),
+        };
         let values = match &cv.0.lut().terms[self.0] {
-            Ast::Id => box_once(Ok(cv.1)),
+            Ast::Id => return single(cancel, Ok(cv.1)),
             Ast::Recurse => recurse_run(cv.1, &|v| v.values()),
-            Ast::ToString => box_once(Ok(cv.1.into_string())),
-            Ast::Int(n) => box_once(Ok(D::V::from(*n))),
-            Ast::Num(x) => box_once(D::V::from_num(x).map_err(Exn::from)),
-            Ast::Str(s) => box_once(Ok(D::V::from(s.clone()))),
-            Ast::Bool(b) => box_once(Ok(D::V::from(*b))),
-            Ast::Null => box_once(Ok(D::V::null())),
-            Ast::Fail(s) => box_once(Err(Exn::from(Error::str(s.clone())))),
-            Ast::Arr(f) => box_once(f.run(cv).collect()),
-            Ast::ObjEmpty => box_once(D::V::from_map([]).map_err(Exn::from)),
+            Ast::ToString => return single(cancel, Ok(cv.1.into_string())),
+            Ast::Int(n) => return single(cancel, Ok(D::V::from(*n))),
+            Ast::Num(x) => return single(cancel, D::V::from_num(x).map_err(Exn::from)),
+            Ast::Str(s) => return single(cancel, Ok(D::V::from(s.clone()))),
+            Ast::Bool(b) => return single(cancel, Ok(D::V::from(*b))),
+            Ast::Null => return single(cancel, Ok(D::V::null())),
+            Ast::Fail(s) => return single(cancel, Err(Exn::from(Error::str(s.clone())))),
+            Ast::Arr(f) => return single(cancel, f.run(cv).collect()),
+            Ast::ObjEmpty => return single(cancel, D::V::from_map([]).map_err(Exn::from)),
             Ast::ObjSingle(k, v) => {
                 Box::new(cartesian(k, v, cv).map(|(k, v)| Ok(D::V::from_map([(k?, v?)])?)))
             }
@@ -632,9 +637,9 @@ impl Id {
                 fold_run(xs, cv, init, update, fold_type, |f, cv| f.run(cv))
             }
             Ast::Var(v) => match cv.0.vars.get(*v).unwrap() {
-                Bind::Var(v) => box_once(Ok(v.clone())),
+                Bind::Var(v) => return single(cancel, Ok(v.clone())),
                 Bind::Fun((id, vars)) => id.run((cv.0.with_vars(vars.clone()), cv.1)),
-                Bind::Label(l) => box_once(Err(Exn(exn::Inner::Break(*l)))),
+                Bind::Label(l) => return single(cancel, Err(Exn(exn::Inner::Break(*l)))),
             },
             Ast::CallDef(id, args, skip, call_typ) => {
                 let data = cv.0.data.clone();

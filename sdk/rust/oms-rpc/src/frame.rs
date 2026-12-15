@@ -64,38 +64,49 @@ impl FrameDecoder {
 		{
 			return Err("Invalid RPC chunk metadata".to_owned());
 		}
-		let chunk = decode_base64(data).ok_or_else(|| "Invalid RPC chunk data".to_owned())?;
-		if chunk.len() > CHUNK_PAYLOAD_BYTES {
+		// Move the first buffer into pending only after the chunk passes
+		// validation.
+		let mut first = Vec::new();
+		let (bytes, sequence_error) = match &mut self.pending {
+			Some(pending) => {
+				let mismatch = pending.chunk_id != chunk_id
+					|| pending.count != count
+					|| pending.byte_length != byte_length
+					|| pending.next_index != index;
+				(&mut pending.bytes, mismatch.then_some("RPC chunk sequence mismatch"))
+			},
+			None => (&mut first, (index != 0).then_some("RPC chunk sequence must start at index 0")),
+		};
+		// Data and payload errors take precedence even for an out-of-order chunk.
+		let limit = if sequence_error.is_some() {
+			0
+		} else {
+			byte_length as usize
+		};
+		let remaining = limit.saturating_sub(bytes.len());
+		let decoded =
+			append_base64(data, bytes, limit).ok_or_else(|| "Invalid RPC chunk data".to_owned())?;
+		if decoded > CHUNK_PAYLOAD_BYTES {
 			return Err("RPC chunk payload exceeds the transport limit".to_owned());
 		}
-		let pending = match &mut self.pending {
-			Some(pending) => pending,
-			None if index != 0 => return Err("RPC chunk sequence must start at index 0".to_owned()),
-			None => self.pending.insert(PendingChunks {
-				chunk_id: chunk_id.to_owned(),
-				count,
-				byte_length,
-				next_index: 0,
-				bytes: Vec::new(),
-			}),
-		};
-		if pending.chunk_id != chunk_id
-			|| pending.count != count
-			|| pending.byte_length != byte_length
-			|| pending.next_index != index
-		{
-			return Err("RPC chunk sequence mismatch".to_owned());
+		if let Some(error) = sequence_error {
+			return Err(error.to_owned());
 		}
-		pending.bytes.extend_from_slice(&chunk);
-		pending.next_index += 1;
-		let received = pending.bytes.len() as i64;
-		if received > pending.byte_length {
+		if decoded > remaining {
 			return Err("RPC chunk sequence exceeds its declared length".to_owned());
 		}
+		let pending = self.pending.get_or_insert_with(|| PendingChunks {
+			chunk_id: chunk_id.to_owned(),
+			count,
+			byte_length,
+			next_index: 0,
+			bytes: first,
+		});
+		pending.next_index += 1;
 		if pending.next_index < pending.count {
 			return Ok(None);
 		}
-		if received != pending.byte_length {
+		if pending.bytes.len() as i64 != pending.byte_length {
 			return Err("RPC chunk sequence length mismatch".to_owned());
 		}
 		let Some(pending) = self.pending.take() else {
@@ -126,30 +137,50 @@ fn sextet(byte: u8) -> Option<u32> {
 
 /// Strict canonical standard base64 (padded, no whitespace, zero pad bits), so
 /// only the encoding Python's `base64.b64encode` would produce is accepted;
-/// `None` when malformed.
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
-	let bytes = text.as_bytes();
-	let (quads, rest) = bytes.as_chunks::<4>();
-	if quads.is_empty() || !rest.is_empty() {
+/// `None` when malformed. Return the decoded length without appending if either
+/// the chunk or the accumulated frame would exceed its limit.
+fn append_base64(text: &str, out: &mut Vec<u8>, limit: usize) -> Option<usize> {
+	let (quads, rest) = text.as_bytes().as_chunks::<4>();
+	if !rest.is_empty() {
 		return None;
 	}
-	let mut out = Vec::with_capacity(quads.len() * 3);
-	for (position, quad) in quads.iter().enumerate() {
-		let padding = quad.iter().rev().take_while(|&&byte| byte == b'=').count();
-		if padding > 2 || (padding > 0 && position + 1 != quads.len()) {
-			return None;
-		}
-		let mut bits = 0u32;
-		for &byte in &quad[..4 - padding] {
-			bits = bits << 6 | sextet(byte)?;
-		}
-		bits <<= 6 * padding as u32;
-		if bits & ((1 << (8 * padding)) - 1) != 0 {
-			return None;
-		}
-		out.extend_from_slice(&[(bits >> 16) as u8, (bits >> 8) as u8, bits as u8][..3 - padding]);
+	let (last, body) = quads.split_last()?;
+	let padding = last.iter().rev().take_while(|&&byte| byte == b'=').count();
+	if padding > 2 {
+		return None;
 	}
-	Some(out)
+	let mut tail = 0u32;
+	for &byte in &last[..4 - padding] {
+		tail = tail << 6 | sextet(byte)?;
+	}
+	tail <<= 6 * padding;
+	if tail & ((1 << (8 * padding)) - 1) != 0 {
+		return None;
+	}
+	let decoded = quads.len() * 3 - padding;
+	let start = out.len();
+	if decoded > CHUNK_PAYLOAD_BYTES || decoded > limit.saturating_sub(start) {
+		return body
+			.iter()
+			.flatten()
+			.all(|&byte| sextet(byte).is_some())
+			.then_some(decoded);
+	}
+	if start + decoded > out.capacity() {
+		let capacity = (out.capacity() * 2).max(start + decoded).min(limit);
+		out.reserve_exact(capacity - start);
+	}
+	for &[a, b, c, d] in body {
+		let (Some(a), Some(b), Some(c), Some(d)) = (sextet(a), sextet(b), sextet(c), sextet(d))
+		else {
+			out.truncate(start);
+			return None;
+		};
+		let bits = a << 18 | b << 12 | c << 6 | d;
+		out.extend_from_slice(&bits.to_be_bytes()[1..]);
+	}
+	out.extend_from_slice(&tail.to_be_bytes()[1..4 - padding]);
+	Some(decoded)
 }
 
 #[cfg(test)]
@@ -183,17 +214,27 @@ mod tests {
 		{
 			let encoded = encode_base64(sample);
 			if !sample.is_empty() {
-				assert_eq!(decode_base64(&encoded).as_deref(), Some(sample));
+				let mut decoded = Vec::new();
+				assert_eq!(append_base64(&encoded, &mut decoded, sample.len()), Some(sample.len()));
+				assert_eq!(decoded, sample);
 			}
 		}
 		assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
 		assert_eq!(encode_base64(b"fo"), "Zm8=");
-		assert!(decode_base64("Zm8").is_none());
-		assert!(decode_base64("Zm=8").is_none());
-		assert!(decode_base64("Zm8=Zm8=").is_none());
-		assert!(decode_base64("Zm 8").is_none());
-		// Non-zero pad bits: lenient decoders accept these, canonical ones must not.
-		assert!(decode_base64("Zm9=").is_none());
-		assert!(decode_base64("Zh==").is_none());
+		// The last two have non-zero pad bits, which lenient decoders accept.
+		for invalid in ["Zm8", "Zm=8", "Zm8=Zm8=", "Zm 8", "Zm9=", "Zh=="] {
+			assert!(append_base64(invalid, &mut Vec::new(), 3).is_none());
+		}
+	}
+
+	#[test]
+	fn failed_chunks_leave_the_accumulator_unchanged() {
+		let mut bytes = b"foo".to_vec();
+		assert_eq!(append_base64("YmFy", &mut bytes, 5), Some(3));
+		assert_eq!(bytes, b"foo");
+		assert_eq!(append_base64("YmFy!!!!YmFy", &mut bytes, 12), None);
+		assert_eq!(bytes, b"foo");
+		assert_eq!(append_base64("YmFy", &mut bytes, 6), Some(3));
+		assert_eq!(bytes, b"foobar");
 	}
 }

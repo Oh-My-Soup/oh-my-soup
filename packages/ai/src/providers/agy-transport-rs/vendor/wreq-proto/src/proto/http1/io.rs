@@ -24,7 +24,7 @@ pub(crate) const MINIMUM_MAX_BUFFER_SIZE: usize = INIT_BUFFER_SIZE;
 pub(crate) const DEFAULT_MAX_BUFFER_SIZE: usize = 8192 + 4096 * 100;
 
 /// The maximum number of distinct `Buf`s to hold in a list before requiring
-/// a flush. Only affects when the buffer strategy is to queue buffers.
+/// a flush.
 ///
 /// Note that a flush can happen before reaching the maximum. This simply
 /// forces a flush if the queue gets this big.
@@ -61,7 +61,7 @@ where
         let strategy = if io.is_write_vectored() {
             WriteStrategy::Queue
         } else {
-            WriteStrategy::Flatten
+            WriteStrategy::Auto
         };
         Buffered {
             flush_pipeline: false,
@@ -120,7 +120,7 @@ where
     /// Return whether we can append to the headers buffer.
     ///
     /// Reasons we can't:
-    /// - The write buf is in queue mode, and some of the past body is still needing to be flushed.
+    /// - Some of the past body is still queued for flushing.
     #[inline]
     pub(crate) fn can_headers_buf(&self) -> bool {
         !self.write_buf.queue.has_remaining()
@@ -251,7 +251,9 @@ where
         } else if self.write_buf.remaining() == 0 {
             Pin::new(&mut self.io).poll_flush(cx)
         } else {
-            if let WriteStrategy::Flatten = self.write_buf.strategy {
+            if !matches!(self.write_buf.strategy, WriteStrategy::Queue)
+                && !self.write_buf.queue.has_remaining()
+            {
                 return self.poll_flush_flattened(cx);
             }
 
@@ -280,7 +282,7 @@ where
         }
     }
 
-    /// Specialized version of `flush` when strategy is Flatten.
+    /// Specialized version of `flush` when all bytes are flattened.
     ///
     /// Since all buffered bytes are flattened into the single headers buffer,
     /// that skips some bookkeeping around using multiple buffers.
@@ -482,7 +484,7 @@ pub(super) struct WriteBuf<B> {
     /// Re-usable buffer that holds message headers
     headers: Cursor<Vec<u8>>,
     max_buf_size: usize,
-    /// Deque of user buffers if strategy is Queue
+    /// User buffers to write after the headers.
     queue: BufList<B>,
     strategy: WriteStrategy,
 }
@@ -508,50 +510,42 @@ where
     }
 
     pub(super) fn buffer<BB: Buf + Into<B>>(&mut self, mut buf: BB) {
-        debug_assert!(buf.has_remaining());
-        match self.strategy {
-            WriteStrategy::Flatten => {
-                let head = self.headers_mut();
+        let len = buf.remaining();
+        debug_assert!(len != 0);
+        let queue = match self.strategy {
+            // Don't grow the reusable headers for oversized bodies. Once queued,
+            // even small tails must stay behind the pending body until it drains.
+            WriteStrategy::Auto => len > self.max_buf_size || self.queue.has_remaining(),
+            WriteStrategy::Flatten => false,
+            WriteStrategy::Queue => true,
+        };
+        if queue {
+            trace!(self.len = self.remaining(), buf.len = len, "buffer.queue");
+            self.queue.push(buf.into());
+            return;
+        }
 
-                head.maybe_unshift(buf.remaining());
-                trace!(
-                    self.len = head.remaining(),
-                    buf.len = buf.remaining(),
-                    "buffer.flatten"
-                );
-                //perf: This is a little faster than <Vec as BufMut>>::put,
-                //but accomplishes the same result.
-                loop {
-                    let adv = {
-                        let slice = buf.chunk();
-                        if slice.is_empty() {
-                            return;
-                        }
-                        head.bytes.extend_from_slice(slice);
-                        slice.len()
-                    };
-                    buf.advance(adv);
+        let head = self.headers_mut();
+        head.maybe_unshift(len);
+        trace!(self.len = head.remaining(), buf.len = len, "buffer.flatten");
+        //perf: This is a little faster than <Vec as BufMut>>::put,
+        //but accomplishes the same result.
+        loop {
+            let adv = {
+                let slice = buf.chunk();
+                if slice.is_empty() {
+                    return;
                 }
-            }
-            WriteStrategy::Queue => {
-                trace!(
-                    self.len = self.remaining(),
-                    buf.len = buf.remaining(),
-                    "buffer.queue"
-                );
-                self.queue.push(buf.into());
-            }
+                head.bytes.extend_from_slice(slice);
+                slice.len()
+            };
+            buf.advance(adv);
         }
     }
 
     #[inline]
     fn can_buffer(&self) -> bool {
-        match self.strategy {
-            WriteStrategy::Flatten => self.remaining() < self.max_buf_size,
-            WriteStrategy::Queue => {
-                self.queue.bufs_cnt() < MAX_BUF_LIST_BUFFERS && self.remaining() < self.max_buf_size
-            }
-        }
+        self.queue.bufs_cnt() < MAX_BUF_LIST_BUFFERS && self.remaining() < self.max_buf_size
     }
 
     #[inline]
@@ -610,6 +604,7 @@ impl<B: Buf> Buf for WriteBuf<B> {
 
 #[derive(Debug)]
 enum WriteStrategy {
+    Auto,
     Flatten,
     Queue,
 }
@@ -787,6 +782,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn write_buf_auto_queues_until_oversized_body_drains() {
+        let body = Bytes::from(vec![b'x'; MINIMUM_MAX_BUFFER_SIZE + 1]);
+        let ptr = body.as_ptr();
+        let mock = Mock::new()
+            .write(&body[2..])
+            .write(b"tail")
+            .write(b"next small")
+            .build();
+        let mut buffered = Buffered::<_, Bytes>::new(mock);
+        buffered.set_max_buf_size(MINIMUM_MAX_BUFFER_SIZE);
+        buffered.headers_buf().extend(b"head");
+        let capacity = buffered.write_buf.headers.bytes.capacity();
+        buffered.buffer(body);
+        assert_eq!(buffered.write_buf.chunk(), b"head");
+        assert_eq!(buffered.write_buf.queue.chunk().as_ptr(), ptr);
+        assert_eq!(buffered.write_buf.headers.bytes.capacity(), capacity);
+        assert!(!buffered.can_buffer());
+
+        // A partial write leaves room for a tail, but not a new header.
+        buffered.write_buf.advance(b"head".len() + 2);
+        assert!(buffered.can_buffer());
+        assert!(!buffered.can_headers_buf());
+        buffered.buffer(Bytes::from_static(b"tail"));
+        buffered.flush().await.expect("flush queued body and tail");
+
+        assert!(buffered.can_headers_buf());
+        buffered.headers_buf().extend(b"next ");
+        buffered.buffer(Bytes::from_static(b"small"));
+        assert_eq!(buffered.write_buf.chunk(), b"next small");
+        buffered.flush().await.expect("flush flattened request");
+    }
+
+    #[tokio::test]
     async fn write_buf_flatten() {
         let _ = pretty_env_logger::try_init();
 
@@ -834,10 +862,11 @@ mod tests {
 
         let rem1 = write_buf.remaining();
         let cap = write_buf.headers.bytes.capacity();
+        write_buf.max_buf_size = cap;
 
         // but when this would go over capacity, don't copy the old bytes
-        write_buf.buffer(Cursor::new(vec![b'X'; cap]));
-        assert_eq!(write_buf.remaining(), cap + rem1);
+        write_buf.buffer(Cursor::new(vec![b'X'; cap + 1]));
+        assert_eq!(write_buf.remaining(), cap + 1 + rem1);
         assert_eq!(write_buf.headers.pos, 0);
     }
 

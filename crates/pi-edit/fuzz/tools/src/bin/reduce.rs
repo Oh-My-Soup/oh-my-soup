@@ -37,31 +37,31 @@ fn reduce_choices(
 	budget: usize,
 ) -> Vec<u8> {
 	let mut best = bytes.to_vec();
-	let mut calls = 0usize;
-	let mut try_accept = |candidate: Vec<u8>, best: &mut Vec<u8>, calls: &mut usize| -> bool {
-		if *calls >= budget || candidate == *best {
-			return false;
-		}
-		*calls += 1;
-		if interesting(&candidate) {
-			*best = candidate;
-			true
-		} else {
-			false
-		}
-	};
+	if budget == 0 {
+		return best;
+	}
+	let mut calls = 0;
+	let mut candidate = Vec::with_capacity(best.len());
 	loop {
-		let before = best.clone();
+		let mut changed = false;
 
 		let mut size = best.len().next_power_of_two();
 		while size > 0 {
 			let mut start = 0;
 			while start < best.len() {
 				let end = (start + size).min(best.len());
-				let mut candidate = best[..start].to_vec();
+				candidate.clear();
+				candidate.extend_from_slice(&best[..start]);
 				candidate.extend_from_slice(&best[end..]);
-				if !try_accept(candidate, &mut best, &mut calls) {
+				calls += 1;
+				if interesting(&candidate) {
+					std::mem::swap(&mut best, &mut candidate);
+					changed = true;
+				} else {
 					start += size;
+				}
+				if calls == budget {
+					return best;
 				}
 			}
 			size /= 2;
@@ -72,28 +72,44 @@ fn reduce_choices(
 			let mut start = 0;
 			while start < best.len() {
 				let end = (start + size).min(best.len());
-				let mut candidate = best.clone();
-				candidate[start..end].fill(0);
-				try_accept(candidate, &mut best, &mut calls);
+				if best[start..end].iter().any(|&byte| byte != 0) {
+					candidate.clone_from(&best);
+					candidate[start..end].fill(0);
+					calls += 1;
+					if interesting(&candidate) {
+						std::mem::swap(&mut best, &mut candidate);
+						changed = true;
+					}
+					if calls == budget {
+						return best;
+					}
+				}
 				start += size;
 			}
 			size /= 2;
 		}
 
 		for index in 0..best.len() {
-			let mut value = best[index];
-			while value > 0 {
-				let mut candidate = best.clone();
-				candidate[index] = value / 2;
-				if try_accept(candidate, &mut best, &mut calls) {
-					value = best[index];
+			while best[index] > 0 {
+				let value = best[index];
+				best[index] /= 2;
+				calls += 1;
+				let accepted = interesting(&best);
+				if accepted {
+					changed = true;
 				} else {
+					best[index] = value;
+				}
+				if calls == budget {
+					return best;
+				}
+				if !accepted {
 					break;
 				}
 			}
 		}
 
-		if best == before || calls >= budget {
+		if !changed {
 			return best;
 		}
 	}
@@ -168,4 +184,28 @@ fn main() -> ExitCode {
 		println!("behavioral fixture: {}", fixture_path.display());
 	}
 	ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+	use super::reduce_choices;
+
+	#[test]
+	fn lowering_keeps_only_accepted_bytes_at_the_budget_boundary() {
+		let expected: &[&[u8]] = &[&[], &[0], &[4], &[2]];
+		for budget in 0..=expected.len() {
+			let mut calls = 0;
+			let reduced = reduce_choices(
+				&[8],
+				|candidate| {
+					assert_eq!(candidate, expected[calls]);
+					calls += 1;
+					candidate == [4]
+				},
+				budget,
+			);
+			assert_eq!(calls, budget);
+			assert_eq!(reduced, [if budget >= 3 { 4 } else { 8 }]);
+		}
+	}
 }

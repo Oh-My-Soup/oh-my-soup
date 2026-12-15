@@ -341,7 +341,7 @@ pub(crate) fn run_sync_write(
 	timeout: Duration,
 	input: &SyncWrite<'_>,
 ) -> Result<CliOutput> {
-	run_sync_impl(cwd, args, timeout, OUTPUT_LIMIT_BYTES, Some(input))
+	run_sync_impl(cwd, args, timeout, OUTPUT_LIMIT_BYTES, Some(input), None)
 }
 
 /// [`run_sync`] with an explicit retention cap. The cap is a parameter rather
@@ -354,7 +354,22 @@ pub(crate) fn run_sync_capped(
 	timeout: Duration,
 	limit: usize,
 ) -> Result<CliOutput> {
-	run_sync_impl(cwd, args, timeout, limit, None)
+	run_sync_impl(cwd, args, timeout, limit, None, None)
+}
+
+type StdoutObserver<'a> = &'a mut (dyn FnMut(&[u8]) + Send);
+
+/// Observe the raw stdout stream, including bytes beyond the diagnostic cap.
+/// The observer runs on the drain thread and never sees the truncation marker.
+pub(super) fn run_sync_observed(
+	cwd: &Path,
+	args: &[String],
+	timeout: Duration,
+	observe: StdoutObserver<'_>,
+) -> Result<()> {
+	run_sync_impl(cwd, args, timeout, OUTPUT_LIMIT_BYTES, None, Some(observe))?
+		.into_checked(args)?;
+	Ok(())
 }
 
 /// Shared synchronous runner: read-only when `write` is `None`.
@@ -364,6 +379,7 @@ fn run_sync_impl(
 	timeout: Duration,
 	limit: usize,
 	write: Option<&SyncWrite<'_>>,
+	observe: Option<StdoutObserver<'_>>,
 ) -> Result<CliOutput> {
 	let argv = hardened_args(args, write.is_none());
 	let mut cmd = std::process::Command::new("git");
@@ -384,9 +400,9 @@ fn run_sync_impl(
 		}
 	}
 	let mut child = cmd.spawn().map_err(|err| spawn_error(cwd, err))?;
-	let stdout = spawn_sync_reader("git-cli-stdout", child.stdout.take(), limit);
-	let stderr = spawn_sync_reader("git-cli-stderr", child.stderr.take(), limit);
 	std::thread::scope(|scope| {
+		let stdout = spawn_sync_reader(scope, "git-cli-stdout", child.stdout.take(), limit, observe);
+		let stderr = spawn_sync_reader(scope, "git-cli-stderr", child.stderr.take(), limit, None);
 		// The writer runs beside the deadline loop: a child that stops reading
 		// must still be killed on time, and the kill closes the pipe, which
 		// unblocks the writer before the scope joins it.
@@ -417,8 +433,8 @@ fn run_sync_impl(
 fn wait_sync(
 	argv: &[String],
 	mut child: std::process::Child,
-	stdout: Option<std::thread::JoinHandle<String>>,
-	stderr: Option<std::thread::JoinHandle<String>>,
+	stdout: Option<std::thread::ScopedJoinHandle<'_, String>>,
+	stderr: Option<std::thread::ScopedJoinHandle<'_, String>>,
 	timeout: Duration,
 ) -> Result<CliOutput> {
 	let deadline = std::time::Instant::now() + timeout;
@@ -449,21 +465,27 @@ fn wait_sync(
 /// under the same memory pressure that motivates the CLI path); dropping the
 /// stream then closes the pipe, so a chatty child fails with EPIPE and
 /// surfaces as a non-zero exit instead of a hang.
-fn spawn_sync_reader(
+fn spawn_sync_reader<'scope, 'observer: 'scope>(
+	scope: &'scope std::thread::Scope<'scope, '_>,
 	name: &'static str,
-	stream: Option<impl std::io::Read + Send + 'static>,
+	stream: Option<impl std::io::Read + Send + 'scope>,
 	limit: usize,
-) -> Option<std::thread::JoinHandle<String>> {
+	observe: Option<StdoutObserver<'observer>>,
+) -> Option<std::thread::ScopedJoinHandle<'scope, String>> {
 	let stream = stream?;
 	std::thread::Builder::new()
 		.name(name.into())
-		.spawn(move || read_capped_sync(stream, limit))
+		.spawn_scoped(scope, move || read_capped_sync(stream, limit, observe))
 		.ok()
 }
 
 /// Synchronous mirror of [`read_capped`]: cap retention at `limit` while
 /// draining to EOF so the child never blocks.
-fn read_capped_sync(mut stream: impl std::io::Read, limit: usize) -> String {
+fn read_capped_sync(
+	mut stream: impl std::io::Read,
+	limit: usize,
+	mut observe: Option<StdoutObserver<'_>>,
+) -> String {
 	let mut retained: Vec<u8> = Vec::new();
 	let mut buf = [0u8; 8 * 1024];
 	let mut truncated = false;
@@ -472,6 +494,9 @@ fn read_capped_sync(mut stream: impl std::io::Read, limit: usize) -> String {
 			Ok(0) | Err(_) => break,
 			Ok(n) => n,
 		};
+		if let Some(observe) = &mut observe {
+			observe(&buf[..n]);
+		}
 		if truncated {
 			continue;
 		}
@@ -671,6 +696,29 @@ pub async fn clone(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn stdout_observer_sees_raw_bytes_beyond_capture_without_marker() {
+		use std::io::Read;
+
+		let tail = b"\n?? last";
+		let stream = std::io::repeat(b'x')
+			.take(OUTPUT_LIMIT_BYTES as u64)
+			.chain(&tail[..]);
+		let mut observed = 0;
+		let mut suffix = Vec::new();
+		let text = read_capped_sync(
+			stream,
+			4,
+			Some(&mut |bytes| {
+				let skip = OUTPUT_LIMIT_BYTES.saturating_sub(observed).min(bytes.len());
+				suffix.extend_from_slice(&bytes[skip..]);
+				observed += bytes.len();
+			}),
+		);
+		assert_eq!(text, format!("xxxx{TRUNCATION_MARKER}"));
+		assert_eq!(suffix.as_slice(), tail);
+	}
 
 	/// Set on the re-executed child; carries the fixture repository it should
 	/// probe. Its presence is what tells the test body which side it is on.

@@ -217,6 +217,13 @@ impl<'s, M: Matcher, S: Sink> MultiLine<'s, M, S> {
             }
         };
         self.advance(&mat);
+        // Don't rescan the same line for each hit. An empty match at
+        // the end of the pending block belongs to the next line.
+        if self.last_match.is_some_and(|last| {
+            mat.start() < last.end() && mat.end() <= last.end()
+        }) {
+            return Ok(true);
+        }
 
         let line =
             lines::locate(self.slice, self.config.line_term.as_byte(), mat);

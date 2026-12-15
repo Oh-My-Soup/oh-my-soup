@@ -6,7 +6,7 @@
 //!   HEAD` plus `git ls-files --others --exclude-standard` (for untracked),
 //!   split the output on `diff --git` headers, and emit one [`FileChange`] per
 //!   file. Binary entries surface as `diff: None`.
-//! - **Plain mode.** No `.git`; we walk both trees in parallel, short-circuit
+//! - **Plain mode.** No `.git`; we merge two sorted tree walks, short-circuit
 //!   on `(size, mtime-truncated-to-seconds)` equality, and emit a unified diff
 //!   for each surviving pair via `pi-diff`. NUL within the first 8 KiB
 //!   classifies the file as binary → `diff: None`.
@@ -16,8 +16,6 @@
 //! (for `Added`/`Modified`) or `lower` (for `Removed`).
 
 use std::{
-	collections::BTreeMap,
-	fs::Metadata,
 	path::{Path, PathBuf},
 	time::SystemTime,
 };
@@ -98,7 +96,15 @@ async fn git_diff(merged: &Path) -> IsoResult<Diff> {
 	// so we can map it to `diff: None`.
 	let tracked =
 		git_run(merged, &["-c", "core.quotepath=off", "diff", "--no-color", "HEAD"]).await?;
+	let mut files = Vec::new();
+	parse_git_diff(&tracked, &mut files);
+	drop(tracked);
+	append_untracked(merged, &mut files).await?;
+	files.sort_by(|a, b| a.path.cmp(&b.path));
+	Ok(Diff { files })
+}
 
+async fn append_untracked(merged: &Path, files: &mut Vec<FileChange>) -> IsoResult<()> {
 	let untracked_list = git_run(merged, &[
 		"-c",
 		"core.quotepath=off",
@@ -109,32 +115,46 @@ async fn git_diff(merged: &Path) -> IsoResult<Diff> {
 	])
 	.await?;
 
-	let mut files = parse_git_diff(&tracked);
-
 	let mut untracked_paths: Vec<&[u8]> = untracked_list
 		.split(|b| *b == 0)
 		.filter(|s| !s.is_empty())
 		.collect();
 	untracked_paths.sort_unstable();
 
-	for path_bytes in untracked_paths {
-		let path_str = std::str::from_utf8(path_bytes)
-			.map_err(|err| IsoError::other(format!("untracked path is not valid UTF-8: {err}")))?;
-		let one = git_run_allow_exit1(merged, &[
-			"-c",
-			"core.quotepath=off",
-			"diff",
-			"--no-color",
-			"--no-index",
-			git_null_path(),
-			path_str,
-		])
-		.await?;
-		files.extend(parse_git_diff(&one));
+	// Keep at most two no-index processes (and their stdout buffers) in
+	// flight. Consume results in path order, including failures.
+	let (pairs, tail) = untracked_paths.as_chunks::<2>();
+	for &[first, second] in pairs {
+		// Fail fast on the first path, but defer any second error until the
+		// first succeeds so completion order never picks the reported error.
+		let (a, b) = tokio::try_join!(
+			biased;
+			untracked_diff(merged, first),
+			async { Ok(untracked_diff(merged, second).await) },
+		)?;
+		parse_git_diff(&a, files);
+		drop(a);
+		parse_git_diff(&b?, files);
 	}
+	if let &[last] = tail {
+		parse_git_diff(&untracked_diff(merged, last).await?, files);
+	}
+	Ok(())
+}
 
-	files.sort_by(|a, b| a.path.cmp(&b.path));
-	Ok(Diff { files })
+async fn untracked_diff(merged: &Path, path: &[u8]) -> IsoResult<Vec<u8>> {
+	let path = std::str::from_utf8(path)
+		.map_err(|err| IsoError::other(format!("untracked path is not valid UTF-8: {err}")))?;
+	git_run_allow_exit1(merged, &[
+		"-c",
+		"core.quotepath=off",
+		"diff",
+		"--no-color",
+		"--no-index",
+		git_null_path(),
+		path,
+	])
+	.await
 }
 
 #[cfg(windows)]
@@ -180,7 +200,7 @@ async fn git_run_allow_exit1(cwd: &Path, args: &[&str]) -> IsoResult<Vec<u8>> {
 async fn git_spawn(cwd: &Path, args: &[&str]) -> IsoResult<std::process::Output> {
 	let mut cmd = Command::new("git");
 	cmd.arg("-C").arg(cwd).args(args);
-	cmd.stdin(std::process::Stdio::null());
+	cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
 	cmd.output().await.map_err(|err| {
 		if err.kind() == std::io::ErrorKind::NotFound {
 			IsoError::unavailable("`git` not on PATH; cannot capture diff for git-tracked tree")
@@ -195,59 +215,39 @@ async fn git_spawn(cwd: &Path, args: &[&str]) -> IsoResult<std::process::Output>
 /// blocks are emitted with `diff: None`; the rest carry their original
 /// unified-diff slice unchanged so `git apply` produces byte-identical
 /// results downstream.
-fn parse_git_diff(blob: &[u8]) -> Vec<FileChange> {
+fn parse_git_diff(blob: &[u8], out: &mut Vec<FileChange>) {
 	let Ok(text) = std::str::from_utf8(blob) else {
-		return Vec::new();
+		return;
 	};
-	let mut out = Vec::<FileChange>::new();
-	let iter = text.split_inclusive('\n');
-	let mut buf = String::new();
-	let mut header_path: Option<PathBuf> = None;
-	let mut header_kind = ChangeKind::Modified;
-	let mut header_binary = false;
-
-	let flush = |buf: &mut String,
-	             path: &mut Option<PathBuf>,
-	             kind: &mut ChangeKind,
-	             binary: &mut bool,
-	             out: &mut Vec<FileChange>| {
-		if let Some(p) = path.take() {
-			let diff = if *binary {
-				None
-			} else {
-				Some(std::mem::take(buf))
-			};
-			out.push(FileChange { path: p, op: *kind, diff });
-		}
-		buf.clear();
-		*kind = ChangeKind::Modified;
-		*binary = false;
-	};
-
-	for line in iter {
-		if let Some(rest) = line.strip_prefix("diff --git ") {
-			flush(&mut buf, &mut header_path, &mut header_kind, &mut header_binary, &mut out);
-			let trimmed = rest.trim_end_matches('\n');
-			if let Some((_, b)) = trimmed.split_once(' ') {
-				let path = b.strip_prefix("b/").unwrap_or(b);
-				header_path = Some(PathBuf::from(path));
-			}
-			buf.push_str(line);
+	let mut lines = text.split_inclusive('\n').peekable();
+	let mut offset = 0;
+	while let Some(header) = lines.next() {
+		let start = offset;
+		offset += header.len();
+		let Some(rest) = header.strip_prefix("diff --git ") else {
 			continue;
-		}
-		if header_path.is_some() {
+		};
+		let Some((_, b)) = rest.trim_end_matches('\n').split_once(' ') else {
+			continue;
+		};
+		let mut op = ChangeKind::Modified;
+		let mut binary = false;
+		while let Some(line) = lines.next_if(|line| !line.starts_with("diff --git ")) {
+			offset += line.len();
 			if line.starts_with("new file mode ") {
-				header_kind = ChangeKind::Added;
+				op = ChangeKind::Added;
 			} else if line.starts_with("deleted file mode ") {
-				header_kind = ChangeKind::Removed;
+				op = ChangeKind::Removed;
 			} else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
-				header_binary = true;
+				binary = true;
 			}
-			buf.push_str(line);
 		}
+		out.push(FileChange {
+			path: PathBuf::from(b.strip_prefix("b/").unwrap_or(b)),
+			op,
+			diff: (!binary).then(|| text[start..offset].to_owned()),
+		});
 	}
-	flush(&mut buf, &mut header_path, &mut header_kind, &mut header_binary, &mut out);
-	out
 }
 
 // ─── plain mode ─────────────────────────────────────────────────────────────
@@ -261,64 +261,48 @@ async fn walk_diff(lower: &Path, merged: &Path) -> IsoResult<Diff> {
 }
 
 fn walk_diff_blocking(lower: &Path, merged: &Path) -> IsoResult<Diff> {
-	let lower_index = index_tree(lower)?;
-	let merged_index = index_tree(merged)?;
-
-	let mut files: Vec<FileChange> = Vec::new();
-
-	for (rel, m_meta) in &merged_index {
-		match lower_index.get(rel) {
-			None => files.push(plain_change(merged, rel, ChangeKind::Added, None)?),
-			Some(l_meta) => {
-				if metas_equal(l_meta, m_meta) {
-					continue;
-				}
-				files.push(plain_change(merged, rel, ChangeKind::Modified, Some(lower))?);
-			},
+	let mut before = index_tree(lower)?.into_iter().peekable();
+	let mut files = Vec::new();
+	for new in index_tree(merged)? {
+		while let Some(old) = before.next_if(|old| old.path < new.path) {
+			files.push(plain_change(lower, old.path, ChangeKind::Removed, None)?);
+		}
+		match before.next_if(|old| old.path == new.path) {
+			None => files.push(plain_change(merged, new.path, ChangeKind::Added, None)?),
+			Some(old) if old.unchanged(&new) => {},
+			Some(_) => files.push(plain_change(merged, new.path, ChangeKind::Modified, Some(lower))?),
 		}
 	}
-	for rel in lower_index.keys() {
-		if !merged_index.contains_key(rel) {
-			files.push(plain_change(lower, rel, ChangeKind::Removed, None)?);
-		}
+	for old in before {
+		files.push(plain_change(lower, old.path, ChangeKind::Removed, None)?);
 	}
-
-	files.sort_by(|a, b| a.path.cmp(&b.path));
 	Ok(Diff { files })
 }
 
-fn metas_equal(a: &Metadata, b: &Metadata) -> bool {
-	if a.len() != b.len() {
-		return false;
-	}
-	match (a.modified(), b.modified()) {
-		(Ok(ma), Ok(mb)) => systime_eq(ma, mb),
-		_ => false,
+struct TreeEntry {
+	path:       PathBuf,
+	len:        u64,
+	mtime_secs: Option<u64>,
+}
+
+impl TreeEntry {
+	fn unchanged(&self, other: &Self) -> bool {
+		// Missing timestamps never establish equality, even if both are missing.
+		self.len == other.len && self.mtime_secs.is_some() && self.mtime_secs == other.mtime_secs
 	}
 }
 
-fn systime_eq(a: SystemTime, b: SystemTime) -> bool {
-	// Filesystems carry mtime at different resolutions (HFS+ seconds, APFS
-	// nanos, FAT 2 seconds). Compare at second granularity so a metadata-
-	// preserving copy that flushed through a coarse layer doesn't look
-	// modified.
-	let to_secs = |t: SystemTime| {
-		t.duration_since(SystemTime::UNIX_EPOCH)
-			.map_or(0, |d| d.as_secs())
-	};
-	to_secs(a) == to_secs(b)
-}
-
-fn index_tree(root: &Path) -> IsoResult<BTreeMap<PathBuf, Metadata>> {
-	let mut out = BTreeMap::new();
+fn index_tree(root: &Path) -> IsoResult<Vec<TreeEntry>> {
+	let mut out = Vec::new();
 	if !root.exists() {
 		return Ok(out);
 	}
 	walk(root, root, &mut out)?;
+	out.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 	Ok(out)
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Metadata>) -> IsoResult<()> {
+fn walk(root: &Path, dir: &Path, out: &mut Vec<TreeEntry>) -> IsoResult<()> {
 	let entries = std::fs::read_dir(dir)
 		.map_err(|err| IsoError::other(format!("read_dir {}: {err}", dir.display())))?;
 	for entry in entries {
@@ -328,17 +312,22 @@ fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Metadata>) -> IsoRe
 		let meta = entry
 			.metadata()
 			.map_err(|err| IsoError::other(format!("metadata {}: {err}", path.display())))?;
-		if meta.is_symlink() {
-			let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-			out.insert(rel, meta);
-			continue;
-		}
-		if meta.is_dir() {
+		if meta.is_dir() && !meta.is_symlink() {
 			walk(root, &path, out)?;
 			continue;
 		}
-		let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-		out.insert(rel, meta);
+		// Ignore subsecond precision lost across filesystems. As before, clamp
+		// known pre-epoch times to zero, but keep unavailable mtimes distinct.
+		let mtime_secs = meta.modified().ok().map(|time| {
+			time
+				.duration_since(SystemTime::UNIX_EPOCH)
+				.map_or(0, |d| d.as_secs())
+		});
+		out.push(TreeEntry {
+			path: path.strip_prefix(root).unwrap_or(&path).to_path_buf(),
+			len: meta.len(),
+			mtime_secs,
+		});
 	}
 	Ok(())
 }
@@ -349,36 +338,33 @@ fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Metadata>) -> IsoRe
 /// counterpart; `Added`/`Removed` only need the side we already know about.
 fn plain_change(
 	side: &Path,
-	rel: &Path,
+	rel: PathBuf,
 	op: ChangeKind,
 	peer_root: Option<&Path>,
 ) -> IsoResult<FileChange> {
-	let full = side.join(rel);
+	let full = side.join(&rel);
 	let (primary_link, primary) = read_entry(&full)?;
 	let (old_link, new_link, old_bytes, new_bytes) = match op {
 		ChangeKind::Added => (false, primary_link, Vec::new(), primary),
 		ChangeKind::Removed => (primary_link, false, primary, Vec::new()),
 		ChangeKind::Modified => {
 			let peer = peer_root.expect("modified change requires peer root");
-			let peer_full = peer.join(rel);
+			let peer_full = peer.join(&rel);
 			let (pl, peer_bytes) = read_entry(&peer_full)?;
 			(pl, primary_link, peer_bytes, primary)
 		},
 	};
 	let is_link = old_link || new_link;
 	if !is_link && (looks_binary(&old_bytes) || looks_binary(&new_bytes)) {
-		return Ok(FileChange { path: rel.to_path_buf(), op, diff: None });
+		return Ok(FileChange { path: rel, op, diff: None });
 	}
 	let (Ok(old_text), Ok(new_text)) =
 		(std::str::from_utf8(&old_bytes), std::str::from_utf8(&new_bytes))
 	else {
-		return Ok(FileChange { path: rel.to_path_buf(), op, diff: None });
+		return Ok(FileChange { path: rel, op, diff: None });
 	};
-	Ok(FileChange {
-		path: rel.to_path_buf(),
-		op,
-		diff: Some(render_unified(rel, op, old_text, new_text, old_link, new_link)),
-	})
+	let diff = render_unified(&rel, op, old_text, new_text, old_link, new_link);
+	Ok(FileChange { path: rel, op, diff: Some(diff) })
 }
 
 /// Read one tree entry without following symlinks: regular files yield their
@@ -662,6 +648,78 @@ mod tests {
 			fs::symlink_metadata(root.join(name)).is_err(),
 			"{name} should have been removed by the patch"
 		);
+	}
+
+	#[test]
+	fn unknown_mtimes_cannot_skip_a_change() {
+		let entry = TreeEntry { path: PathBuf::new(), len: 4, mtime_secs: None };
+		assert!(!entry.unchanged(&entry));
+	}
+
+	#[test]
+	fn plain_merge_interleaves_removals_and_drains_the_tail() {
+		let lower = TempDirGuard::new();
+		let merged = TempDirGuard::new();
+		write_tree(lower.path(), &[
+			("z", Entry::File("last")),
+			("b", Entry::File("middle")),
+			("c", Entry::File("old")),
+		]);
+		write_tree(merged.path(), &[("c", Entry::File("changed")), ("a", Entry::File("first"))]);
+		let diff = walk_diff_blocking(lower.path(), merged.path()).expect("merge trees");
+		let changes: Vec<_> = diff
+			.files
+			.iter()
+			.map(|f| (f.path.as_path(), f.op))
+			.collect();
+		assert_eq!(changes, [
+			(Path::new("a"), ChangeKind::Added),
+			(Path::new("b"), ChangeKind::Removed),
+			(Path::new("c"), ChangeKind::Modified),
+			(Path::new("z"), ChangeKind::Removed),
+		]);
+	}
+
+	#[test]
+	fn git_blocks_preserve_bytes_around_binary_changes() {
+		let first = "diff --git a/a b/a\nnew file mode 100644\n+古\r\n+diff --git not a header\n";
+		let binary =
+			"diff --git a/b b/b\ndeleted file mode 100644\nBinary files a/b and /dev/null differ\n";
+		let last = "diff --git a/c b/c\n+終";
+		let mut files = Vec::new();
+		parse_git_diff(format!("preamble\n{first}{binary}{last}").as_bytes(), &mut files);
+		assert_eq!(files.len(), 3);
+		assert_eq!(files[0].op, ChangeKind::Added);
+		assert_eq!(files[0].diff.as_deref(), Some(first));
+		assert_eq!(files[1].op, ChangeKind::Removed);
+		assert!(files[1].diff.is_none());
+		assert_eq!(files[2].op, ChangeKind::Modified);
+		assert_eq!(files[2].diff.as_deref(), Some(last));
+	}
+
+	#[tokio::test]
+	async fn untracked_pair_and_tail_keep_path_order() {
+		let dir = TempDirGuard::new();
+		git_run(dir.path(), &["init", "-q"])
+			.await
+			.expect("git init");
+		write_tree(dir.path(), &[
+			("c.txt", Entry::File("tail\n")),
+			("b.txt", Entry::File("binary\0data")),
+			("a.txt", Entry::File("first\n")),
+		]);
+		let mut files = Vec::new();
+		append_untracked(dir.path(), &mut files)
+			.await
+			.expect("capture untracked files");
+		assert_eq!(files.len(), 3);
+		assert!(files.iter().all(|file| file.op == ChangeKind::Added));
+		assert_eq!(files[0].path, Path::new("a.txt"));
+		assert!(files[0].diff.as_deref().unwrap().ends_with("+first\n"));
+		assert_eq!(files[1].path, Path::new("b.txt"));
+		assert!(files[1].diff.is_none());
+		assert_eq!(files[2].path, Path::new("c.txt"));
+		assert!(files[2].diff.as_deref().unwrap().ends_with("+tail\n"));
 	}
 
 	#[test]

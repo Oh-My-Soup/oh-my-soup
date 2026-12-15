@@ -202,6 +202,7 @@ pub fn check_stream(bytes: &[u8]) -> Result<StreamMetrics, String> {
 		allow_fuzzy: true,
 		fuzzy_threshold: 0.95,
 		enforce_seen_lines,
+		max_columns: 0,
 		raw_input,
 	};
 	let mut session = Session::new(config, store);

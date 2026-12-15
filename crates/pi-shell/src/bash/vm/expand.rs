@@ -7,9 +7,9 @@
 //! command substitution, which parks the op. When a word can park
 //! ([`Word::parks`]), every leaf step (a parameter read, a side effect, an
 //! arithmetic evaluation, a substitution's output) is recorded as an
-//! [`Atom`]. After the substitution finishes, the op re-runs the expansion:
-//! recorded steps return their logged result instead of running again, so
-//! nothing happens twice and every value is the one the first pass saw.
+//! [`Atom`]. After the substitution finishes, the op replays the interrupted
+//! expansion (for simple Bash commands, from the unfinished word). Logged
+//! steps return the original value without repeating side effects.
 //!
 //! Pathname expansion (pollable `read_dir`) is a separate stage of `Exec`.
 
@@ -288,13 +288,13 @@ impl<'e, 'c> Expander<'e, 'c> {
 	// ---- atoms -------------------------------------------------------------
 
 	/// The next logged atom, when replaying.
-	fn replay(&mut self) -> Option<Atom> {
-		if !self.record || self.cursor >= self.log.len() {
+	fn replay(&mut self) -> Option<&Atom> {
+		if !self.record {
 			return None;
 		}
-		let a = self.log[self.cursor].clone();
+		let atom = self.log.get(self.cursor)?;
 		self.cursor += 1;
-		Some(a)
+		Some(atom)
 	}
 
 	/// Log the atom `a` makes when this expansion is recorded; otherwise
@@ -319,8 +319,8 @@ impl<'e, 'c> Expander<'e, 'c> {
 	fn read_atom(&mut self, f: impl FnOnce(&mut Self) -> X<Val>) -> X<Val> {
 		match self.replay() {
 			Some(Atom::Str(None)) => return Ok(Val::Unset),
-			Some(Atom::Str(Some(s))) => return Ok(Val::Str(s)),
-			Some(Atom::List(items)) => return Ok(Val::List { items, star: false }),
+			Some(Atom::Str(Some(s))) => return Ok(Val::Str(s.clone())),
+			Some(Atom::List(items)) => return Ok(Val::List { items: items.clone(), star: false }),
 			Some(_) | None => {},
 		}
 		let v = f(self)?;
@@ -552,7 +552,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 	pub fn arith_eval(&mut self, expanded: &[u8]) -> X<i64> {
 		if let Some(a) = self.replay() {
 			if let Atom::Str(Some(v)) = a {
-				return Ok(std::str::from_utf8(&v)
+				return Ok(std::str::from_utf8(v)
 					.ok()
 					.and_then(|v| v.parse().ok())
 					.unwrap_or(0));
@@ -959,7 +959,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			Part::Param(p) => self.param(unit, p, sink, inq || p.quoted, rhs)?,
 			Part::Comsub { entry, kind, quoted, text } => {
 				let out = self.comsub(unit, *entry, *kind, *text)?;
-				sink.value(&out, inq || *quoted);
+				sink.value(out, inq || *quoted);
 			},
 			Part::Arith { text, quoted } => {
 				let v = match self.arith(text) {
@@ -977,14 +977,14 @@ impl<'e, 'c> Expander<'e, 'c> {
 			Part::ProcSub { entry, output } => {
 				// Logged, so a replay after a command substitution parks does
 				// not start it twice.
-				let path = if let Some(Atom::Str(Some(p))) = self.replay() {
-					p
+				if let Some(Atom::Str(Some(path))) = self.replay() {
+					sink.lit(path, true);
 				} else {
-					let p = super::exec::start_procsub(self.k, self.vp, self.cx, unit, *entry, *output);
-					self.note(|| Atom::Str(Some(p.clone())));
-					p
-				};
-				sink.lit(&path, true);
+					let path =
+						super::exec::start_procsub(self.k, self.vp, self.cx, unit, *entry, *output);
+					sink.lit(&path, true);
+					self.note(|| Atom::Str(Some(path)));
+				}
 			},
 			Part::Compound(elems) => {
 				// Declaration builtins re-read `name=(…)` from this text
@@ -1019,23 +1019,20 @@ impl<'e, 'c> Expander<'e, 'c> {
 		entry: u32,
 		form: ComsubForm,
 		text: Option<u32>,
-	) -> X<BString> {
+	) -> X<&[u8]> {
 		// A word compiled as unable to park (no replay log) can still meet
 		// a command substitution in run-time text (a nameref's subscript,
 		// `declare -n r='a[$(cmd)]'`). The executor logs every finished
 		// substitution and nothing else is logged, so the outputs come back
 		// in order; the expansion before it runs again.
-		let atom = if self.record {
-			self.replay()
-		} else {
-			let atom = self.log.get(self.cursor).cloned();
-			self.cursor += usize::from(atom.is_some());
-			atom
-		};
+		// The sink consumes the bytes before expansion continues. Borrow
+		// the capture even when another park may need the same atom again.
+		let atom = self.log.get(self.cursor);
+		self.cursor += usize::from(atom.is_some());
 		match atom {
 			Some(Atom::Sub { out, status }) => {
-				self.sub_status = Some(status);
-				self.vp.status = status;
+				self.sub_status = Some(*status);
+				self.vp.status = *status;
 				Ok(out)
 			},
 			_ => Err(Stop::Sub { unit: Arc::clone(unit), entry, form, text }),
@@ -3439,7 +3436,7 @@ fn spare(pool: &mut Vec<BString>) -> Vec<u8> {
 
 /// The text of a [`Word::fixed`] word (quotes removed), borrowed from the
 /// IR when it has one part.
-fn fixed_text(w: &Word) -> Cow<'_, [u8]> {
+pub(super) fn fixed_text(w: &Word) -> Cow<'_, [u8]> {
 	match w.parts.as_slice() {
 		[Part::Lit(b) | Part::Quoted(b)] => Cow::Borrowed(b.as_slice()),
 		parts => {

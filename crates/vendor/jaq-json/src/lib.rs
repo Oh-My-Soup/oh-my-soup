@@ -3,6 +3,41 @@
 //! This crate provides a few macros for formatting / writing;
 //! this is done in order to function with both
 //! [`core::fmt::Write`] and [`std::io::Write`].
+//!
+//! # Run a filter over JSON
+//!
+//! This filter only uses built-in syntax, so the loader needs no named
+//! definitions. The full jq library also requires host-provided functions.
+//!
+//! ~~~
+//! use jaq_core::{data, unwrap_valr, Compiler, Ctx, Vars};
+//! use jaq_core::load::{Arena, File, Loader};
+//! use jaq_json::{read, Val};
+//!
+//! let input = r#"["Hello", "world"]"#;
+//! let input = read::parse_single(&input.as_bytes()).unwrap();
+//! let program = File { code: ".[] | .", path: () };
+//!
+//! let loader = Loader::new([]);
+//! let arena = Arena::default();
+//!
+//! // parse the filter
+//! let modules = loader.load(&arena, program).unwrap();
+//!
+//! // compile the filter
+//! let filter = Compiler::default()
+//!     .compile(modules)
+//!     .unwrap();
+//!
+//! // context for filter execution
+//! let ctx = Ctx::<data::JustLut<Val>>::new(&filter.lut, Vars::new([]));
+//! // iterator over the output values
+//! let mut out = filter.id.run((ctx, input)).map(unwrap_valr);
+//!
+//! assert_eq!(out.next(), Some(Ok(Val::from("Hello".to_owned()))));
+//! assert_eq!(out.next(), Some(Ok(Val::from("world".to_owned()))));
+//! assert_eq!(out.next(), None);
+//! ~~~
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

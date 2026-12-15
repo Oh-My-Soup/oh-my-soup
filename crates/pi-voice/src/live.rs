@@ -6,6 +6,7 @@
 //! [`LivePeerCore`].
 
 use std::{
+	collections::VecDeque,
 	sync::{
 		Arc, Weak,
 		atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -86,6 +87,51 @@ enum InputCommand {
 	Audio(Vec<f32>),
 	Muted(bool),
 	Close,
+}
+
+/// Keep the newest two seconds of admitted microphone audio. Removing a
+/// prefix advances the ring head, even when many ticks fire in a burst.
+struct InputPcm {
+	pending: VecDeque<f32>,
+	muted:   bool,
+}
+
+impl InputPcm {
+	fn new() -> Self {
+		Self { pending: VecDeque::with_capacity(MAX_QUEUED_INPUT_SAMPLES), muted: false }
+	}
+
+	fn set_muted(&mut self, muted: bool) {
+		self.muted = muted;
+		self.pending.clear();
+	}
+
+	fn push(&mut self, samples: &[f32]) {
+		if self.muted {
+			return;
+		}
+		let samples = &samples[samples.len().saturating_sub(MAX_QUEUED_INPUT_SAMPLES)..];
+		let overflow = (self.pending.len() + samples.len()).saturating_sub(MAX_QUEUED_INPUT_SAMPLES);
+		self.pending.drain(..overflow);
+		self.pending.extend(samples);
+	}
+
+	/// Encode contiguous frames in place. Only a wrap or a short, silence-
+	/// padded tail needs a temporary frame.
+	fn take_frame<T>(&mut self, encode: impl FnOnce(&[f32]) -> T) -> T {
+		let (first, second) = self.pending.as_slices();
+		let consumed = self.pending.len().min(INPUT_FRAME_SAMPLES);
+		let result = if let Some(frame) = first.get(..INPUT_FRAME_SAMPLES) {
+			encode(frame)
+		} else {
+			let mut frame = [0.0; INPUT_FRAME_SAMPLES];
+			frame[..first.len()].copy_from_slice(first);
+			frame[first.len()..consumed].copy_from_slice(&second[..consumed - first.len()]);
+			encode(&frame)
+		};
+		self.pending.drain(..consumed);
+		result
+	}
 }
 
 /// Host callbacks for peer lifecycle and media events. Every callback is
@@ -515,8 +561,7 @@ async fn run_input_audio(
 		return;
 	}
 
-	let mut muted = false;
-	let mut pending = Vec::with_capacity(INPUT_FRAME_SAMPLES * 2);
+	let mut input = InputPcm::new();
 	let mut encoded = [0u8; MAX_ENCODED_OPUS_BYTES];
 	let mut ticker = tokio::time::interval(INPUT_FRAME_DURATION);
 	ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
@@ -533,41 +578,14 @@ async fn run_input_audio(
 						if let Some(core) = core.upgrade() {
 							core.queued_samples.fetch_sub(samples.len(), Ordering::AcqRel);
 						}
-						if muted {
-							continue;
-						}
-						if samples.len() >= MAX_QUEUED_INPUT_SAMPLES {
-							pending.clear();
-							pending.extend_from_slice(&samples[samples.len() - MAX_QUEUED_INPUT_SAMPLES..]);
-							continue;
-						}
-						let overflow = pending
-							.len()
-							.saturating_add(samples.len())
-							.saturating_sub(MAX_QUEUED_INPUT_SAMPLES);
-						if overflow > 0 {
-							pending.drain(..overflow);
-						}
-						pending.extend_from_slice(&samples);
+						input.push(&samples);
 					},
-					InputCommand::Muted(next_muted) => {
-						muted = next_muted;
-						pending.clear();
-					},
+					InputCommand::Muted(muted) => input.set_muted(muted),
 					InputCommand::Close => break,
 				}
 			},
 			_ = ticker.tick() => {
-				let mut frame = [0.0f32; INPUT_FRAME_SAMPLES];
-				if !muted {
-					let consumed = pending.len().min(INPUT_FRAME_SAMPLES);
-					frame[..consumed].copy_from_slice(&pending[..consumed]);
-					if consumed > 0 {
-						pending.copy_within(consumed.., 0);
-						pending.truncate(pending.len() - consumed);
-					}
-				}
-				let encoded_len = match encoder.encode_float(&frame, &mut encoded) {
+				let encoded_len = match input.take_frame(|frame| encoder.encode_float(frame, &mut encoded)) {
 					Ok(encoded_len) => encoded_len,
 					Err(error) => {
 						if let Some(core) = core.upgrade() {
@@ -638,13 +656,16 @@ async fn receive_output_audio(
 				return;
 			},
 		};
-		let decoded = decoder.push(packet.header.sequence_number, &packet.payload, |samples| {
-			if !write_output(&playback_tx, samples, &core) {
-				return false;
-			}
-			level.observe(samples, &core);
-			true
-		});
+		let decoded = decoder.push(
+			packet.header.sequence_number,
+			&packet.payload,
+			|| {
+				playback_tx
+					.take_block(MAX_DECODED_OPUS_SAMPLES)
+					.unwrap_or_else(output_block)
+			},
+			|samples, len| write_output(&playback_tx, samples, len, &mut level, &core),
+		);
 		match decoded {
 			Ok(true) => {},
 			Ok(false) => return,
@@ -658,11 +679,14 @@ async fn receive_output_audio(
 	}
 }
 
+fn output_block() -> Arc<[f32]> {
+	std::iter::repeat_n(0.0, MAX_DECODED_OPUS_SAMPLES).collect()
+}
+
 /// Opus decode state for the remote track: conceals sequence gaps, drops
 /// late or duplicate packets, and emits PCM in playback order.
 struct OutputDecoder {
 	decoder:           Decoder,
-	decoded:           Box<[f32]>,
 	expected_sequence: Option<u16>,
 }
 
@@ -670,7 +694,6 @@ impl OutputDecoder {
 	fn new() -> Result<Self, opus::Error> {
 		Ok(Self {
 			decoder:           Decoder::new(OUTPUT_SAMPLE_RATE, Channels::Mono)?,
-			decoded:           vec![0.0; MAX_DECODED_OPUS_SAMPLES].into_boxed_slice(),
 			expected_sequence: None,
 		})
 	}
@@ -685,8 +708,18 @@ impl OutputDecoder {
 		&mut self,
 		sequence: u16,
 		payload: &[u8],
-		mut emit: impl FnMut(&[f32]) -> bool,
+		mut acquire: impl FnMut() -> Arc<[f32]>,
+		mut emit: impl FnMut(Arc<[f32]>, usize) -> bool,
 	) -> VoiceResult<bool> {
+		// Decode straight into the next playback block. PLC and FEC get
+		// exactly the lost frame's duration, not the block's full capacity.
+		let mut decode = |decoder: &mut Decoder, data: &[u8], size: usize, fec: bool| {
+			let mut block = acquire();
+			let output = Arc::get_mut(&mut block).expect("unique playback block");
+			decoder
+				.decode_float(data, &mut output[..size], fec)
+				.map(|len| emit(block, len))
+		};
 		if let Some(expected) = self.expected_sequence {
 			let gap = sequence.wrapping_sub(expected);
 			if gap >= u16::MAX / 2 {
@@ -702,36 +735,29 @@ impl OutputDecoder {
 					.filter(|&samples| samples > 0 && samples <= MAX_DECODED_OPUS_SAMPLES)
 					.unwrap_or(OUTPUT_FRAME_SAMPLES);
 				for _ in 1..gap.min(5) {
-					if let Ok(samples) =
-						self
-							.decoder
-							.decode_float(&[], &mut self.decoded[..frame], false)
-						&& !emit(&self.decoded[..samples])
-					{
+					if matches!(decode(&mut self.decoder, &[], frame, false), Ok(false)) {
 						return Ok(false);
 					}
 				}
-				if let Ok(samples) =
-					self
-						.decoder
-						.decode_float(payload, &mut self.decoded[..frame], true)
-					&& !emit(&self.decoded[..samples])
-				{
+				if matches!(decode(&mut self.decoder, payload, frame, true), Ok(false)) {
 					return Ok(false);
 				}
 			}
 		}
 		self.expected_sequence = Some(sequence.wrapping_add(1));
-		let samples = self
-			.decoder
-			.decode_float(payload, &mut self.decoded, false)
-			.map_err(|error| format!("Failed to decode live speaker audio: {error}"))?;
-		Ok(emit(&self.decoded[..samples]))
+		decode(&mut self.decoder, payload, MAX_DECODED_OPUS_SAMPLES, false)
+			.map_err(|error| format!("Failed to decode live speaker audio: {error}"))
 	}
 }
 
-fn write_output(playback_tx: &PlaybackWriter, samples: &[f32], core: &Weak<LivePeerCore>) -> bool {
-	match playback_tx.write(samples) {
+fn write_output(
+	playback_tx: &PlaybackWriter,
+	samples: Arc<[f32]>,
+	len: usize,
+	level: &mut OutputLevel,
+	core: &Weak<LivePeerCore>,
+) -> bool {
+	match playback_tx.write_block(len, || samples, |accepted| level.observe(accepted, core)) {
 		Ok(()) => true,
 		Err(error) => {
 			if let Some(core) = core.upgrade()
@@ -776,6 +802,37 @@ impl OutputLevel {
 mod tests {
 	use super::*;
 
+	#[test]
+	fn microphone_burst_evicts_oldest_and_drains_wrapped_frames_in_order() {
+		let mut input = InputPcm::new();
+		let extra = INPUT_FRAME_SAMPLES - 3;
+		let samples: Vec<_> = (0..MAX_QUEUED_INPUT_SAMPLES + extra)
+			.map(|i| i as f32)
+			.collect();
+		input.push(&samples[..MAX_QUEUED_INPUT_SAMPLES]);
+		input.push(&samples[MAX_QUEUED_INPUT_SAMPLES..]);
+		for expected in samples[extra..].chunks_exact(INPUT_FRAME_SAMPLES) {
+			input.take_frame(|frame| assert_eq!(frame, expected));
+		}
+		input.take_frame(|frame| assert_eq!(frame, &[0.0; INPUT_FRAME_SAMPLES]));
+	}
+
+	#[test]
+	fn microphone_mute_discards_partial_audio_and_pads_new_frames_with_silence() {
+		let mut input = InputPcm::new();
+		input.push(&[1.0, 2.0]);
+		input.set_muted(true);
+		input.push(&[3.0]);
+		input.take_frame(|frame| assert_eq!(frame, &[0.0; INPUT_FRAME_SAMPLES]));
+		input.set_muted(false);
+		input.push(&[-0.0, 0.25]);
+		input.take_frame(|frame| {
+			assert_eq!(frame[0].to_bits(), (-0.0_f32).to_bits());
+			assert_eq!(frame[1], 0.25);
+			assert_eq!(&frame[2..], &[0.0; INPUT_FRAME_SAMPLES - 2]);
+		});
+	}
+
 	/// Regression guard for #17114: each lost 20 ms frame must be concealed
 	/// with 20 ms of audio, not the whole 120 ms decode buffer.
 	#[test]
@@ -799,8 +856,8 @@ mod tests {
 				if lost.contains(&sequence) {
 					continue;
 				}
-				let decoded = decoder.push(sequence, &packet[..length], |samples| {
-					played += samples.len();
+				let decoded = decoder.push(sequence, &packet[..length], output_block, |_, len| {
+					played += len;
 					true
 				});
 				assert_eq!(decoded, Ok(true));
