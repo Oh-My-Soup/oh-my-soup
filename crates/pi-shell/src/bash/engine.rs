@@ -2,6 +2,7 @@
 
 use std::{
 	collections::{HashMap, VecDeque},
+	hash::RandomState,
 	sync::Arc,
 };
 
@@ -68,7 +69,7 @@ pub struct Engine {
 	cfg:          EngineConfig,
 	units:        Mutex<UnitCache>,
 	/// Units of text parsed at run time (here-document bodies, arithmetic).
-	texts:        Mutex<HashMap<(TextKind, ModeId, BString), Arc<Unit>>>,
+	texts:        Mutex<hashbrown::HashMap<TextKey<BString>, Arc<Unit>, RandomState>>,
 	/// Compiled arithmetic expressions by text (bounded; see
 	/// [`ArithCache::get`]).
 	arith:        ArithCache,
@@ -89,13 +90,27 @@ struct UnitCache {
 	bytes: usize,
 }
 
+/// `BString` hashes as its byte slice, so both forms share the same hash.
+#[derive(PartialEq, Eq, Hash)]
+struct TextKey<T> {
+	kind: TextKind,
+	mode: ModeId,
+	text: T,
+}
+
+impl hashbrown::Equivalent<TextKey<BString>> for TextKey<&[u8]> {
+	fn equivalent(&self, key: &TextKey<BString>) -> bool {
+		self.kind == key.kind && self.mode == key.mode && self.text == key.text.as_slice()
+	}
+}
+
 impl Engine {
 	/// New engine with `cfg`.
 	pub fn new(cfg: EngineConfig) -> Arc<Self> {
 		Arc::new(Self {
 			cfg,
 			units: Mutex::new(UnitCache::default()),
-			texts: Mutex::new(HashMap::new()),
+			texts: Mutex::default(),
 			arith: ArithCache::default(),
 			patterns: PatternCache::default(),
 			zsh_patterns: ZshPatternCache::default(),
@@ -230,8 +245,9 @@ impl Engine {
 		mode: ModeId,
 		observed: bool,
 	) -> Result<Arc<Unit>, TextError> {
-		let key = (kind, mode, BString::from(text));
-		if let Some(u) = self.texts.lock().get(&key) {
+		let key = TextKey { kind, mode, text };
+		let cached = self.texts.lock().get(&key).cloned();
+		if let Some(u) = cached {
 			if observed && u.trace_syntax.get().is_none() {
 				let syntax = match kind {
 					TextKind::Arith | TextKind::HereDoc => {
@@ -250,13 +266,13 @@ impl Engine {
 								.with_context(u.mode, u.features)
 							})
 					},
-					TextKind::Compound => crate::bash::trace::syntax::UnitSyntax::restore(u),
+					TextKind::Compound => crate::bash::trace::syntax::UnitSyntax::restore(&u),
 				};
 				if let Some(syntax) = syntax {
 					let _ = u.trace_syntax.set(Arc::new(syntax));
 				}
 			}
-			return Ok(Arc::clone(u));
+			return Ok(u);
 		}
 		let unsupported = |what: &str| TextError {
 			line: 1,
@@ -317,6 +333,7 @@ impl Engine {
 			},
 		};
 		let unit = Arc::new(unit);
+		let key = TextKey { kind, mode, text: BString::from(text) };
 		let mut texts = self.texts.lock();
 		if texts.len() > 4096 {
 			texts.clear();
@@ -328,5 +345,28 @@ impl Engine {
 	/// A cached unit.
 	pub(crate) fn cached(&self, id: &UnitId) -> Option<Arc<Unit>> {
 		self.units.lock().map.get(id).cloned()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::bash::trace::syntax::RootKind;
+
+	#[test]
+	fn observing_runtime_text_restores_only_the_matching_syntax() {
+		let engine = Engine::new(EngineConfig::default());
+		let unit =
+			|text: &[u8], kind, mode, observed| engine.text_unit(text, kind, mode, observed).unwrap();
+		let body = unit(b"$a", TextKind::HereDoc, ModeId::Bash, false);
+		let sh = unit(b"$a", TextKind::HereDoc, ModeId::Sh, true);
+		assert_eq!(sh.mode, ModeId::Sh);
+		let compound = unit(b"$a", TextKind::Compound, ModeId::Bash, true);
+		assert_eq!(compound.trace_syntax.get().unwrap().tree.kind, RootKind::List);
+		unit(b"$b", TextKind::HereDoc, ModeId::Bash, true);
+		assert!(body.trace_syntax.get().is_none());
+
+		unit(b"$a", TextKind::HereDoc, ModeId::Bash, true);
+		assert_eq!(body.trace_syntax.get().unwrap().tree.kind, RootKind::Word);
 	}
 }

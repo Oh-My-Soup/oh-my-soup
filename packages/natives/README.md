@@ -57,6 +57,28 @@ without applying alpha twice. Fully transparent pixels remain transparent;
 unscaled images retain their existing blending path. Re-encode when the terminal
 background RGB changes.
 
+### Word prediction
+
+`spelling.autocomplete: smollm` enables local SmolLM2 completions alongside the
+CPU n-gram predictor. `auto` still selects n-gram alone. Run
+`oms tiny-models download smollm` to prefetch the checkpoint.
+
+The Rust decoder tries Vulkan on Windows and Linux and Metal on macOS, then
+uses CPU if the device is unavailable. Set `PI_SMOLLM_DEVICE=cpu`, `vulkan`
+or `metal` before starting the prediction worker to force a backend. Explicit
+Vulkan selection reports initialization failures instead of switching to CPU.
+The 135M model needs about 522 MiB of Vulkan buffers, including a 360 MiB
+storage buffer for its full context. No Slang SDK is needed at runtime.
+
+After editing the Slang kernels, regenerate the embedded module from the repo
+root with `slangc` (2026.22.1) and run the hardware parity tests:
+
+```bash
+dir=crates/pi-predict/src/smollm/vulkan
+slangc "$dir/decoder.slang" -target spirv -profile spirv_1_3 -fvk-use-entrypoint-name -O3 -o "$dir/decoder.spv"
+PI_SMOLLM_DEVICE=vulkan bun run test:rs -- -p pi-predict -E 'test(smollm::vulkan_tests)'
+```
+
 ### PTY dimensions
 
 `normalizePtyDimensions(cols, rows)` returns `{ cols, rows }` with fractional

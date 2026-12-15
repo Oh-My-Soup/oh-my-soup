@@ -128,6 +128,16 @@ fn continue_in_the_last_iteration_leaves_the_loop_status_zero() {
 }
 
 #[test]
+fn always_runs_once_before_continue_and_break_reach_the_outer_loop() {
+	let (out, err, st) = zsh(
+		"for x in 1 2 3; do for y in a b; do { if [[ $x = 1 ]]; then continue 2; else break 2; fi; \
+		 } always { echo cleanup $x $y; }; echo inner; done; echo outer; done; echo done",
+	);
+	assert_eq!(out, "cleanup 1 a\ncleanup 2 a\ndone\n");
+	assert_eq!((err.as_str(), st), ("", 0));
+}
+
+#[test]
 fn misc_glob_assign_makes_a_scalar_or_an_array() {
 	let (out, err, st) = zsh(
 		"setopt globassign; foo=/tmp/pz/*.zsh; print -l $foo; typeset -p foo; integer i n x; float \

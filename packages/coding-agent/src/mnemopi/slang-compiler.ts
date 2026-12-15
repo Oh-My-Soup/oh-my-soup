@@ -6,11 +6,19 @@ import { type Kernel, kernels } from "./slang-plan";
 const targets = { ptx: 18, spirv: 6, wgsl: 28, dxil: 10 } as const;
 const SLANG_SOURCE_LANGUAGE_SLANG = 1;
 
+export function compileSlang(library: string, source: string, target: keyof typeof targets): Record<Kernel, Uint8Array>;
+export function compileSlang<K extends string>(
+	library: string,
+	source: string,
+	target: keyof typeof targets,
+	entryPoints: readonly K[],
+): Record<K, Uint8Array>;
 export function compileSlang(
 	library: string,
 	source: string,
 	target: keyof typeof targets,
-): Record<Kernel, Uint8Array> {
+	entryPoints: readonly string[] = kernels,
+): Record<string, Uint8Array> {
 	using dxc = target === "dxil" ? new DisposableStack() : undefined;
 	if (dxc) preloadDxc(dxc, library);
 	const compiler = dlopen(library, {
@@ -57,9 +65,9 @@ export function compileSlang(
 		if (status < 0) throw failure(`compilation failed (${status})`);
 
 		// Slang enumerates shader entry points in source order and owns their bytes until request destruction.
-		const code = {} as Record<Kernel, Uint8Array>;
+		const code: Record<string, Uint8Array> = Object.create(null);
 		const size = new BigUint64Array(1);
-		for (const [index, kernel] of kernels.entries()) {
+		for (const [index, kernel] of entryPoints.entries()) {
 			const pointer = api.spGetEntryPointCode(request, index, size);
 			const length = Number(size[0]);
 			if (!pointer || !length) throw failure(`no code for ${kernel}`);

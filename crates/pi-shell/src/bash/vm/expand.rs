@@ -1054,35 +1054,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 	) -> X<()> {
 		match &p.op {
 			OpIr::Length => {
-				if let Some(n) = self.with_scalar(p, |s| s.chars().count())? {
-					sink.value(n.format_into(&mut NumBuffer::new()).as_bytes(), quoted);
-					return Ok(());
-				}
-				// bash `array_length_reference`: with `set -u`, `${#a[i]}` and
-				// `${#a[@]}` need `a` to be a set array (`a: unbound variable`
-				// for `[@]`, `a[i]: …` otherwise, even for a set scalar); an
-				// unset element of a set array has length 0.
-				if let (ParamRef::Var(name), Some(index), false) = (&p.param, &p.index, p.indirect)
-					&& !is_dynamic(name)
-					&& self.nounset()?
-					&& state::lookup(&self.k.root, self.cx.store, self.vp, name)?
-						.is_none_or(|v| matches!(v.value, VarValue::Str(_)))
-				{
-					let name = match index {
-						SubIr::At | SubIr::Star => name.clone(),
-						SubIr::Expr(_) => Self::unbound_name(unit, p, false),
-					};
-					return Err(Stop::Fatal(Diag::Unbound { name }));
-				}
-				let n = match self.value(unit, p)? {
-					Val::Unset if matches!(p.index, Some(SubIr::Expr(_))) => 0,
-					Val::Unset => {
-						self.check_unset(unit, p)?;
-						0
-					},
-					Val::Str(s) => s.chars().count(),
-					Val::List { items, .. } => items.len(),
-				};
+				let n = self.param_length(unit, p)?;
 				sink.value(n.format_into(&mut NumBuffer::new()).as_bytes(), quoted);
 			},
 			OpIr::Indirect
@@ -1658,6 +1630,48 @@ impl<'e, 'c> Expander<'e, 'c> {
 		}
 		let n = self.arith(sub)?;
 		Ok(BString::from(n.format_into(&mut NumBuffer::new())))
+	}
+
+	fn param_length(&mut self, unit: &Arc<Unit>, p: &ParamIr) -> X<usize> {
+		if let Some(n) = self.with_scalar(p, |s| s.chars().count())? {
+			return Ok(n);
+		}
+		if let (ParamRef::Var(name), Some(index), false) = (&p.param, &p.index, p.indirect)
+			&& !is_dynamic(name)
+		{
+			// Recorded reads must still consume or log the original value atom.
+			let count = !self.record && matches!(index, SubIr::At | SubIr::Star);
+			let nounset = self.nounset()?;
+			if count || nounset {
+				let var = state::lookup(&self.k.root, self.cx.store, self.vp, name)?;
+				// bash `array_length_reference`: `set -u` requires a set array,
+				// even for a set scalar. A missing element of a set array is fine.
+				if nounset && var.is_none_or(|v| matches!(v.value, VarValue::Str(_))) {
+					let name = match index {
+						SubIr::At | SubIr::Star => name.clone(),
+						SubIr::Expr(_) => Self::unbound_name(unit, p, false),
+					};
+					return Err(Stop::Fatal(Diag::Unbound { name }));
+				}
+				// A failed lookup may be a circular nameref that needs a warning.
+				if count && let Some(var) = var {
+					return Ok(match &var.value {
+						VarValue::Indexed(items) => items.len(),
+						VarValue::Assoc(items) => items.len(),
+						VarValue::Str(_) => 1,
+					});
+				}
+			}
+		}
+		Ok(match self.value(unit, p)? {
+			Val::Unset if matches!(p.index, Some(SubIr::Expr(_))) => 0,
+			Val::Unset => {
+				self.check_unset(unit, p)?;
+				0
+			},
+			Val::Str(s) => s.chars().count(),
+			Val::List { items, .. } => items.len(),
+		})
 	}
 
 	/// A parameter's value (one atom).

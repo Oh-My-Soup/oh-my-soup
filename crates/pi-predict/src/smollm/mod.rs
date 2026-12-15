@@ -19,13 +19,13 @@
 //!   append-mostly by construction), and every search node is scored once per
 //!   word.
 //!
-//! Decoders: [`metal`] (candle, macOS) and the portable [`cpu`] one, both
-//! with 8-bit block weights and f32 activations. [`config::LlamaWeights`]
-//! reads them from llama.cpp's `Q8_0` GGUF export ([`gguf`]; q/k rows put
-//! back in the checkpoint's rotate-half order), which
-//! `packages/coding-agent/src/predict/smollm-weights.ts` downloads; both
-//! decoders run those blocks as stored. macOS uses Metal when a GPU is
-//! available; `PI_SMOLLM_DEVICE=cpu|metal` overrides the choice.
+//! Decoders use 8-bit block weights and f32 activations.
+//! [`config::LlamaWeights`] reads llama.cpp's `Q8_0` GGUF export ([`gguf`]; q/k
+//! rows put back in the checkpoint's rotate-half order), which
+//! `packages/coding-agent/src/predict/smollm-weights.ts` downloads.
+//! By default, prefer Metal on macOS and Vulkan on Windows and Linux,
+//! falling back to the portable [`cpu`] decoder when unavailable.
+//! `PI_SMOLLM_DEVICE=cpu|metal|vulkan` requires the selected backend.
 //!
 //! # Parity (research harness, `test-small`, KSR % at quiet / balanced / parity)
 //! A simulated typist replays 600 held-out history.db prompts through N-API;
@@ -55,6 +55,10 @@ mod metal;
 mod search;
 mod session;
 mod tokenizer;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod vulkan;
+#[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
+mod vulkan_tests;
 
 use std::{
 	collections::{HashSet, VecDeque},
@@ -120,9 +124,14 @@ pub fn open(config: &Config) -> anyhow::Result<Box<dyn Predictor>> {
 	Ok(Box::new(SmolLm::open(model_dir, &config.state_dir, config.show_threshold, decoder, bos)?))
 }
 
-/// Load the weights onto Metal when available (macOS), else the CPU.
+/// Prefer the platform GPU unless a specific decoder was requested.
 fn load_decoder(weights: LlamaWeights<std::fs::File>) -> anyhow::Result<Box<dyn Decoder>> {
 	let requested = std::env::var("PI_SMOLLM_DEVICE").ok();
+	#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+	anyhow::ensure!(
+		requested.as_deref() != Some("vulkan"),
+		"PI_SMOLLM_DEVICE=vulkan needs Windows or Linux with a Vulkan device"
+	);
 	#[cfg(target_os = "macos")]
 	if requested.as_deref() != Some("cpu") {
 		match candle_core::Device::new_metal(0) {
@@ -137,6 +146,19 @@ fn load_decoder(weights: LlamaWeights<std::fs::File>) -> anyhow::Result<Box<dyn 
 		requested.as_deref() != Some("metal"),
 		"PI_SMOLLM_DEVICE=metal needs macOS with a Metal GPU"
 	);
+	#[cfg(any(target_os = "windows", target_os = "linux"))]
+	let mut weights = weights;
+	#[cfg(any(target_os = "windows", target_os = "linux"))]
+	if requested.as_deref() != Some("cpu") {
+		match vulkan::VulkanLlama::load(&mut weights) {
+			Ok(model) => return Ok(Box::new(model)),
+			Err(error) if requested.as_deref() == Some("vulkan") => {
+				return Err(error.context("PI_SMOLLM_DEVICE=vulkan"));
+			},
+			// GGUF reads seek to each tensor, so CPU loading can reuse the reader.
+			Err(_) => {},
+		}
+	}
 	Ok(Box::new(CpuLlama::load(weights)?))
 }
 

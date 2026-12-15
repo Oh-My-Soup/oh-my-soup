@@ -91,6 +91,7 @@ const offlineSpec = registry.getSttModelSpec("parakeet-tdt-0.6b-v3")!;
 let nextKey = 0;
 let key: registry.SttModelKey;
 let offlineKey: registry.SttModelKey;
+let previousSttDevice: string | undefined;
 const presentFile = await fs.stat(import.meta.path);
 
 function harness() {
@@ -139,6 +140,8 @@ const nextTurn = () => {
 };
 
 beforeEach(() => {
+	previousSttDevice = process.env.PI_STT_DEVICE;
+	process.env.PI_STT_DEVICE = "cpu";
 	// Isolate the worker's intentionally warm model cache without adding a
 	// production-only cache reset or dependency-injection API.
 	key = `online-worker-test-${++nextKey}` as registry.SttModelKey;
@@ -154,7 +157,11 @@ beforeEach(() => {
 	OnlineRecognizer.instances.length = 0;
 });
 
-afterEach(() => mock.restore());
+afterEach(() => {
+	if (previousSttDevice === undefined) delete process.env.PI_STT_DEVICE;
+	else process.env.PI_STT_DEVICE = previousSttDevice;
+	mock.restore();
+});
 
 describe("native online STT worker", () => {
 	it("emits changing words before Stop and feeds each chunk only once", async () => {

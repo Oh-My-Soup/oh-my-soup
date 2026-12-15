@@ -18,14 +18,15 @@ import * as path from "node:path";
 import { $ } from "bun";
 import { detectHostAvx2Support, resolveLocalHostAddon } from "../../../scripts/host-detect";
 import { stampNativeVersion } from "../../../scripts/stamp-native-version";
-import { windowsCmakePath } from "../../utils/src/build/windows";
+import { windowsBuildEnv } from "../../utils/src/build/windows";
 import { generateEnumExports } from "./gen-enums";
+
+const isWindows = process.platform === "win32";
+const env = isWindows ? await windowsBuildEnv() : { ...process.env };
 
 // pcre2-sys prefers a system libpcre2 when pkg-config finds one. Keep the
 // static build so the local addon never retains host Homebrew paths.
-process.env.PCRE2_SYS_STATIC ??= "1";
-
-if (process.platform === "win32") process.env.PATH = await windowsCmakePath();
+env.PCRE2_SYS_STATIC ??= "1";
 
 const repoRoot = path.join(import.meta.dir, "../../..");
 const rustDir = path.join(repoRoot, "crates/pi-natives");
@@ -44,21 +45,11 @@ const variantSuffix = effectiveVariant ? `-${effectiveVariant}` : "";
 // instead of inheriting the host CPU when RUSTFLAGS is unset. Non-x64 builds keep
 // the target's default CPU features: `-C target-cpu=native` would bake the build
 // host's CPU features into the addon and trips ring 0.17's aarch64-apple
-// const assertion (CAPS_STATIC == MIN_STATIC_FEATURES). Shipping Windows addons
-// also link the MSVC CRT statically so clean systems need no VC++ Redistributable.
-if (!Bun.env.RUSTFLAGS) {
-	const rustFlags: string[] = [];
-	if (process.platform === "win32") {
-		rustFlags.push("-C", "target-feature=+crt-static");
-	}
-	if (effectiveVariant === "modern") {
-		rustFlags.push("-C", "target-cpu=x86-64-v3");
-	} else if (effectiveVariant === "baseline") {
-		rustFlags.push("-C", "target-cpu=x86-64-v2");
-	}
-	if (rustFlags.length > 0) {
-		Bun.env.RUSTFLAGS = rustFlags.join(" ");
-	}
+// const assertion. Preserve the Windows static CRT default alongside the ISA.
+const useDefaultFlags = isWindows ? process.env.RUSTFLAGS === undefined : !env.RUSTFLAGS;
+if (effectiveVariant && useDefaultFlags) {
+	const cpu = effectiveVariant === "modern" ? "x86-64-v3" : "x86-64-v2";
+	env.RUSTFLAGS = [env.RUSTFLAGS, `-C target-cpu=${cpu}`].filter(Boolean).join(" ");
 }
 
 async function cleanupStaleTemps(dir: string): Promise<void> {
@@ -90,7 +81,6 @@ async function installBinary(src: string, dest: string): Promise<void> {
 		} catch (unlinkErr) {
 			if ((unlinkErr as NodeJS.ErrnoException).code !== "ENOENT") {
 				await fs.unlink(tempPath).catch(() => {});
-				const isWindows = process.platform === "win32";
 				throw new Error(
 					`Cannot replace ${path.basename(dest)}${isWindows ? " (file may be in use - close any running processes)" : ""}: ${(unlinkErr as Error).message}`,
 				);
@@ -185,6 +175,10 @@ const napiBin = path.join(path.dirname(napiManifestPath), napiBinEntry);
 // Profiles live in the root Cargo.toml; `local` trades size for iteration
 // speed, `ci` strips and drops incremental state.
 const cargoProfile = Bun.env.OMS_NATIVE_CARGO_PROFILE?.trim() || "local";
+// Cargo disables incremental compilation whenever CI is present, even CI=false in a local agent shell.
+if (cargoProfile === "local" && env.CI !== undefined && env.GITHUB_ACTIONS !== "true") {
+	env.CARGO_INCREMENTAL ??= "1";
+}
 
 const napiArgs = [
 	"build",
@@ -227,7 +221,7 @@ try {
 	// The package declares Bun as its build runtime. Invoke napi's JavaScript
 	// entry through this Bun process instead of its `#!/usr/bin/env node` shim so
 	// an old host Node installation cannot make an otherwise supported Bun build fail.
-	const buildResult = await $`${process.execPath} ${napiBin} ${napiArgs}`.nothrow();
+	const buildResult = await $`${process.execPath} ${napiBin} ${napiArgs}`.env(env).nothrow();
 	if (buildResult.exitCode !== 0) {
 		const stdout = buildResult.stdout?.toString("utf-8") ?? "";
 		const stderr = buildResult.stderr?.toString("utf-8") ?? "";

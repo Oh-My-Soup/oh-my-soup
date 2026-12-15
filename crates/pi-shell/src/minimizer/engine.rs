@@ -90,10 +90,24 @@ pub fn apply(
 	exit_code: i32,
 	config: &MinimizerConfig,
 ) -> MinimizerOutput {
+	match apply_without_original(command, captured, exit_code, config) {
+		Ok(output) => output.with_original(captured),
+		Err(label) => MinimizerOutput::passthrough(captured).labeled(label),
+	}
+}
+
+/// Shell captures already own the original. On bypass return just the reason
+/// label so only callers needing an owned passthrough have to copy the text.
+pub(crate) fn apply_without_original(
+	command: &str,
+	captured: &str,
+	exit_code: i32,
+	config: &MinimizerConfig,
+) -> Result<MinimizerOutput, &'static str> {
 	let input_bytes = captured.len();
 
 	if input_bytes > config.max_capture_bytes as usize {
-		return MinimizerOutput::passthrough(captured).labeled("too-large");
+		return Err("too-large");
 	}
 
 	// Structural guard: this whole-buffer path only handles single simple
@@ -103,60 +117,18 @@ pub fn apply(
 	// combined output is a correctness bug.
 	match plan::analyze(command) {
 		plan::CommandPlan::Single { .. } => {},
-		plan::CommandPlan::Chain { segments } => {
-			return apply_chain(command, &segments, captured, exit_code, config);
-		},
-		plan::CommandPlan::Piped => {
-			return MinimizerOutput::passthrough(captured).labeled("piped");
-		},
-		plan::CommandPlan::Compound => {
-			return MinimizerOutput::passthrough(captured).labeled("compound");
-		},
-		plan::CommandPlan::Unsupported => {
-			return MinimizerOutput::passthrough(captured).labeled("parse-error");
-		},
+		// A whole chain has no segment boundaries: e.g. two git status
+		// captures could be merged into a fabricated single repo status.
+		plan::CommandPlan::Chain { .. } | plan::CommandPlan::Compound => return Err("compound"),
+		plan::CommandPlan::Piped => return Err("piped"),
+		plan::CommandPlan::Unsupported => return Err("parse-error"),
 	}
 
 	let Some(identity) = detect::detect(command) else {
 		record_unknown_command(command);
-		return MinimizerOutput::passthrough(captured).labeled("unknown");
+		return Err("unknown");
 	};
 	apply_identity(&identity, command, captured, exit_code, config)
-}
-
-/// Apply the whole-buffer dispatch path for a `Chain { segments }` plan.
-///
-/// The FFI whole-buffer entry point sees the entire chain's captured stdout
-/// (interleaved across segments) — it cannot split it back into per-segment
-/// slices. That makes the whole-buffer path fundamentally unable to minimize a
-/// chain safely: every git renderer that condenses output (`condense_status`,
-/// `compact_diff_output`, `condense_stash`, …) parses the buffer and rebuilds a
-/// single synthetic result, so feeding it two segments' interleaved captures
-/// produces output that never existed for any one command.
-///
-/// Concretely, `git -C a status && git -C b status` would let `condense_status`
-/// overwrite `summary.branch` with the *last* repo and sum both repos'
-/// clean/dirty counts into one fabricated status. The same multi-capture merge
-/// corrupts same-subcommand `diff`/`stash`/`log`/… chains: none of these
-/// renderers is associative over concatenated captures, and the whole-buffer
-/// path has no way to attribute lines back to their originating segment.
-///
-/// Per-segment minimization (where each segment is captured in isolation and is
-/// safe to route through its own filter) is handled separately by the segmented
-/// chain runner. The whole-buffer path therefore stays opaque for every chain:
-/// it preserves the captured bytes verbatim and labels the result `compound`.
-///
-/// Kill-switch parity (M2): `legacy_filters_active` also returns the opaque
-/// passthrough so callers can rollback without recompile.
-fn apply_chain(
-	command: &str,
-	segments: &[plan::ChainSegment],
-	captured: &str,
-	_exit_code: i32,
-	_config: &MinimizerConfig,
-) -> MinimizerOutput {
-	let _ = (command, segments);
-	MinimizerOutput::passthrough(captured).labeled("compound")
 }
 
 fn identity_has_filter(identity: &detect::CommandIdentity, config: &MinimizerConfig) -> bool {
@@ -306,24 +278,22 @@ fn apply_identity(
 	captured: &str,
 	exit_code: i32,
 	config: &MinimizerConfig,
-) -> MinimizerOutput {
+) -> Result<MinimizerOutput, &'static str> {
 	if !config.is_program_enabled(&identity.program) {
-		return MinimizerOutput::passthrough(captured).labeled("disabled");
+		return Err("disabled");
 	}
 
 	let subcommand = identity.subcommand.as_deref();
 
 	if filters::supports(&identity.program, subcommand) {
 		if is_below_minimize_threshold(captured) {
-			return MinimizerOutput::passthrough(captured).labeled("too-short");
+			return Err("too-short");
 		}
 		let ctx = MinimizerCtx { program: &identity.program, subcommand, command, config };
 		let Ok(rust_output) =
 			catch_unwind(AssertUnwindSafe(|| filters::filter(&ctx, captured, exit_code)))
 		else {
-			return MinimizerOutput::passthrough(captured)
-				.labeled(program_label(&identity.program))
-				.with_original(captured);
+			return Err(program_label(&identity.program));
 		};
 		let label = program_label(&identity.program);
 		let overlaid = apply_pipeline_overlay(
@@ -334,30 +304,29 @@ fn apply_identity(
 			rust_output,
 			label,
 		);
-		return ensure_success_visible(overlaid, exit_code).with_original(captured);
+		return Ok(ensure_success_visible(overlaid, exit_code));
 	}
 
 	if let Some(pipeline) = resolve_pipeline(config, &identity.program, subcommand) {
 		if pipeline.skipped_by_exit(exit_code) {
-			return MinimizerOutput::passthrough(captured).labeled("exit-skip");
+			return Err("exit-skip");
 		}
 		if is_below_minimize_threshold(captured) || pipeline.skipped_by_size(captured.len()) {
-			return MinimizerOutput::passthrough(captured).labeled("too-short");
+			return Err("too-short");
 		}
-		let text = catch_unwind(AssertUnwindSafe(|| pipeline.apply(captured).into_owned()))
-			.unwrap_or_else(|_| captured.to_string());
+		let text = catch_unwind(AssertUnwindSafe(|| pipeline.apply(captured)))
+			.map_err(|_| "pipeline-noop")?;
 		if text == captured {
-			return MinimizerOutput::passthrough(captured).labeled("pipeline-noop");
+			return Err("pipeline-noop");
 		}
-		return ensure_success_visible(
-			MinimizerOutput::transformed(text, captured.len()).labeled("pipeline"),
+		return Ok(ensure_success_visible(
+			MinimizerOutput::transformed(text.into_owned(), captured.len()).labeled("pipeline"),
 			exit_code,
-		)
-		.with_original(captured);
+		));
 	}
 
 	record_unknown_command(command);
-	MinimizerOutput::passthrough(captured).labeled("unsupported")
+	Err("unsupported")
 }
 
 fn ensure_success_visible(output: MinimizerOutput, exit_code: i32) -> MinimizerOutput {
@@ -459,14 +428,15 @@ fn apply_pipeline_overlay(
 	if pipeline.skipped_by_exit(exit_code) || pipeline.skipped_by_size(inner.input_bytes) {
 		return inner.labeled(primary_label);
 	}
-	let text = catch_unwind(AssertUnwindSafe(|| pipeline.apply(&inner.text).into_owned()))
-		.unwrap_or_else(|_| inner.text.clone());
+	let Ok(text) = catch_unwind(AssertUnwindSafe(|| pipeline.apply(&inner.text))) else {
+		return inner.labeled(primary_label);
+	};
 	if text == inner.text {
 		return inner.labeled(primary_label);
 	}
 	let output_bytes = text.len();
 	MinimizerOutput {
-		text,
+		text: text.into_owned(),
 		changed: true,
 		input_bytes: inner.input_bytes,
 		output_bytes,

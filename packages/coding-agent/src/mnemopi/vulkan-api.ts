@@ -1,5 +1,4 @@
 import { dlopen, type Library, ptr } from "bun:ffi";
-import { groupsY, type SlangPlan } from "./slang-plan";
 
 // Vulkan's 64-bit C ABI. Preserve all handle bits, including non-dispatchable
 // handles which need not be addresses. Only pointers to host data use `ptr`.
@@ -50,6 +49,8 @@ const symbols = (() => {
 		vkCmdCopyBuffer: { args: [h, h, h, u, p], returns: "void" },
 		vkCmdBindPipeline: { args: [h, u, h], returns: "void" },
 		vkCmdBindDescriptorSets: { args: [h, u, h, u, u, p, u, p], returns: "void" },
+		vkCmdPushConstants: { args: [h, h, u, u, u, p], returns: "void" },
+		vkCmdDispatch: { args: [h, u, u, u], returns: "void" },
 		vkCmdDispatchIndirect: { args: [h, h, "u64"], returns: "void" },
 		vkCmdPipelineBarrier: { args: [h, u, u, u, u, p, u, p, u, p], returns: "void" },
 		vkCreateFence: create,
@@ -62,6 +63,18 @@ const symbols = (() => {
 })();
 
 type Vulkan = Library<typeof symbols>["symbols"];
+
+export interface DeviceRequirements {
+	float16: boolean;
+	storageRanges: readonly number[];
+	storageBindings: number;
+	uniformBytes: number;
+	pushBytes: number;
+	groupCount: readonly [number, number, number];
+	groupSize: readonly [number, number, number];
+	invocations: number;
+	sharedBytes: number;
+}
 
 export interface Device {
 	vk: Vulkan;
@@ -109,24 +122,20 @@ export function check(status: number, operation: string): void {
 
 const apiVersion = (1 << 22) | (2 << 12); // Vulkan 1.2 promotes both half-precision features to core.
 
-function supportsPlan(properties: Buffer, plan: SlangPlan): boolean {
+function supportsPlan(properties: Buffer, plan: DeviceRequirements): boolean {
 	// VkPhysicalDeviceProperties.limits starts after the padded name and UUID.
 	const limit = (offset: number) => properties.readUInt32LE(296 + offset);
 	const storage = Math.min(limit(76), limit(108)); // per shader stage and per set
 	return (
 		properties.readUInt32LE(0) >= apiVersion &&
-		limit(24) >= 48 &&
-		plan.buffers.every(bytes => bytes <= limit(28)) &&
-		limit(232) >= 256 && // linear: 16x16; reductions: 128x1
-		limit(236) >= 128 &&
-		limit(240) >= 16 &&
-		plan.passes.every(
-			pass =>
-				pass.bindings.length <= storage &&
-				pass.groupsX <= limit(220) &&
-				groupsY(pass.kernel, plan.maxRows) <= limit(224) &&
-				pass.groupsZ <= limit(228),
-		)
+		plan.uniformBytes <= limit(24) &&
+		plan.storageRanges.every(bytes => Number.isSafeInteger(bytes) && bytes > 0 && bytes <= limit(28)) &&
+		plan.pushBytes <= limit(32) &&
+		plan.storageBindings <= storage &&
+		plan.sharedBytes <= limit(216) &&
+		plan.groupCount.every((count, axis) => count <= limit(220 + axis * 4)) &&
+		plan.invocations <= limit(232) &&
+		plan.groupSize.every((size, axis) => size <= limit(236 + axis * 4))
 	);
 }
 
@@ -136,7 +145,7 @@ function halfFeatures() {
 	return { storage, float16 };
 }
 
-function selectGpu(vk: Vulkan, instance: bigint, plan: SlangPlan) {
+function selectGpu(vk: Vulkan, instance: bigint, plan: DeviceRequirements) {
 	const count = new Uint32Array(1);
 	check(vk.vkEnumeratePhysicalDevices(instance, count, null), "vkEnumeratePhysicalDevices");
 	if (!count[0]) throw new Error("No Vulkan devices");
@@ -148,9 +157,11 @@ function selectGpu(vk: Vulkan, instance: bigint, plan: SlangPlan) {
 		vk.vkGetPhysicalDeviceProperties(physical, properties);
 		const type = properties.readUInt32LE(16);
 		if ((type !== 1 && type !== 2 && type !== 3) || !supportsPlan(properties, plan)) continue;
-		const { storage, float16 } = halfFeatures();
-		vk.vkGetPhysicalDeviceFeatures2(physical, new Struct(240, 1000059000).ref(8, storage));
-		if (!storage[16] || !float16[16]) continue;
+		if (plan.float16) {
+			const { storage, float16 } = halfFeatures();
+			vk.vkGetPhysicalDeviceFeatures2(physical, new Struct(240, 1000059000).ref(8, storage));
+			if (!storage[16] || !float16[16]) continue;
+		}
 		vk.vkGetPhysicalDeviceQueueFamilyProperties(physical, count, null);
 		const families = new Uint32Array(count[0] * 6);
 		vk.vkGetPhysicalDeviceQueueFamilyProperties(physical, count, families);
@@ -163,10 +174,13 @@ function selectGpu(vk: Vulkan, instance: bigint, plan: SlangPlan) {
 		}
 	}
 	if (fallback) return fallback;
-	throw new Error("No compatible Vulkan 1.2 compute GPU with 16-bit storage and shaderFloat16");
+	const required = plan.float16
+		? "16-bit storage and shaderFloat16"
+		: `${Math.max(...plan.storageRanges)}-byte storage buffers`;
+	throw new Error(`No compatible Vulkan 1.2 compute GPU with ${required}`);
 }
 
-export function openDevice(scope: DisposableStack, plan: SlangPlan): Device {
+export function openDevice(scope: DisposableStack, plan: DeviceRequirements): Device {
 	if (process.arch !== "x64" && process.arch !== "arm64") throw new Error("Vulkan requires a 64-bit host");
 	const loader = process.platform === "win32" ? "vulkan-1.dll" : "libvulkan.so.1";
 	const lib = dlopen(loader, symbols);
@@ -182,7 +196,8 @@ export function openDevice(scope: DisposableStack, plan: SlangPlan): Device {
 		.u32(20, family)
 		.u32(24, 1)
 		.ref(32, new Float32Array([1]));
-	const deviceInfo = new Struct(72, 3).ref(8, halfFeatures().storage).u32(20, 1).ref(24, queueInfo);
+	const deviceInfo = new Struct(72, 3).u32(20, 1).ref(24, queueInfo);
+	if (plan.float16) deviceInfo.ref(8, halfFeatures().storage);
 	check(vk.vkCreateDevice(physical, deviceInfo, null, out), "vkCreateDevice");
 	const device = out[0];
 	scope.defer(() => vk.vkDestroyDevice(device, null));

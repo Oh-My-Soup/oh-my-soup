@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- SmolLM2 word completion now uses Vulkan on compatible Windows and Linux GPUs without requiring a Slang SDK. Set `PI_SMOLLM_DEVICE=cpu` to use the CPU.
+
+### Changed
+
+- Reduced temporary memory for small diffs, exact patch matches and CPU word prediction.
+- Sped up multiline grep when many matches fall on the same long line.
+- Sped up shell loops that use `continue` or check array lengths and reduced copying during command expansion, output minimization and Windows text decoding.
+- Local native builds favor faster incremental rebuilds and can discover the Windows SDK from a regular terminal.
+
 ## [18.20.3] - 2026-11-16
 
 ### Added

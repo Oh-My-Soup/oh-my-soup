@@ -155,6 +155,35 @@ fn events_opt_in_kinds_follow_the_mask() {
 }
 
 #[test]
+fn events_for_words_survive_nested_transfers_and_restore() {
+	let src = br#"for word in first '' last skipped; do
+		for inner in once twice; do
+			echo "<$word>"
+			[[ $word == LAST ]] && break 2
+			continue 2
+		done
+	done"#;
+	for (kind, field, expected) in [
+		(EventKind::Assign, "name", ["FIRST", "", "LAST"]),
+		(EventKind::IterStart, "var", ["first", "", "last"]),
+	] {
+		let mut rig = Rig::new(FakeHost::new(), skeleton_init(&[]));
+		assert_eq!(rig.run(Script::command(&b"declare -u word"[..]), Fault::None), 0);
+		rig.shell().set_event_mask(EventMask::of(kind));
+		assert_eq!(rig.run(Script::command(&src[..]), Fault::Snapshot { every: 1 }), 0);
+		assert_eq!(rig.host.stdout.bytes(), b"<FIRST>\n<>\n<LAST>\n");
+		let values: Vec<_> = rig
+			.host
+			.events
+			.iter()
+			.filter(|e| e["data"][field] == "word")
+			.map(|e| e["data"]["value"].as_str().unwrap())
+			.collect();
+		assert_eq!(values, expected);
+	}
+}
+
+#[test]
 fn events_branch_reports_taken_and_status() {
 	let mut rig = Rig::new(FakeHost::new(), skeleton_init(&[]));
 	rig.shell().set_event_mask(EventMask::of(EventKind::Branch));

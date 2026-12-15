@@ -156,7 +156,7 @@ fn add_to_path(
 }
 
 /// Convert the winning component chain into forward-ordered runs.
-fn build_runs(arena: &ComponentArena, last: u32) -> Vec<Run> {
+fn build_runs(arena: &ComponentArena, last: u32, prefix: u32) -> Vec<Run> {
 	let mut runs = Vec::new();
 	let mut cursor = last;
 	while cursor != NO_COMPONENT {
@@ -167,6 +167,9 @@ fn build_runs(arena: &ComponentArena, last: u32) -> Vec<Run> {
 			removed: component.removed,
 		});
 		cursor = component.prev;
+	}
+	if prefix != 0 {
+		runs.push(Run { count: prefix, added: false, removed: false });
 	}
 	runs.reverse();
 	runs
@@ -183,28 +186,48 @@ pub fn myers_diff(old: &[u32], new: &[u32]) -> Vec<Run> {
 /// [`myers_diff`] bounded to `max_edits` added or removed tokens.
 ///
 /// Returns `None` once the edit script needs more (jsdiff's `maxEditLength`).
-/// Bounds both time, `O((N + M) · max_edits)`, and frontier memory, for
-/// callers that can do without a diff of a wholesale rewrite.
+/// Bounds time by `O((N + M) · max_edits)`. The frontier grows with the
+/// edit distance explored, not the input lengths or the requested limit.
 pub fn myers_diff_within(old: &[u32], new: &[u32], max_edits: usize) -> Option<Vec<Run>> {
+	myers_with_prefix(old, new, max_edits, 0)
+}
+
+fn myers_with_prefix(old: &[u32], new: &[u32], max_edits: usize, prefix: u32) -> Option<Vec<Run>> {
 	let old_len = old.len() as isize;
 	let new_len = new.len() as isize;
 	let max_edit = max_edits.min(old.len() + new.len()) as isize;
-	let offset = max_edit + 1;
-	let mut best: Vec<Option<PathState>> = vec![None; (2 * max_edit + 3) as usize];
-	let mut arena = ComponentArena::with_capacity((old.len() + new.len()).clamp(16, 4096));
+	let mut arena = ComponentArena::with_capacity(16);
 
 	// Seed edit length 0: the content may start with common tokens.
 	let mut seed = PathState { old_pos: -1, last: NO_COMPONENT };
 	let seed_new_pos = extract_common(&mut arena, &mut seed, new, old, 0);
 	if seed.old_pos + 1 >= old_len && seed_new_pos + 1 >= new_len {
-		return Some(build_runs(&arena, seed.last));
+		return Some(build_runs(&arena, seed.last, prefix));
 	}
-	best[offset as usize] = Some(seed);
+	if max_edit == 0 {
+		return None;
+	}
+
+	// Center diagonal zero with a guard on each side for the neighbor reads.
+	let mut radius = max_edit.min(32);
+	let mut best = vec![None; (2 * radius + 3) as usize];
+	best[(radius + 1) as usize] = Some(seed);
 
 	let mut min_diagonal = isize::MIN;
 	let mut max_diagonal = isize::MAX;
 	let mut edit_length: isize = 1;
 	while edit_length <= max_edit {
+		if edit_length > radius {
+			let next_radius = (2 * radius).min(max_edit);
+			let len = (2 * next_radius + 3) as usize;
+			let mut grown = Vec::with_capacity(len);
+			grown.resize((next_radius - radius) as usize, None);
+			grown.extend_from_slice(&best);
+			grown.resize(len, None);
+			best = grown;
+			radius = next_radius;
+		}
+		let offset = radius + 1;
 		let mut diagonal = min_diagonal.max(-edit_length);
 		while diagonal <= max_diagonal.min(edit_length) {
 			let idx = (diagonal + offset) as usize;
@@ -251,7 +274,7 @@ pub fn myers_diff_within(old: &[u32], new: &[u32], max_edits: usize) -> Option<V
 			};
 			let new_pos = extract_common(&mut arena, &mut base_path, new, old, diagonal);
 			if base_path.old_pos + 1 >= old_len && new_pos + 1 >= new_len {
-				return Some(build_runs(&arena, base_path.last));
+				return Some(build_runs(&arena, base_path.last, prefix));
 			}
 			if base_path.old_pos + 1 >= old_len {
 				max_diagonal = max_diagonal.min(diagonal - 1);
@@ -337,8 +360,30 @@ pub fn line_tokens_str(text: &str) -> Vec<&str> {
 /// Myers runs over pre-split line tokens, so callers that also need the token
 /// slices for rendering split each text only once.
 pub fn diff_line_tokens<T: Eq + Hash>(old_tokens: &[T], new_tokens: &[T]) -> Vec<Run> {
-	let (old_ids, new_ids) = intern(old_tokens, new_tokens);
-	myers_diff(&old_ids, &new_ids)
+	// Myers consumes the whole matching prefix at edit distance zero. Leave the
+	// suffix in play: trimming it can change which duplicate line wins a tie.
+	let prefix = old_tokens
+		.iter()
+		.zip(new_tokens)
+		.take_while(|(a, b)| a == b)
+		.count();
+	let old = &old_tokens[prefix..];
+	let new = &new_tokens[prefix..];
+	if old.is_empty() || new.is_empty() {
+		let edits = old.len() + new.len();
+		let mut runs = Vec::with_capacity(usize::from(prefix != 0) + usize::from(edits != 0));
+		if prefix != 0 {
+			runs.push(Run { count: prefix as u32, added: false, removed: false });
+		}
+		if edits != 0 {
+			runs.push(Run { count: edits as u32, added: old.is_empty(), removed: new.is_empty() });
+		}
+		return runs;
+	}
+
+	let (old_ids, new_ids) = intern(old, new);
+	myers_with_prefix(&old_ids, &new_ids, old.len() + new.len(), prefix as u32)
+		.expect("Myers diff terminates within oldLen + newLen edits")
 }
 
 /// Myers runs for jsdiff line tokens over UTF-16 code units.
@@ -991,6 +1036,22 @@ pub fn diff_words_u16(old_text: &[u16], new_text: &[u16]) -> Vec<Change<Vec<u16>
 mod tests {
 	use super::*;
 
+	#[test]
+	fn bounded_diff_preserves_both_diagonal_extremes_across_growth() {
+		let common = Run { count: 1, added: false, removed: false };
+		let short = [1, 2];
+		for edits in [32, 33, 64, 65] {
+			let mut long = vec![0; edits + 2];
+			long[0] = 1;
+			long[edits + 1] = 2;
+			for (old, new, added) in [(&short[..], &long[..], true), (&long[..], &short[..], false)] {
+				let change = Run { count: edits as u32, added, removed: !added };
+				assert_eq!(myers_diff_within(old, new, edits), Some(vec![common, change, common]));
+				assert_eq!(myers_diff_within(old, new, edits - 1), None);
+			}
+		}
+	}
+
 	fn u16s(text: &str) -> Vec<u16> {
 		text.encode_utf16().collect()
 	}
@@ -1023,6 +1084,35 @@ mod tests {
 			("x\n".into(), true, false),
 			("c\n".into(), false, false),
 		]);
+	}
+
+	#[test]
+	fn line_diff_keeps_the_first_duplicate_after_the_seed() {
+		assert_eq!(lines("a\na\nb\n", "a\na\nx\nb\nb\n"), vec![
+			("a\na\n".into(), false, false),
+			("x\n".into(), true, false),
+			("b\n".into(), false, false),
+			("b\n".into(), true, false),
+		]);
+	}
+
+	#[test]
+	fn line_diff_handles_an_exhausted_input_after_the_seed() {
+		let common = Run { count: 2, added: false, removed: false };
+		let short = "a\na\n";
+		let long = "a\na\nb\nc\n";
+		assert!(line_runs_str("", "").is_empty());
+		assert_eq!(line_runs_str(short, short), vec![common]);
+		assert_eq!(line_runs_str(short, long), vec![common, Run {
+			count:   2,
+			added:   true,
+			removed: false,
+		},]);
+		assert_eq!(line_runs_str(long, short), vec![common, Run {
+			count:   2,
+			added:   false,
+			removed: true,
+		},]);
 	}
 
 	#[test]

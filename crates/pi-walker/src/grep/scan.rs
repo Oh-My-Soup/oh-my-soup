@@ -179,6 +179,11 @@ impl<M: Matcher> Blocks<'_, M> {
 			};
 			let (s, e) = (found.start(), found.end());
 			self.from = if s == e { e + 1 } else { e };
+			// A contained match cannot extend the block. An empty match at pe
+			// belongs to the next line, though.
+			if self.pending.is_some_and(|(_, pe)| s < pe && e <= pe) {
+				continue;
+			}
 			let ls = line_start(buf, s);
 			let le = if e > ls && buf[e - 1] == b'\n' {
 				e

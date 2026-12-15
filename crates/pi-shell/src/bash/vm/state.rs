@@ -2246,29 +2246,51 @@ pub fn exported(
 	vp: &Vproc,
 	out: &mut Vec<(BString, BString)>,
 ) -> Result<(), StoreError> {
-	let locals = if vp.image.is_none() && root.depth > 0 {
-		root_locals(store)?
-	} else {
-		Vec::new()
-	};
-	// Names decided already: by an inner level, or unset there.
-	let mut seen: hashbrown::HashSet<&[u8]> = hashbrown::HashSet::new();
-	for (_, name, entry) in locals.iter().rev() {
-		exported_level(&mut seen, out, name.as_slice(), entry.as_ref());
+	// Store scans are unordered and the callback cannot retain a borrowed
+	// value. Decide each name by depth before reading any scalar payload.
+	let mut locals = hashbrown::HashMap::<BString, (u32, bool)>::new();
+	if vp.image.is_none() && (root.locals != 0 || root.depth > SCOPE_BITS) {
+		store.scan(Table::Local, &mut |key, rec| {
+			let Key::Local { depth, name } = key else {
+				return;
+			};
+			let export = match rec {
+				Record::Var(v) if v.attrs.contains(Attrs::INVISIBLE) => return,
+				Record::Var(v) => exported_scalar(v).is_some(),
+				_ => false, // An unset binding still shadows outer scopes.
+			};
+			let binding = locals.entry_ref(name).or_insert((depth, export));
+			if depth > binding.0 {
+				*binding = (depth, export);
+			}
+		})?;
 	}
+	let mut seen = hashbrown::HashSet::new();
 	for scope in vp.scopes.iter().rev() {
 		for (name, entry) in &scope.vars {
-			exported_level(&mut seen, out, name.as_slice(), entry.as_ref());
+			if !locals.contains_key(name) {
+				exported_level(&mut seen, out, name.as_slice(), entry.as_ref());
+			}
 		}
 	}
 	scan_globals(store, vp, Table::Var, &mut |key, rec| {
-		if let (Key::Var(name), Record::Var(v)) = (key, rec) {
-			let name: &[u8] = name;
-			if !seen.contains(name) {
-				push_exported(out, name, v);
-			}
+		if let (Key::Var(name), Record::Var(v)) = (key, rec)
+			&& let Some(s) = exported_scalar(v)
+			&& !seen.contains(&**name)
+			&& !locals.contains_key(&**name)
+		{
+			out.push((BString::from(&**name), export_value(v.attrs, s)));
 		}
-	})
+	})?;
+	for (name, (depth, export)) in locals {
+		if export
+			&& let Some(Record::Var(v)) = store.get(local_key(depth, &name))?
+			&& let VarValue::Str(s) = &v.value
+		{
+			out.push((name, export_value(v.attrs, s)));
+		}
+	}
+	Ok(())
 }
 
 /// Visit every global record of `table` `vp` sees, in no particular order:
@@ -2295,19 +2317,22 @@ fn scan_globals(
 	}
 }
 
-/// Push `name` with `var`'s value when it is an exported, set scalar
-/// (an exported array keeps the attribute but stays out of the
-/// environment, in bash and zsh alike). A zsh float goes out as zsh shows
-/// it, not as stored.
-fn push_exported(out: &mut Vec<(BString, BString)>, name: &[u8], var: &Var) {
+/// An exported array keeps the attribute but stays out of the
+/// environment, in bash and zsh alike.
+const fn exported_scalar(var: &Var) -> Option<&BString> {
 	if var.attrs.contains(Attrs::EXPORT)
 		&& !var.attrs.contains(Attrs::INVISIBLE)
 		&& let VarValue::Str(s) = &var.value
 	{
-		let value =
-			super::zsh::params::stored_float_display(var.attrs, s).unwrap_or_else(|| s.clone());
-		out.push((BString::from(name), value));
+		Some(s)
+	} else {
+		None
 	}
+}
+
+/// A zsh float goes out as zsh shows it, not as stored.
+fn export_value(attrs: Attrs, s: &BString) -> BString {
+	super::zsh::params::stored_float_display(attrs, s).unwrap_or_else(|| s.clone())
 }
 
 /// One scope level of [`exported`]: an inner binding decides the name
@@ -2322,8 +2347,10 @@ fn exported_level<'n>(
 	match entry {
 		Some(v) if v.attrs.contains(Attrs::INVISIBLE) => {},
 		Some(v) => {
-			if seen.insert(name) {
-				push_exported(out, name, v);
+			if seen.insert(name)
+				&& let Some(s) = exported_scalar(v)
+			{
+				out.push((BString::from(name), export_value(v.attrs, s)));
 			}
 		},
 		None => {

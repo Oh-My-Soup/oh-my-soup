@@ -147,6 +147,32 @@ fn unset_of_a_callers_local_reveals_the_global() {
 }
 
 #[test]
+fn child_environment_resolves_nested_local_shadows() {
+	let (out, err) = run(
+		r#"export keep=global pick=global plain=global gone=global arr=global
+outer() {
+    local -x keep=outer pick=outer plain=outer gone=outer arr=outer
+    inner
+    ( inner )
+}
+inner() {
+    local keep
+    local -x pick=inner
+    local plain=inner gone=inner
+    export -n plain
+    unset gone
+    local -ax arr=(zero one)
+    bash -c 'echo "$keep:$pick:${plain-absent}:${gone-absent}:${arr-absent}"'
+}
+outer"#,
+	);
+	// Unlike non-exported `plain`, the invisible local left by `unset gone`
+	// does not shadow the outer export in the child environment.
+	assert_eq!(out, "outer:inner:absent:outer:absent\nouter:inner:absent:outer:absent\n");
+	assert_eq!(err, "");
+}
+
+#[test]
 fn local_dash_temporary_environment_and_export_n() {
 	let (out, _) = run(
 		"f(){ local -; set -u; local; }; f; echo $-; export X=1; export -n X; declare -p X; x=5 \

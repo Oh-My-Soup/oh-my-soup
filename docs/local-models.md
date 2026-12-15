@@ -30,7 +30,8 @@ The tiny-model CLI and source registry retain **title** and **memory** groupings
 
 - **Text/Whisper stack**: `@huggingface/transformers` (transformers.js) v4 running in a Bun
   worker, using the native `onnxruntime-node` backend by default. Kokoro uses a separate
-  `kokoro-js` side runtime in an isolated worker; Parakeet uses `sherpa-onnx-node`.
+  `kokoro-js` side runtime in an isolated worker. Parakeet and Nemotron use
+  [native Vulkan or sherpa-onnx-node on CPU](#speech-to-text).
 - **Non-FHS distros (NixOS, and any host without `libstdc++.so.6` on the loader path)**: the
   on-demand `onnxruntime-node` / `sherpa-onnx-node` / `sharp` addons are prebuilt binaries that
   `dlopen` `libstdc++.so.6` and `libgcc_s.so.1`, and they carry their own `DT_RUNPATH`, so nothing in
@@ -228,11 +229,23 @@ Use these canonical catalog model ids:
 | `local/parakeet-tdt-0.6b-v3`       | `csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8`                           | sherpa-onnx int8    | ~680 MB  | Default; fast multilingual Parakeet TDT v3 |
 | `local/nemotron-streaming-en-0.6b` | `csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-160ms-int8-2026-04-25` | sherpa-onnx int8    | ~630 MB  | Native streaming; English only             |
 
-Kokoro and the transformers.js Whisper models read `providers.tinyModelDevice` / `PI_TINY_DEVICE` and `providers.tinyModelDtype` / `PI_TINY_DTYPE`; the default precision comes from each speech model's spec, not the text models' q4 default. Kokoro maps the device preference to its narrower CPU/WASM/WebGPU set. MLX is a text-model backend, so selecting it leaves speech inference on CPU. Parakeet and Nemotron use their shipped sherpa-onnx int8 files on CPU. Keep `stt.language`, `stt.submitTrigger`, `tts.localVoice`, and the other speech/live settings for behavior; only model selection moved into roles.
+Kokoro and the transformers.js Whisper models read `providers.tinyModelDevice` / `PI_TINY_DEVICE` and `providers.tinyModelDtype` / `PI_TINY_DTYPE`; the default precision comes from each speech model's spec, not the text models' q4 default. Kokoro maps the device preference to its narrower CPU/WASM/WebGPU set. MLX is a text-model backend, so selecting it leaves Kokoro and Whisper on CPU. Keep `stt.language`, `stt.submitTrigger`, `tts.localVoice`, and the other speech/live settings for behavior; only model selection moved into roles.
+
+Parakeet and Nemotron use the same shipped int8 model files on either device. Set `PI_STT_DEVICE` to choose the recognizer:
+
+- `auto` (default) respects an explicit `PI_TINY_DEVICE=cpu` or `providers.tinyModelDevice: cpu`, not the implicit tiny-model CPU default. Otherwise, on Windows and Linux it tries Vulkan if it finds the Slang SDK at runtime (set `SLANG_DIR` or put `slangc` on `PATH`). It uses sherpa-onnx on CPU on other platforms, when the SDK is absent, or if Vulkan initialization fails.
+- `cpu` forces sherpa-onnx on CPU.
+- `vulkan` overrides the tiny-model CPU preference and reports a load error if the Slang compiler is missing or Vulkan initialization fails.
+
+Vulkan runs all neural stages (subsampling, FastConformer encoder, LSTM decoder, and joiner) on the GPU with quantized weights and f32 activations. The CPU handles audio signal processing and greedy decoding decisions. The Vulkan recognizer processes Parakeet audio in windows of up to 30 seconds. CPU and GPU transcripts can differ by individual tokens.
 
 Choose Nemotron for live English dictation. It processes new audio in 160 ms chunks and updates the draft while recording, without repeatedly decoding the whole phrase. The chunk size is not a guarantee of word-display latency. The first recording waits for the recognizer to load; later recordings reuse it. Audio stays on your machine. The multilingual default remains Parakeet.
 
 In Tern, click the microphone beside Send, speak when **Recording · Stop** appears, then click Stop to finish the draft. This button never submits automatically. Keyboard dictation still follows `stt.submitTrigger`.
+
+## Word prediction
+
+Set `spelling.autocomplete: smollm` to opt into [SmolLM2 word prediction](../packages/natives/README.md#word-prediction). The `auto` autocomplete setting keeps the n-gram predictor. SmolLM2 selects its device independently of speech and tiny models. By default it tries Vulkan on Windows and Linux or Metal on macOS, then uses CPU if unavailable. Its Vulkan shaders are embedded, so it needs no Slang SDK at runtime. Set `PI_SMOLLM_DEVICE` to `cpu`, `vulkan`, or `metal` to require that backend.
 
 ## Integration notes
 

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Run Parakeet and streaming Nemotron dictation on Vulkan with the Slang SDK on Windows and Linux. Set `PI_STT_DEVICE=vulkan` to require GPU inference or `cpu` to use Sherpa.
+- SmolLM2 word autocomplete now tries Vulkan on Windows and Linux, with automatic CPU fallback.
+
 ## [19.0.0] - 2026-12-15
 
 ### Breaking Changes

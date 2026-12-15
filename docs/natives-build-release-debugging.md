@@ -140,6 +140,14 @@ Building `all` into one dest would clobber gnu addons with musl ones (shared bas
 
 The driver also supports `--source <dir>` to install prebuilt outputs arranged as `natives-<target>/<canonical>.node`, without invoking Bazel. This mode cannot take extra Bazel arguments. Installation stamps a temporary copy before atomic rename; pre-stamp artifacts can remain unstamped when accepted by that path. For a host-loadable target, the driver runs a child-process load probe with a 60-second timeout and checks the reported version when stamped.
 
+### Local Cargo rebuilds
+
+The `local` profile favors shorter rebuilds over peak runtime performance. Workspace crates and dependencies use `opt-level = 2` and 64 codegen units for more parallel compilation. Cargo’s `lto = false` allows thin LTO within a crate but skips cross-crate optimization. The `ci` and `release` profiles keep level 3 with cross-crate thin and fat LTO, respectively. Use a release build for production performance measurements.
+
+Reuse the same Cargo target directory, profile, target triple, CPU flags and features across builds. The pinned Cargo disables incremental compilation when `CI` is set, even to `false`. Outside GitHub Actions, the native driver defaults to `CARGO_INCREMENTAL=1` for `local` builds in shells that set `CI`. Set `CARGO_INCREMENTAL=0` explicitly to opt out.
+
+On Windows, the native and Antigravity transport builds use Visual Studio’s `VsDevCmd.bat` when `INCLUDE` is missing. Run from a Developer Command Prompt to skip that setup on each rebuild. Both drivers use the child process environment only; they don’t change your system `PATH`.
+
 ### Typedef regeneration (napi CLI, dev-only)
 
 `native/index.js`/`index.d.ts` are **committed**, so Bazel artifact builds never need the napi CLI. To regenerate after a Rust API change explicitly (the default Cargo-backed host build also performs this step):

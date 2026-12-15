@@ -2,7 +2,7 @@
 //! `sloppy`: Levenshtein similarity, whole-block fuzzy search,
 //! line-sequence placement, and context-line placement.
 
-use std::{collections::HashMap, fmt::Write, ops::Range};
+use std::{cell::LazyCell, collections::HashMap, fmt::Write, ops::Range};
 
 use crate::{
 	error::EditError,
@@ -1106,14 +1106,15 @@ fn strip_comment_prefix(line: &str) -> &str {
 	js_trim_start(without)
 }
 
+type NormalizedSequence = (Vec<String>, Vec<String>);
+
 fn run_sequence_passes(
 	lines: &[&str],
 	pattern: &[&str],
 	from: usize,
 	to: usize,
 	allow_fuzzy: bool,
-	lines_normalized: &[String],
-	pattern_normalized: &[String],
+	normalized: &LazyCell<NormalizedSequence, impl FnOnce() -> NormalizedSequence>,
 ) -> Option<SequenceSearchResult> {
 	let exact =
 		collect_indexed_matches(from, to, |index| matches_at(lines, pattern, index, |a, b| a == b));
@@ -1147,6 +1148,7 @@ fn run_sequence_passes(
 	if !allow_fuzzy {
 		return None;
 	}
+	let (lines_normalized, pattern_normalized) = LazyCell::force(normalized);
 	let prefix = collect_indexed_matches(from, to, |index| {
 		matches_at(lines_normalized, pattern_normalized, index, |a, b| norm_starts_with(a, b))
 	});
@@ -1266,36 +1268,21 @@ fn seek_in_scope(
 	allow_fuzzy: bool,
 ) -> SequenceSearchResult {
 	let search_start = if eof { max_start } else { 0 };
-	let normalize = |items: &[&str]| -> Vec<String> {
-		if allow_fuzzy {
+	let normalized = LazyCell::new(|| {
+		let normalize = |items: &[&str]| -> Vec<String> {
 			items.iter().map(|line| normalize_for_fuzzy(line)).collect()
-		} else {
-			Vec::new()
-		}
-	};
-	let lines_normalized = normalize(lines);
-	let pattern_normalized = normalize(pattern);
-	if let Some(result) = run_sequence_passes(
-		lines,
-		pattern,
-		search_start,
-		max_start,
-		allow_fuzzy,
-		&lines_normalized,
-		&pattern_normalized,
-	) {
+		};
+		(normalize(lines), normalize(pattern))
+	});
+	if let Some(result) =
+		run_sequence_passes(lines, pattern, search_start, max_start, allow_fuzzy, &normalized)
+	{
 		return result;
 	}
 	if search_start > 0
-		&& let Some(result) = run_sequence_passes(
-			lines,
-			pattern,
-			0,
-			max_start,
-			allow_fuzzy,
-			&lines_normalized,
-			&pattern_normalized,
-		) {
+		&& let Some(result) =
+			run_sequence_passes(lines, pattern, 0, max_start, allow_fuzzy, &normalized)
+	{
 		return result;
 	}
 	if !allow_fuzzy {
@@ -1303,11 +1290,12 @@ fn seek_in_scope(
 	}
 
 	// Windows at or above the threshold, eof-first when anchored at EOF.
+	let (lines_normalized, pattern_normalized) = LazyCell::force(&normalized);
 	let scored: Vec<(usize, f64)> = (search_start..=max_start)
 		.chain(0..search_start)
 		.filter_map(|index| {
 			let score =
-				fuzzy_score_at(&lines_normalized, &pattern_normalized, index, SEQUENCE_FUZZY_THRESHOLD);
+				fuzzy_score_at(lines_normalized, pattern_normalized, index, SEQUENCE_FUZZY_THRESHOLD);
 			(score >= SEQUENCE_FUZZY_THRESHOLD).then_some((index, score))
 		})
 		.collect();

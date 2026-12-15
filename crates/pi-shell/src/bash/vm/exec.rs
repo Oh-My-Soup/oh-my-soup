@@ -24,7 +24,9 @@ use super::{
 };
 use crate::bash::{
 	diag::Diag,
-	event::{CompiledUnit, Construct, EventData, NodeKind, Origin, WaitKey, assign_preview},
+	event::{
+		CompiledUnit, Construct, EventData, EventKind, NodeKind, Origin, WaitKey, assign_preview,
+	},
 	fd::FdRef,
 	host::{ResolveCtx, Resolved, Via},
 	ids::{Dialect, ModeId, UnitId, Vpid},
@@ -1949,26 +1951,23 @@ fn truncate(vp: &mut Vproc, d: Depths) {
 fn break_loops(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool, op: Op) {
 	let mut remaining = n.max(1);
 	loop {
+		let status = vp.status;
 		let f = top_frame(vp);
-		if let Some(rec) = f.loops.last().cloned() {
+		let nested = f.loops.len() > 1;
+		if let Some(rec) = f.loops.last_mut() {
+			let depth = rec.depth;
 			// More levels than loops: the outermost loop ends.
-			if remaining > 1 && f.loops.len() > 1 {
+			if remaining > 1 && nested {
 				f.loops.pop();
-				truncate(vp, rec.depth);
+				truncate(vp, depth);
 				remaining -= 1;
 				continue;
 			}
-			truncate(vp, rec.depth);
-			// The status is the builtin's: 0, or 1 for `break 0` (which
-			// leaves every loop).
-			let status = vp.status;
-			let f = top_frame(vp);
-			// `continue` ends the body with its status too: the loop's
-			// status if no other body command runs.
-			if let Some(r) = f.loops.last_mut() {
-				r.status = status;
-			}
+			// Even `continue` ends the body with the builtin's status:
+			// 0, or 1 for `break 0` (which leaves every loop).
+			rec.status = status;
 			f.pc = if cont { rec.cont } else { rec.exit };
+			truncate(vp, depth);
 			return;
 		}
 		let crossable = matches!(
@@ -3703,7 +3702,8 @@ fn for_next(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 	}
 	let n = rec.iterations + 1;
 	let header_pc = rec.cont.checked_sub(1);
-	let (var, value) = if matches!(rec.kind, LoopKind::Select { .. }) {
+	let select = matches!(rec.kind, LoopKind::Select { .. });
+	let (var, mut value) = if select {
 		match builtins::select_next(k, vp, cx, line) {
 			Ok(Some(pair)) => pair,
 			Ok(None) => return Flow::Jump(op.a),
@@ -3712,11 +3712,13 @@ fn for_next(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 	} else {
 		match &mut rec.kind {
 			LoopKind::For { var, items, next } => {
-				let Some(value) = items.get(*next as usize).cloned() else {
+				let Some(value) = items.get_mut(*next as usize) else {
 					return Flow::Jump(op.a);
 				};
+				// Keep the slot and cursor for restore; only `select` revisits
+				// words.
 				*next += 1;
-				(var.clone(), value)
+				(var.clone(), std::mem::take(value))
 			},
 			LoopKind::Select { .. }
 			| LoopKind::While
@@ -3726,17 +3728,23 @@ fn for_next(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 		}
 	};
 	clear_scratch(&mut k.root, cx.store, vp);
-	let select = top_frame(vp)
-		.loops
-		.last()
-		.is_some_and(|r| matches!(r.kind, LoopKind::Select { .. }));
-	// A `for` variable that is a nameref is retargeted to each word.
-	let assigned = if select {
-		builtins::assign(k, vp, cx, &var, value.clone(), Level::Dynamic)
-	} else if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+	let zsh = !select && vp.mode.dialect() == Dialect::Zsh;
+	let iter_start = k.mask.contains(EventKind::IterStart);
+	let assigned = if zsh {
 		builtins::assign_zsh_loop_var(k, vp, cx, &var, &value, line)
 	} else {
-		builtins::assign_loop_var(k, vp, cx, &var, value.clone())
+		// `IterStart` reports the original word, before assignment conversions.
+		let word = if iter_start {
+			value.clone()
+		} else {
+			std::mem::take(&mut value)
+		};
+		if select {
+			builtins::assign(k, vp, cx, &var, word, Level::Dynamic)
+		} else {
+			// A `for` variable that is a nameref is retargeted to each word.
+			builtins::assign_loop_var(k, vp, cx, &var, word)
+		}
 	};
 	if let Err(d) = assigned {
 		k.diag(cx, vp, line, d);
@@ -3759,18 +3767,18 @@ fn for_next(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			super::xtrace::emit(k, cx, vp, line, &body);
 		}
 	}
-	if k.mask.any_op(op.ev) {
-		// Bash/select setters emit at their actual commit seam. The zsh
-		// parameter setter has separate assignment semantics.
-		if !select && vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
-			let scope = assign_scope(vp);
-			k.emit_op(cx, vp, op.node, EventData::Assign {
-				name: BStr::new(&var),
-				value: BStr::new(assign_preview(&value)),
-				full_len: value.len(),
-				scope,
-			});
-		}
+	// Bash/select setters emit at their actual commit seam. The zsh
+	// parameter setter has separate assignment semantics.
+	if zsh && k.mask.contains(EventKind::Assign) {
+		let scope = assign_scope(vp);
+		k.emit_op(cx, vp, op.node, EventData::Assign {
+			name: BStr::new(&var),
+			value: BStr::new(assign_preview(&value)),
+			full_len: value.len(),
+			scope,
+		});
+	}
+	if iter_start {
 		k.emit_op(cx, vp, op.node, EventData::IterStart {
 			n,
 			var: BStr::new(&var),
@@ -5295,42 +5303,34 @@ pub fn zsh_loop_count(vp: &Vproc) -> u32 {
 fn zsh_break(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, n: u32, cont: bool) {
 	let mut remaining = n.min(zsh_loop_count(vp)).max(1);
 	loop {
+		let status = vp.status;
 		let f = top_frame(vp);
-		if let Some(rec) = f.loops.last().cloned() {
-			match rec.kind {
-				LoopKind::Try { always: false, .. } => {
-					if let Some(LoopRec { kind: LoopKind::Try { pending, .. }, .. }) = f.loops.last_mut()
-					{
-						*pending = Some(TryEnd::Break { n: remaining, cont });
-					}
-					truncate(vp, rec.depth);
-					top_frame(vp).pc = rec.exit;
-					return;
+		if let Some(rec) = f.loops.last_mut() {
+			let depth = rec.depth;
+			match &mut rec.kind {
+				LoopKind::Try { always: false, pending } => {
+					*pending = Some(TryEnd::Break { n: remaining, cont });
+					f.pc = rec.exit;
 				},
 				LoopKind::Try { always: true, .. } => {
 					f.loops.pop();
-					truncate(vp, rec.depth);
+					truncate(vp, depth);
 					continue;
 				},
 				_ if remaining > 1 => {
 					f.loops.pop();
-					truncate(vp, rec.depth);
+					truncate(vp, depth);
 					remaining -= 1;
 					continue;
 				},
 				_ => {
-					truncate(vp, rec.depth);
-					let status = vp.status;
-					let f = top_frame(vp);
-					// `continue` ends the body with its status too: the loop's
-					// status if no other body command runs.
-					if let Some(r) = f.loops.last_mut() {
-						r.status = status;
-					}
+					// `continue` ends the body with its status too.
+					rec.status = status;
 					f.pc = if cont { rec.cont } else { rec.exit };
-					return;
 				},
 			}
+			truncate(vp, depth);
+			return;
 		}
 		let function = matches!(f.kind, FrameKind::Function { .. });
 		let crossable = function

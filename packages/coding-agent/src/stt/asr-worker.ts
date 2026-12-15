@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getTinyModelsCacheDir } from "@oh-my-soup/pi-utils";
+import { slangLibraryPath } from "../mnemopi/slang-path";
 import type {
 	AutomaticSpeechRecognitionOutput,
 	AutomaticSpeechRecognitionPipeline,
@@ -37,14 +38,14 @@ import {
 	type SherpaOnlineStream,
 	type SherpaRuntime,
 } from "./sherpa-runtime";
+import { openSpeechRecognizer } from "./vulkan/recognizer";
 
 const ASR_TASK = "automatic-speech-recognition";
 // Whisper long-form decoding: split into 30s windows with 5s overlap so audio of
 // any length transcribes without exceeding the 30s receptive field.
 const CHUNK_LENGTH_S = 30;
 const STRIDE_LENGTH_S = 5;
-// The client always resamples to 16 kHz mono float32 before sending; sherpa-onnx
-// is told the true input rate (it resamples internally to its feature config).
+// The client resamples to 16 kHz mono float32 for both local recognizers.
 const ASR_SAMPLE_RATE = 16_000;
 const ONLINE_TERMINAL_PADDING = new Float32Array(ASR_SAMPLE_RATE * 0.6);
 // Hub origin for raw sherpa-onnx model files (encoder/decoder/joiner/tokens).
@@ -94,12 +95,12 @@ interface TransformersRuntime {
 /** A warm model plus the engine that loaded it; cached per tier key. */
 type LoadedModel =
 	| { engine: "transformers"; pipeline: AutomaticSpeechRecognitionPipeline }
-	| { engine: "sherpa"; mode: "offline"; recognizer: SherpaOfflineRecognizer }
-	| { engine: "sherpa"; mode: "online"; recognizer: SherpaOnlineRecognizer };
+	| { engine: "sherpa" | "vulkan"; mode: "offline"; recognizer: SherpaOfflineRecognizer }
+	| { engine: "sherpa" | "vulkan"; mode: "online"; recognizer: SherpaOnlineRecognizer };
 
 const models = new Map<SttModelKey, Promise<LoadedModel>>();
 // Serialize all model inference on a single chain: the recognizers are not
-// guaranteed reentrant and there is one CPU-bound model per tier. Batch
+// guaranteed reentrant and Vulkan streams share device scratch. Batch
 // transcribes and live-stream segment/partial decodes share this lock.
 let modelLock = Promise.resolve();
 function runOnModel<T>(work: () => Promise<T>): Promise<T> {
@@ -271,10 +272,10 @@ async function ensureSherpaModelFiles(
 	modelKey: SttModelKey,
 	transport: SttTransport,
 	requestId: string,
-): Promise<{ encoder: string; decoder: string; joiner: string; tokens: string }> {
+): Promise<SherpaSttModelSpec["files"]> {
 	const dir = path.join(getTinyModelsCacheDir(), spec.repo);
 	await fs.mkdir(dir, { recursive: true });
-	const resolved = {} as { encoder: string; decoder: string; joiner: string; tokens: string };
+	const resolved = {} as SherpaSttModelSpec["files"];
 	for (const role in spec.files) {
 		const key = role as keyof typeof spec.files;
 		const filename = spec.files[key];
@@ -289,12 +290,50 @@ async function ensureSherpaModelFiles(
 	return resolved;
 }
 
-async function loadSherpaModel(
+function localModelDevice(): "cpu" | "vulkan" | "auto" {
+	const requested = process.env.PI_STT_DEVICE?.trim().toLowerCase();
+	if (requested === "cpu" || requested === "vulkan") return requested;
+	if (requested && requested !== "auto") throw new Error(`Unsupported PI_STT_DEVICE=${requested}. Use cpu or vulkan.`);
+	// The tiny-model default resolves to CPU even when no preference was set.
+	if (sttModelDevicePreference.raw?.trim() && sttModelDevicePreference.device === "cpu") return "cpu";
+	return process.platform === "win32" || process.platform === "linux" ? "auto" : "cpu";
+}
+
+async function loadLocalModel(
 	spec: SherpaSttModelSpec,
 	modelKey: SttModelKey,
 	transport: SttTransport,
 	requestId: string,
 ): Promise<LoadedModel> {
+	const device = localModelDevice();
+	const files = await ensureSherpaModelFiles(spec, modelKey, transport, requestId);
+	if (device !== "cpu") {
+		try {
+			if (slangLibraryPath()) {
+				const startedAt = performance.now();
+				const model = await openSpeechRecognizer(files, spec.mode === "online");
+				sendLog(transport, "debug", "stt: local model loaded", {
+					modelKey,
+					repo: spec.repo,
+					engine: "vulkan",
+					device: model.device,
+					elapsedMs: Math.round(performance.now() - startedAt),
+				});
+				return { engine: "vulkan", ...model };
+			}
+			if (device === "vulkan") throw new Error("Slang compiler not found. Set SLANG_DIR or put slangc on PATH.");
+		} catch (error) {
+			if (device === "vulkan") {
+				throw new Error(`Vulkan initialization failed for ${modelKey}: ${errorMessage(error)}`, { cause: error });
+			}
+			sendLog(transport, "warn", "stt: Vulkan initialization failed; falling back to sherpa CPU", {
+				modelKey,
+				repo: spec.repo,
+				error: errorMessage(error),
+			});
+		}
+	}
+
 	const runtime = await sherpaRuntime.load(() =>
 		loadSherpaRuntime(phase =>
 			transport.send({
@@ -304,7 +343,6 @@ async function loadSherpaModel(
 			}),
 		),
 	);
-	const files = await ensureSherpaModelFiles(spec, modelKey, transport, requestId);
 	const startedAt = performance.now();
 	const numThreads = Math.max(1, Math.min(4, os.availableParallelism()));
 	const config = {
@@ -345,7 +383,7 @@ async function loadModel(modelKey: SttModelKey, transport: SttTransport, request
 
 	const loading =
 		spec.engine === "sherpa"
-			? loadSherpaModel(spec, modelKey, transport, requestId)
+			? loadLocalModel(spec, modelKey, transport, requestId)
 			: loadTransformersModel(spec, modelKey, transport, requestId);
 	const loaded = loading.then(
 		model => {
@@ -371,14 +409,11 @@ async function decodeSegment(
 	audio: Float32Array,
 	language: string | undefined,
 ): Promise<string> {
-	if (model.engine === "sherpa") {
+	if (model.engine !== "transformers") {
 		if (model.mode === "online") {
 			const stream = model.recognizer.createStream();
-			stream.acceptWaveform({ samples: audio, sampleRate: ASR_SAMPLE_RATE });
-			stream.acceptWaveform({ samples: ONLINE_TERMINAL_PADDING, sampleRate: ASR_SAMPLE_RATE });
-			stream.inputFinished();
-			while (model.recognizer.isReady(stream)) model.recognizer.decode(stream);
-			return model.recognizer.getResult(stream).text.trim();
+			acceptOnlineAudio(model.recognizer, stream, audio);
+			return finishOnlineStream(model.recognizer, stream);
 		}
 		const stream = model.recognizer.createStream();
 		stream.acceptWaveform({ samples: audio, sampleRate: ASR_SAMPLE_RATE });
@@ -514,25 +549,29 @@ function commitOnlineSegment(session: StreamingSession, transport: SttTransport,
 	session.lastPartial = "";
 }
 
-function decodeOnlineStream(
-	session: StreamingSession,
-	transport: SttTransport,
+function acceptOnlineAudio(
 	recognizer: SherpaOnlineRecognizer,
 	stream: SherpaOnlineStream,
-	final: boolean,
+	audio: Float32Array,
+	onDecode?: () => void,
 ): void {
-	while (recognizer.isReady(stream)) {
-		recognizer.decode(stream);
-		const text = recognizer.getResult(stream).text.trim();
-		if (!final && text !== session.lastPartial) {
-			session.lastPartial = text;
-			transport.send({ type: "partial", id: session.id, text });
-		}
-		if (!final && recognizer.isEndpoint(stream)) {
-			commitOnlineSegment(session, transport, text);
-			recognizer.reset(stream);
+	// A batch request can contain an entire recording. Drain as we go so the
+	// online feature extractor only buffers one second plus its overlap.
+	for (let offset = 0; offset < audio.length; offset += ASR_SAMPLE_RATE) {
+		const samples = audio.length <= ASR_SAMPLE_RATE ? audio : audio.subarray(offset, offset + ASR_SAMPLE_RATE);
+		stream.acceptWaveform({ samples, sampleRate: ASR_SAMPLE_RATE });
+		while (recognizer.isReady(stream)) {
+			recognizer.decode(stream);
+			onDecode?.();
 		}
 	}
+}
+
+function finishOnlineStream(recognizer: SherpaOnlineRecognizer, stream: SherpaOnlineStream): string {
+	stream.acceptWaveform({ samples: ONLINE_TERMINAL_PADDING, sampleRate: ASR_SAMPLE_RATE });
+	stream.inputFinished();
+	while (recognizer.isReady(stream)) recognizer.decode(stream);
+	return recognizer.getResult(stream).text.trim();
 }
 
 async function pumpOnlineSession(
@@ -543,16 +582,21 @@ async function pumpOnlineSession(
 	await runOnModel(async () => {
 		if (session.cancelled) return;
 		const stream = (session.onlineStream ??= recognizer.createStream());
-		for (const audio of session.audioQueue) {
-			stream.acceptWaveform({ samples: audio, sampleRate: ASR_SAMPLE_RATE });
-			decodeOnlineStream(session, transport, recognizer, stream, false);
-		}
+		const onDecode = () => {
+			const text = recognizer.getResult(stream).text.trim();
+			if (text !== session.lastPartial) {
+				session.lastPartial = text;
+				transport.send({ type: "partial", id: session.id, text });
+			}
+			if (recognizer.isEndpoint(stream)) {
+				commitOnlineSegment(session, transport, text);
+				recognizer.reset(stream);
+			}
+		};
+		for (const audio of session.audioQueue) acceptOnlineAudio(recognizer, stream, audio, onDecode);
 		session.audioQueue.length = 0;
 		if (!session.ended) return;
-		stream.acceptWaveform({ samples: ONLINE_TERMINAL_PADDING, sampleRate: ASR_SAMPLE_RATE });
-		stream.inputFinished();
-		decodeOnlineStream(session, transport, recognizer, stream, true);
-		commitOnlineSegment(session, transport, recognizer.getResult(stream).text.trim());
+		commitOnlineSegment(session, transport, finishOnlineStream(recognizer, stream));
 		transport.send({ type: "stream_done", id: session.id, text: session.committed.join(" ") });
 		sessions.delete(session.id);
 	});
@@ -568,7 +612,7 @@ async function pumpSession(session: StreamingSession, transport: SttTransport): 
 	session.pumping = true;
 	try {
 		const model = await session.model;
-		if (model.engine === "sherpa" && model.mode === "online") {
+		if (model.engine !== "transformers" && model.mode === "online") {
 			// Audio or Stop can arrive while awaiting the model lock; drain again
 			// until neither queued audio nor an unfinished Stop remains.
 			while (!session.cancelled && sessions.get(session.id) === session) {

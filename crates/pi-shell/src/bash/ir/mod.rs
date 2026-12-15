@@ -531,6 +531,10 @@ impl Word {
 /// has no glob character when the whole has none. Unquoted expansions, a
 /// backslash in unquoted text and compound values are not decided here.
 fn glob_free(parts: &[Part]) -> bool {
+	if let [Part::Lit(bytes)] = parts {
+		return !bytes.contains(&b'\\') && !crate::bash::pattern::glob::glob_pattern_p(bytes);
+	}
+	// Glob syntax can span multiple literal parts.
 	let mut text = Vec::new();
 	for part in parts {
 		match part {

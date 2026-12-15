@@ -244,6 +244,12 @@ fn multiline_matches_merge_adjacent_lines_into_blocks() {
 	assert_eq!(lines("x\nfoo\nbar\n", "^bar", true, ml.clone()), ["3:bar"]);
 	assert!(lines("a\nb\n", "a.b", true, ml.clone()).is_empty());
 	assert_eq!(lines("a\nb\n", "a[^x]b", true, ml.clone()), ["1:a\nb"]);
+	assert_eq!(lines("aaab\nc\naa\nx\naa\n", r"a|b\nc", true, ml.clone()), [
+		"1:aaab\nc\naa",
+		"5:aa"
+	]);
+	// The last word boundary starts the next line and is its only match.
+	assert_eq!(lines("ax\ny y\nb", r"\b|x\ny", true, ml.clone()), ["1:ax\ny y\nb"]);
 	assert_eq!(lines("a\nb\nc\nd\nb\nc\n", r"b\nc|d", true, ml), ["2:b\nc\nd\nb\nc"]);
 	let ctx = SearchOptions { before: 1, after: 1, ..SearchOptions::default() };
 	assert_eq!(lines("a\nb\nc\nd\n", r"b\nc", true, ctx), ["1-a", "2:b\nc", "4-d"]);

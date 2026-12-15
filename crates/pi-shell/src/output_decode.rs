@@ -21,6 +21,8 @@
 //! the ACP switch is permanent, so once it has shown ACP text, later bytes
 //! that are also valid UTF-8 still decode as ACP.
 
+#[cfg(windows)]
+use std::borrow::Cow;
 use std::{str, sync::Arc};
 
 use crate::sys::{ByteDecoder, OutputDecoding};
@@ -243,8 +245,8 @@ const MAX_HELD_LINE: usize = 64 * 1024;
 /// bytes that are not UTF-8 there came through a builtin: `printf '\xeb'`,
 /// `cut` through a character, `cat` of a legacy file, or a native program's
 /// output passed along a pipeline (`dir | head`). With an ANSI fallback each
-/// line is judged on its own (see `judge_line`), so a stray byte cannot
-/// change any other line.
+/// line is judged on its own (see `LineDecoder::decode`), so a stray byte
+/// cannot change any other line.
 pub struct CaptureDecoder {
 	mode: CaptureMode,
 }
@@ -395,8 +397,14 @@ impl LineDecoder {
 				}
 				return out;
 			};
-			self.held.extend_from_slice(&bytes[..end]);
-			out.push_str(&self.decode(&self.held, self.encoding_for(&self.held)));
+			let suffix = &bytes[..end];
+			let line = if self.held.is_empty() {
+				suffix
+			} else {
+				self.held.extend_from_slice(suffix);
+				&self.held
+			};
+			out.push_str(&self.decode(line).0);
 			self.held.clear();
 			self.line = None;
 			out.push('\n');
@@ -427,8 +435,8 @@ impl LineDecoder {
 		let end = self.held.len() - keep;
 		let mut text = String::new();
 		if end > 0 {
-			let encoding = self.encoding_for(&self.held[..end]);
-			text = self.decode(&self.held[..end], encoding);
+			let (decoded, encoding) = self.decode(&self.held[..end]);
+			text = decoded.into_owned();
 			self.line = Some(encoding);
 		}
 		self.held.drain(..end);
@@ -437,36 +445,37 @@ impl LineDecoder {
 	}
 
 	fn finish(&mut self) -> String {
-		let text = self.decode(&self.held, self.encoding_for(&self.held));
+		let text = self.decode(&self.held).0.into_owned();
 		self.held.clear();
 		self.tail_kept = false;
 		self.line = None;
 		text
 	}
 
-	fn encoding_for(&self, bytes: &[u8]) -> LineEncoding {
-		self.line.unwrap_or_else(|| self.judge(bytes))
-	}
-
-	fn decode(&self, bytes: &[u8], encoding: LineEncoding) -> String {
-		match encoding {
-			LineEncoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+	/// Borrow valid text directly unless a partial flush already chose ANSI.
+	fn decode<'a>(&self, bytes: &'a [u8]) -> (Cow<'a, str>, LineEncoding) {
+		let encoding = match self.line {
+			Some(encoding) => encoding,
+			None => match str::from_utf8(bytes) {
+				Ok(text) => return (Cow::Borrowed(text), LineEncoding::Utf8),
+				Err(_) => self.judge_invalid(bytes),
+			},
+		};
+		let text = match encoding {
+			LineEncoding::Utf8 => String::from_utf8_lossy(bytes),
 			LineEncoding::Ansi => decode_codepage(self.codepage, bytes, 0)
-				.unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned()),
-		}
+				.map_or_else(|| String::from_utf8_lossy(bytes), Cow::Owned),
+		};
+		(text, encoding)
 	}
 
-	/// Judges one line, or the part of it from its first non-ASCII byte.
-	/// Valid UTF-8 is UTF-8. Otherwise it is ANSI text when it strict-decodes
+	/// A line that failed UTF-8 validation is ANSI text when it strict-decodes
 	/// in the code page and reads worse as UTF-8 — fewer valid multibyte
 	/// characters than invalid sequences — unless, in a multibyte page, its
 	/// only flaw is a character cut short at its end, as `cut -c` and
 	/// `head -c` leave. Anything else is UTF-8 with U+FFFD, so `ok\xeb` loses
 	/// one byte, not the lines after it.
-	fn judge(&self, bytes: &[u8]) -> LineEncoding {
-		if str::from_utf8(bytes).is_ok() {
-			return LineEncoding::Utf8;
-		}
+	fn judge_invalid(&self, bytes: &[u8]) -> LineEncoding {
 		let shape = Utf8Shape::of(bytes);
 		let cut_short_only = self.multibyte && shape.invalid == 0 && shape.cut_tail;
 		if !cut_short_only
@@ -827,6 +836,9 @@ mod tests {
 		let mut decoder = CaptureDecoder::with_codepage(936);
 		assert_eq!(decoder.push(b"\xe4\xb8\xad"), "");
 		assert_eq!(decoder.flush_line(), "中");
+		// A UTF-8 decision also lasts exactly to the newline, even when the
+		// remaining bytes alone would be judged as GBK.
+		assert_eq!(decoder.push(b"\xd6\xd0\n\xd6\xd0\n"), "\u{FFFD}\u{FFFD}\n中\n");
 
 		// A line judged ANSI at an idle flush stays ANSI to its newline: GBK
 		// `D2 BB` (一) after it is valid UTF-8 (һ) but belongs to the line.

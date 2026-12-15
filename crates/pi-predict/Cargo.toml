@@ -18,8 +18,10 @@ serde.workspace = true
 serde_json.workspace = true
 zstd.workspace = true
 
-# SmolLM2 runs on the GPU through candle's Metal backend on macOS; the
-# portable CPU decoder (src/smollm/cpu.rs) needs no ML framework.
+# Load Vulkan at runtime so machines without a loader can use the CPU decoder.
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 candle-core = { workspace = true, features = ["metal"] }
 candle-nn = { workspace = true, features = ["metal"] }

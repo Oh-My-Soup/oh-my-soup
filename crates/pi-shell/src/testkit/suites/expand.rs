@@ -345,6 +345,7 @@ fn unbound_elements_are_named_with_the_subscript_as_written() {
 		"set -u; a=([1]=x); i=3; echo ${a[i+4]}",
 		"set -u; x=1; echo ${#x[0]}",
 		"set -u; x=1; echo ${#x[@]}",
+		"set -u; echo ${#nosuch[*]}",
 		"set -u; echo ${#nosuch[1]}",
 		"set -u; a=([1]=x); echo ${a[7]@Q}",
 		"set -u; a=([1]=x); echo ${a@a} ${a[7]@a}",
@@ -358,6 +359,7 @@ fn unbound_elements_are_named_with_the_subscript_as_written() {
 		("", line("a[i+4]")),
 		("", line("x[0]")),
 		("", line("x")),
+		("", line("nosuch")),
 		("", line("nosuch[1]")),
 		("", line("a[7]")),
 		("", line("a[7]")),
@@ -579,6 +581,23 @@ fn indexed_subscripts_keep_single_quotes() {
 	assert_eq!(got[2], (String::new(), syntax("'1'")));
 	assert_eq!(got[3], (String::new(), syntax("' '")));
 	assert_eq!(got[4], (String::new(), syntax("'1'")));
+}
+
+#[test]
+fn array_length_counts_set_elements_including_empty_strings() {
+	assert_eq!(
+		out(
+			"declare -a e; declare -A h=(); s=''; echo ${#e[@]} ${#h[*]} ${#s[@]} ${#missing[*]}; \
+			 a=([3]='' [99]=word); h=([x]=one [y]='' [z]=three); declare -n r=a; set -u; echo \
+			 \"${#a[@]}\" ${#a[*]} ${#h[@]} \"${#h[*]}\" ${#r[@]}"
+		),
+		"0 0 1 0\n2 2 3 3 2\n"
+	);
+}
+
+#[test]
+fn array_length_before_a_substitution_keeps_the_pre_assignment_count() {
+	assert_eq!(out("a=(x); echo ${#a[@]} $((a[9]=2)) $(echo ok) ${#a[*]}"), "1 2 ok 2\n");
 }
 
 // Golden: bash 5.3.20 (upstream array.tests:238): `${#a[-n]}` before the

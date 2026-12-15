@@ -96,13 +96,14 @@ codegen-units = 16
 
 [profile.local]
 inherits = "release"
-lto = "thin"
-codegen-units = 16
+opt-level = 2
+lto = false
+codegen-units = 64
 incremental = true
 strip = false
 [profile.local.package."*"]
-opt-level = 3
-codegen-units = 16
+opt-level = 2
+codegen-units = 64
 
 # `release` codegen with symbols kept for `perf`/`samply`/Instruments. Full
 # opt-level so timings match production; only the binary size differs.

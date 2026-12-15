@@ -12,10 +12,10 @@ rust_library(
     name = "pi-predict",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),
-    # include_str!/include_bytes! inputs: the SmolLM2 preamble and the ngram
-    # web prior.
+    # Embedded SmolLM2 preamble, Slang compute kernels and ngram web prior.
     compile_data = glob([
         "src/**/*.txt",
+        "src/smollm/vulkan/decoder.spv",
         "data/*.bin.zst",
     ]),
     crate_name = "pi_predict",

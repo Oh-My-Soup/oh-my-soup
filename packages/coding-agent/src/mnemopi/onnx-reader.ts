@@ -1,6 +1,6 @@
 import { BinaryReader, WireType } from "@bufbuild/protobuf/wire";
 
-/** Only the ONNX fields needed to recover encoder parameters, not an executable graph. */
+/** Only the ONNX fields needed to recover model parameters, not an executable graph. */
 export interface OnnxNode {
 	op: string;
 	inputs: string[];
@@ -13,6 +13,8 @@ export interface OnnxTensor {
 	dims: number[];
 	dataType: number;
 	raw?: Uint8Array;
+	/** Single FLOAT, UINT8 or INT8 value encoded in float_data or int32_data. */
+	scalar?: number;
 	external?: { offset: number; length?: number };
 }
 
@@ -86,6 +88,8 @@ function readTensor(reader: BinaryReader): OnnxTensor {
 	const tensor: OnnxTensor = { name: "", dims: [], dataType: 0 };
 	let entries: Map<string, string> | undefined;
 	let location = 0;
+	let typedField: number | undefined;
+	let scalar: number | undefined;
 	while (reader.pos < reader.len) {
 		const [field, wire] = reader.tag();
 		if (field === 1 && wire === WireType.Varint) readDimension(reader, tensor.dims);
@@ -93,13 +97,31 @@ function readTensor(reader: BinaryReader): OnnxTensor {
 			const packed = new BinaryReader(reader.bytes());
 			while (packed.pos < packed.len) readDimension(packed, tensor.dims);
 		} else if (field === 2 && wire === WireType.Varint) tensor.dataType = reader.int32();
-		else if (field === 8 && wire === WireType.LengthDelimited) tensor.name = identifier(reader);
+		else if (field === 4 || field === 5) {
+			// Quantization parameters use repeated fields, packed or unpacked.
+			// Keep only a single value; never expand whole arrays into JS numbers.
+			const packed = wire === WireType.LengthDelimited;
+			if (!packed && wire !== (field === 4 ? WireType.Bit32 : WireType.Varint)) {
+				throw new Error("Invalid ONNX typed tensor wire type");
+			}
+			const data = packed ? new BinaryReader(reader.bytes()) : reader;
+			const value = field === 4 ? data.float() : data.int32();
+			scalar = typedField === undefined && (!packed || data.pos === data.len) ? value : undefined;
+			typedField = field;
+		} else if (field === 8 && wire === WireType.LengthDelimited) tensor.name = identifier(reader);
 		else if (field === 9 && wire === WireType.LengthDelimited) tensor.raw = reader.bytes();
 		else if (field === 13 && wire === WireType.LengthDelimited) {
 			entries ??= new Map();
 			readExternalEntry(new BinaryReader(reader.bytes()), entries);
 		} else if (field === 14 && wire === WireType.Varint) location = reader.int32();
 		else reader.skip(wire, field);
+	}
+	if (typedField !== undefined) {
+		if (tensor.raw || location !== 0 || entries) throw new Error(`${tensor.name}: conflicting ONNX tensor data`);
+		const type = tensor.dataType;
+		if ((typedField === 4 && type === 1) || (typedField === 5 && (type === 2 || type === 3))) {
+			tensor.scalar = scalar;
+		}
 	}
 	if (location !== 0 || entries) {
 		// FastEmbed has just one external sidecar. Never resolve a path supplied by the graph.

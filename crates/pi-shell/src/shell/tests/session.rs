@@ -1381,7 +1381,6 @@ replace = [{ pattern = "^.+$", replacement = "PWD" }]
 	assert_eq!(output, expected);
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn whole_command_exceeding_capture_cap_streams_raw_without_minimized() {
 	let root = unique_temp_dir("whole-cap");
@@ -1399,7 +1398,6 @@ async fn whole_command_exceeding_capture_cap_streams_raw_without_minimized() {
 	assert!(result.minimized.is_none());
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn segmented_printf_chain_preserves_raw_original_text() {
 	let root = unique_temp_dir("minimizer");
@@ -1419,6 +1417,24 @@ async fn segmented_printf_chain_preserves_raw_original_text() {
 	assert_eq!(minimized.text, format!("{}{}", "HI\n".repeat(200), world));
 	assert_eq!(minimized.input_bytes, (hello.len() + world.len()) as u32);
 	assert_eq!(minimized.output_bytes, ("HI\n".repeat(200).len() + world.len()) as u32);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn segmented_chain_keeps_raw_prefix_before_first_rewrite() {
+	let root = unique_temp_dir("minimizer-prefix");
+	let minimizer = printf_minimizer(&root.join("minimizer.toml"), None);
+	let command = format!("printf 'prefix\\n' ; printf '{}'", "hello\\n".repeat(200));
+	let (result, output) =
+		run_command_capture(&command, None, Some(minimizer), CancelToken::default()).await;
+	let _ = std::fs::remove_dir_all(&root);
+	let minimized = result
+		.minimized
+		.expect("second segment should be minimized");
+	assert_eq!(result.exit_code, Some(0));
+	assert_eq!(minimized.filter, "chain");
+	assert_eq!(output, format!("prefix\n{}", "hello\n".repeat(200)));
+	assert_eq!(minimized.original_text, output);
+	assert_eq!(minimized.text, format!("prefix\n{}", "HI\n".repeat(200)));
 }
 
 /// Regression: a quoted here-doc followed by another command must execute
@@ -1503,7 +1519,6 @@ async fn segmented_chain_with_redirect_executes_correctly() {
 	assert!(!output.contains("syntax error"));
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn segmented_chain_exceeding_aggregate_capture_cap_stays_raw() {
 	let root = unique_temp_dir("aggregate-cap");

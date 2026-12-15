@@ -1055,28 +1055,34 @@ impl CommandScope<'_> {
 	}
 }
 
+#[derive(Default)]
 struct ChainCapture {
 	original_text: String,
-	text:          String,
+	/// Absent until the first rewrite; before that the raw prefix suffices.
+	text:          Option<String>,
 	input_bytes:   usize,
-	changed:       bool,
 }
 
 impl ChainCapture {
-	const fn new() -> Self {
-		Self {
-			original_text: String::new(),
-			text:          String::new(),
-			input_bytes:   0,
-			changed:       false,
+	fn push(&mut self, original: String, input_bytes: usize, rewrite: Option<String>) {
+		if let Some(text) = self.text.as_mut() {
+			text.push_str(rewrite.as_deref().unwrap_or(&original));
+		} else if let Some(rewrite) = rewrite {
+			self.text = Some(if self.original_text.is_empty() {
+				rewrite
+			} else {
+				let mut text = String::with_capacity(self.original_text.len() + rewrite.len());
+				text.push_str(&self.original_text);
+				text.push_str(&rewrite);
+				text
+			});
 		}
-	}
-
-	fn push(&mut self, original: &str, original_input_bytes: usize, minimized: &str, changed: bool) {
-		self.original_text.push_str(original);
-		self.text.push_str(minimized);
-		self.input_bytes = self.input_bytes.saturating_add(original_input_bytes);
-		self.changed |= changed;
+		if self.original_text.is_empty() {
+			self.original_text = original;
+		} else {
+			self.original_text.push_str(&original);
+		}
+		self.input_bytes = input_bytes;
 	}
 }
 
@@ -1202,49 +1208,28 @@ async fn run_shell_command_single(
 	.await?;
 	let status = command_run.outcome.status;
 
-	let mut minimized_out = None;
-	if let Some(buffered) = command_run.buffered
+	// Overflow streams raw. A reported error can be hidden by a successful
+	// exit status, so never let a filter discard its diagnostic.
+	let minimized = if let Some(buffered) = command_run.buffered
+		&& !buffered.exceeded
+		&& !command_run.reported_error
 		&& let Some(config) = options.minimizer.as_ref()
+		&& let Ok(output) =
+			minimizer::engine::apply_without_original(&options.command, &buffered.text, status, config)
+		&& output.changed
 	{
-		// When the capture cap is exceeded the output was streamed raw and never
-		// buffered, so nothing was minimized — leave `minimized` absent, matching
-		// every other passthrough path and `apply_shell_minimizer`.
-		// A command that reported an error yet exited 0 (jq after an input that
-		// fails) is left whole: a filter may cut the error, and its exit-code
-		// gate cannot see it.
-		if !buffered.exceeded && !command_run.reported_error {
-			let minimized = match minimizer_mode {
-				minimizer::engine::MinimizerMode::WholeCommand => {
-					minimizer::apply(&options.command, &buffered.text, status, config)
-				},
-				minimizer::engine::MinimizerMode::None => {
-					minimizer::MinimizerOutput::passthrough(&buffered.text)
-				},
-				minimizer::engine::MinimizerMode::SegmentedChain => {
-					minimizer::MinimizerOutput::passthrough(&buffered.text)
-				},
-			};
-			// Surface telemetry only when the filter actually rewrote the output
-			// and kept the original buffer — same contract as
-			// `apply_shell_minimizer` in `pi-natives`. A supported filter that
-			// runs but leaves the output unchanged reports `changed: false` with
-			// no `original_text` and must NOT set `minimized`.
-			if minimized.changed
-				&& let Some(original_text) = minimized.original_text
-			{
-				let output_bytes = u32::try_from(minimized.text.len()).unwrap_or(u32::MAX);
-				minimized_out = Some(MinimizerResult {
-					filter: minimized.filter.to_string(),
-					text: minimized.text,
-					original_text,
-					input_bytes: u32::try_from(minimized.input_bytes).unwrap_or(u32::MAX),
-					output_bytes,
-				});
-			}
-		}
-	}
+		Some(MinimizerResult {
+			filter:        output.filter.to_string(),
+			input_bytes:   u32::try_from(output.input_bytes).unwrap_or(u32::MAX),
+			output_bytes:  u32::try_from(output.text.len()).unwrap_or(u32::MAX),
+			text:          output.text,
+			original_text: buffered.text,
+		})
+	} else {
+		None
+	};
 
-	Ok((status, minimized_out))
+	Ok((status, minimized))
 }
 
 /// The source of a chain segment whose failure must not trip `set -e`: the
@@ -1280,7 +1265,7 @@ async fn run_shell_command_segmented_chain(
 	};
 
 	let mut cwd = cwd;
-	let mut aggregate = Some(ChainCapture::new());
+	let mut aggregate = Some(ChainCapture::default());
 	let mut previous_succeeded = true;
 	let mut last_status = None;
 	let max_capture_bytes = config.max_capture_bytes as usize;
@@ -1334,17 +1319,20 @@ async fn run_shell_command_segmented_chain(
 				if next_input_bytes > max_capture_bytes {
 					aggregate = None;
 				} else {
-					let minimized = if command_run.reported_error {
-						minimizer::MinimizerOutput::passthrough(&buffered.text)
+					let rewrite = if !command_run.reported_error
+						&& let Ok(output) = minimizer::engine::apply_without_original(
+							&segment.command,
+							&buffered.text,
+							exit,
+							config,
+						)
+						&& output.changed
+					{
+						Some(output.text)
 					} else {
-						minimizer::apply(&segment.command, &buffered.text, exit, config)
+						None
 					};
-					capture.push(
-						&buffered.text,
-						buffered.input_bytes,
-						&minimized.text,
-						minimized.changed,
-					);
+					capture.push(buffered.text, next_input_bytes, rewrite);
 				}
 			}
 		} else if aggregate.is_some() {
@@ -1367,29 +1355,17 @@ async fn run_shell_command_segmented_chain(
 		trace.finish_segments(status);
 	}
 
-	let minimized_out = aggregate
-		// Only surface telemetry when the segmented chain actually rewrote the
-		// output; a `chain-noop` capture (`changed == false`) must yield `None`,
-		// matching the public `ShellRunResult.minimized` contract.
-		.filter(|capture| capture.changed)
-		.map(|capture| {
-			let minimized = minimizer::chain_output(
-				capture.text,
-				capture.original_text,
-				capture.input_bytes,
-				capture.changed,
-			);
-			MinimizerResult {
-				filter:        minimized.filter.to_string(),
-				text:          minimized.text,
-				original_text: minimized.original_text.unwrap_or_default(),
-				input_bytes:   u32::try_from(minimized.input_bytes).unwrap_or(u32::MAX),
-				output_bytes:  u32::try_from(minimized.output_bytes).unwrap_or(u32::MAX),
-			}
-		});
-	// A chain that overflowed the aggregate cap streamed its output raw and was
-	// not minimized — `minimized_out` stays `None`, matching the whole-command
-	// path and `apply_shell_minimizer`.
+	// Neither a raw overflow nor a chain without rewrites emits telemetry.
+	let minimized_out = aggregate.and_then(|capture| {
+		let text = capture.text?;
+		Some(MinimizerResult {
+			filter: "chain".to_string(),
+			original_text: capture.original_text,
+			input_bytes: u32::try_from(capture.input_bytes).unwrap_or(u32::MAX),
+			output_bytes: u32::try_from(text.len()).unwrap_or(u32::MAX),
+			text,
+		})
+	});
 
 	Ok((status, minimized_out))
 }

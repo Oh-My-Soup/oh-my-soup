@@ -447,9 +447,23 @@ impl Weights {
 		let eps = c.rms_norm_eps as f32;
 		let scale = 1.0 / (head_dim as f32).sqrt();
 		let my_tokens = share(n, tid, threads);
-		// Dequantized weight rows (two for SwiGLU) and per-token gate values.
-		let mut row = vec![0f32; 2 * hidden.max(inter)];
-		let mut gates = vec![0f32; n];
+		let my_slots = share(n * heads, tid, threads);
+		// The last assigned query sees the longest prefix.
+		let max_visible = my_slots
+			.clone()
+			.next_back()
+			.map_or(0, |s| pos + s / heads + 1);
+		let mut scores = Vec::with_capacity(max_visible);
+		// A single token uses Q8 directly and needs only one gate value.
+		let mut row = vec![0f32; if n == 1 { 0 } else { hidden.max(inter) }];
+		let mut single_gate = [0f32];
+		let mut batch_gates;
+		let gates: &mut [f32] = if n == 1 {
+			&mut single_gate
+		} else {
+			batch_gates = vec![0f32; n];
+			&mut batch_gates
+		};
 
 		// `out[l][j] = w_j · input[l]` for this worker's rows of `w`.
 		let matmul = |w: &Q8, input: &Shared<'_>, out: &Shared<'_>, row: &mut [f32]| {
@@ -495,8 +509,7 @@ impl Weights {
 				values.copy_from_slice(v);
 			}
 			barrier.wait();
-			let mut scores = Vec::new();
-			for slot in share(n * heads, tid, threads) {
+			for slot in my_slots.clone() {
 				let (l, head) = (slot / heads, slot % heads);
 				let visible = pos + l + 1;
 				let offset = (head / group) * head_dim;
@@ -550,12 +563,11 @@ impl Weights {
 				rms_norm(x, &layer.mlp_norm, eps, h);
 			}
 			barrier.wait();
-			// SwiGLU with gate and up rows side by side, so each worker
-			// finishes its activations without another step.
-			let (gate_row, up_row) = row.split_at_mut(hidden);
+			// Only gate values survive the up projection, so both reuse the same
+			// row.
 			for i in share(inter, tid, threads) {
-				row_times(&layer.gate, i, &b.h, n, gate_row, |l, value| gates[l] = value);
-				row_times(&layer.up, i, &b.h, n, up_row, |l, u| {
+				row_times(&layer.gate, i, &b.h, n, &mut row, |l, value| gates[l] = value);
+				row_times(&layer.up, i, &b.h, n, &mut row, |l, u| {
 					let g = gates[l];
 					// SAFETY: activation (l, i) belongs to this worker's rows.
 					unsafe { b.act.set(l * inter + i, g / (1.0 + (-g).exp()) * u) };

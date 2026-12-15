@@ -394,7 +394,6 @@ fn shell_test_lock() -> &'static TokioMutex<()> {
 
 /// Runs `command` under [`shell_test_lock`] and returns its result and
 /// output.
-#[cfg(unix)]
 async fn run_command_capture(
 	command: &str,
 	cwd: Option<&std::path::Path>,
@@ -422,7 +421,6 @@ async fn run_command_capture_within(
 
 /// Runs `command` and collects its streamed output; the caller holds
 /// [`shell_test_lock`].
-#[cfg(unix)]
 async fn capture_unlocked(
 	command: &str,
 	cwd: Option<&std::path::Path>,
@@ -446,7 +444,6 @@ async fn capture_unlocked(
 	(result, output)
 }
 
-#[cfg(unix)]
 fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
 	let mut path = std::env::temp_dir();
 	let nonce = std::time::SystemTime::now()
@@ -496,7 +493,6 @@ fn capture_on_runtime(
 	rx.recv_timeout(Duration::from_secs(5))
 }
 
-#[cfg(unix)]
 fn printf_minimizer(
 	settings_path: &std::path::Path,
 	max_capture_bytes: Option<u32>,
