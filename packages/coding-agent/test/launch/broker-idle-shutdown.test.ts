@@ -32,6 +32,15 @@ function startBroker(projectDir: string, runtimeDir: string, idleGraceMs: number
 }
 
 describe("daemon broker idle shutdown", () => {
+	it("does not acquire a new broker lease after a client closes during its first request", async () => {
+		using tempDir = TempDir.createSync("@oms-launch-close-");
+		const runtimeDir = path.join(tempDir.path(), "runtime");
+		const client = await createDaemonBrokerClient(tempDir.path(), { runtimeDir, idleGraceMs: 100 });
+		const pending = client.request({ op: "ping" });
+		client.close();
+		await expect(pending).rejects.toThrow("client is closed");
+	});
+
 	it("shuts down after its last persistent daemon exits with no clients", async () => {
 		using tempDir = TempDir.createSync("@oms-launch-idle-");
 		const projectDir = path.join(tempDir.path(), "project");

@@ -28,6 +28,8 @@ export interface CodingAgentCompileOptions {
 	 * compiles without one (probe builds that never load the addon).
 	 */
 	readonly native: NativeEmbedTarget | null;
+	/** Compile to machine code with the host Bun runtime instead of bundling JavaScript. */
+	readonly aot?: boolean;
 	/** Optional cross-compilation runtime target. */
 	readonly target?: Bun.Build.CompileTarget;
 	/** Optional unmodified Bun executable used as the standalone runtime template. */
@@ -57,9 +59,11 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 		const output = await Bun.build({
 			entrypoints: [options.entrypoint],
 			root: options.repoRoot,
+			...(options.aot ? { conditions: ["production"], deprecatedNamespaceObjectSetters: false } : {}),
 			external: [...COMPILED_EXTERNAL_DEPENDENCIES],
 			files: { ...nativeFiles, ...agyFiles },
 			define: {
+				...(options.aot ? { "process.env.NODE_ENV": JSON.stringify("production") } : {}),
 				"process.env.PI_COMPILED": JSON.stringify("true"),
 				"process.env.PI_DOCS_EMBED": JSON.stringify((await buildDocsIndexPayload()).payload),
 			},
@@ -77,14 +81,24 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			naming: { chunk: "chunks/[name]-[hash].[ext]" },
 			bytecode: false,
 			minify: {
-				identifiers: options.minifyIdentifiers ?? false,
+				identifiers: options.aot || (options.minifyIdentifiers ?? false),
+				syntax: options.aot,
+				whitespace: options.aot,
 				keepNames: true,
 			},
-			plugins: [createJsonParsePlugin(), camoufoxAssetsPlugin, await createLegacyPiVirtualModulePlugin()],
+			plugins: [
+				// AOT type-checks the plugin's generated JS as JSON instead of the original asset.
+				...(options.aot ? [] : [createJsonParsePlugin()]),
+				camoufoxAssetsPlugin,
+				await createLegacyPiVirtualModulePlugin(),
+			],
 			compile: {
+				// Trim unused runtime APIs, but retain disk imports for extensions and function
+				// source for browser callbacks serialized with Function.prototype.toString().
+				...(options.aot ? { aot: true, trim: true, allowCodeFromDisk: true } : {}),
 				// Bun's process-wide fetch User-Agent default. Any explicit
 				// provider fingerprint (Anthropic/Codex OAuth) still wins.
-				execArgv: [`--user-agent=${USER_AGENT}`],
+				execArgv: [...(options.aot ? ["--smol"] : []), `--user-agent=${USER_AGENT}`],
 				...(options.executablePath
 					? { executablePath: options.executablePath }
 					: options.target

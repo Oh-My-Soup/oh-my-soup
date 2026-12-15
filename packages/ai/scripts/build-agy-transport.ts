@@ -3,6 +3,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { parseArgs } from "node:util";
+import { visualStudioRoot } from "@oh-my-soup/pi-utils/build/windows";
+import { $which } from "@oh-my-soup/pi-utils/which";
 
 export interface AgyTransportBuildOptions {
 	out?: string;
@@ -27,10 +29,7 @@ export async function buildAgyTransport(options: AgyTransportBuildOptions = {}):
 					? `unknown-linux-${musl ? "musl" : "gnu"}`
 					: null;
 	if (!cpu || !targetOs) throw new Error(`Unsupported Antigravity transport target: ${platform}-${arch}`);
-	const triple =
-		targetOs === "windows"
-			? `${cpu}-pc-windows-${process.platform === "win32" && cpu === "x86_64" ? "gnu" : "msvc"}`
-			: `${cpu}-${targetOs}`;
+	const triple = targetOs === "windows" ? `${cpu}-pc-windows-msvc` : `${cpu}-${targetOs}`;
 	const filename = `agy-transport${targetOs === "windows" ? ".exe" : ""}`;
 	const executable = path.resolve(options.out ?? path.join(import.meta.dir, "../dist", filename));
 	const manifest = path.resolve(import.meta.dir, "../src/providers/agy-transport-rs/Cargo.toml");
@@ -48,36 +47,44 @@ export async function buildAgyTransport(options: AgyTransportBuildOptions = {}):
 		await fs.copyFile(prebuilt, executable);
 		return executable;
 	}
-	// The pinned Windows GNU Rust toolchain on this workstation crashes during
-	// startup. Cross-build the standalone binary with stable Rust and MinGW in
-	// WSL; the vendored BoringSSL links its C++ runtime statically.
-	if (process.platform === "win32" && triple === "x86_64-pc-windows-gnu") {
-		const script = [
-			"set -euo pipefail",
-			'manifest="$(wslpath -u "$1")"',
-			'output="$(wslpath -u "$2")"',
-			// oxlint-disable-next-line eslint/no-template-curly-in-string -- Bash expands this, not Bun.
-			'export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/' + cacheKey + '}"',
-			"export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc",
-			"export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc",
-			"export CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++",
-			'cargo +stable build --locked --release --target x86_64-pc-windows-gnu --manifest-path "$manifest"',
-			'cp "$CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/agy-transport.exe" "$output"',
-		].join("; ");
-		const command = ["wsl", "-e", "bash", "-lc", script, "_", manifest, executable];
-		const proc = Bun.spawn(command, { stdout: "inherit", stderr: "inherit" });
-		if ((await proc.exited) !== 0) throw new Error(`Antigravity transport build failed: ${command[0]}`);
-	} else {
-		const targetDir = process.env.CARGO_TARGET_DIR ?? path.join(os.homedir(), ".cache", cacheKey);
-		const command = ["cargo", "build", "--locked", "--release", "--target", triple, "--manifest-path", manifest];
-		const proc = Bun.spawn(command, {
-			env: { ...process.env, CARGO_TARGET_DIR: targetDir },
-			stdout: "inherit",
-			stderr: "inherit",
-		});
-		if ((await proc.exited) !== 0) throw new Error(`Antigravity transport build failed: ${triple}`);
-		await fs.copyFile(path.join(targetDir, triple, "release", filename), executable);
+	const targetDir = process.env.CARGO_TARGET_DIR ?? path.join(os.homedir(), ".cache", cacheKey);
+	const env: NodeJS.ProcessEnv = { ...process.env, CARGO_TARGET_DIR: targetDir };
+	if (process.platform === "win32" && targetOs === "windows") {
+		// Match the release MSVC build: btls-sys selects /MT when Rust links the CRT statically.
+		env.RUSTFLAGS ??= "-C target-feature=+crt-static";
+		env.CMAKE_GENERATOR ??= "Ninja";
+		// Cargo finds MSVC itself, but libclang also needs the SDK headers from the developer prompt.
+		if (!env.INCLUDE) {
+			const root = await visualStudioRoot();
+			if (!root) throw new Error("Install Visual Studio C++ Build Tools with the Windows SDK.");
+			const devCmd = path.join(root, "Common7", "Tools", "VsDevCmd.bat");
+			const arch = cpu === "x86_64" ? "x64" : "arm64";
+			const setup = Bun.spawnSync(
+				["cmd.exe", "/d", "/s", "/c", `call "${devCmd}" -no_logo -arch=${arch} >nul && set INCLUDE && set PATH`],
+				{ windowsVerbatimArguments: true, stderr: "inherit" },
+			);
+			if (setup.exitCode !== 0) throw new Error(`Failed to initialize ${devCmd} for ${arch}`);
+			for (const line of setup.stdout.toString().split(/\r?\n/)) {
+				const match = /^(INCLUDE|PATH)=(.*)$/i.exec(line);
+				if (match) env[match[1].toUpperCase()] = match[2];
+			}
+		}
+		const programFiles = process.env.ProgramFiles ?? "C:\\Program Files";
+		const local = process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
+		env.PATH = [
+			env.PATH,
+			path.join(programFiles, "LLVM", "bin"),
+			path.join(programFiles, "NASM"),
+			path.join(local, "Programs", "NASM"),
+		].join(path.delimiter);
+		if (cpu === "x86_64" && !$which("nasm", { PATH: env.PATH })) {
+			throw new Error("Install NASM and add it to PATH to build the Windows x64 Antigravity transport.");
+		}
 	}
+	const command = ["cargo", "build", "--locked", "--release", "--target", triple, "--manifest-path", manifest];
+	const proc = Bun.spawn(command, { env, stdout: "inherit", stderr: "inherit" });
+	if ((await proc.exited) !== 0) throw new Error(`Antigravity transport build failed: ${triple}`);
+	await fs.copyFile(path.join(targetDir, triple, "release", filename), executable);
 	return executable;
 }
 

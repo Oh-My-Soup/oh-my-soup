@@ -346,7 +346,6 @@ export async function runPredictCompare(): Promise<void> {
 	} finally {
 		overlay.hide();
 		ui.stop();
-		// The daemon socket and the global broker lease would keep the process alive.
 		closeTextPrediction();
 		await closeDaemonClients();
 	}

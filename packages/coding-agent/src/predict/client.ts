@@ -95,6 +95,9 @@ class DaemonConnection {
 				this.#pending.clear();
 			},
 		);
+		// Each pending request has a referenced timeout. An idle editor connection
+		// must not keep an otherwise finished CLI process (and its broker) running.
+		connection.unref();
 	}
 
 	request(build: (id: number) => TextPredictRequest, timeoutMs: number): Promise<TextPredictResponse> {
@@ -223,6 +226,7 @@ class TextPredictionClient {
 	close(): void {
 		this.#connection?.close();
 		this.#connection = undefined;
+		this.#connecting = undefined;
 	}
 
 	/**
@@ -268,6 +272,10 @@ class TextPredictionClient {
 		if (Date.now() < this.#retryAt) return Promise.reject(new Error("text-predict daemon unavailable"));
 		const connecting = ensureDaemon(getAgentDir()).then(
 			connection => {
+				if (this.#connecting !== connecting) {
+					connection.close();
+					throw new Error("Text prediction client closed");
+				}
 				this.#connection = connection;
 				this.#connecting = undefined;
 				return connection;

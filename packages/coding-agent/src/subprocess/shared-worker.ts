@@ -12,7 +12,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Subprocess } from "bun";
 import { IpcConnection, ipcEndpoint } from "@oh-my-soup/pi-natives";
-import { logger, toError } from "@oh-my-soup/pi-utils";
+import { acquireFileLock, logger, toError } from "@oh-my-soup/pi-utils";
 import type { RefCountedWorkerHandle } from "./worker-client";
 
 const CONNECT_TIMEOUT_MS = 3_000;
@@ -306,9 +306,10 @@ async function awaitSpawnedWorker(
 
 /**
  * Connect to the worker called `name` under `runtimeDir`, spawning it when
- * absent or replacing it when its launch tag is stale. A concurrent oms
- * process may win the spawn race; our child then fails to bind (`EADDRINUSE`)
- * and exits while the probe adopts the winner.
+ * absent or replacing it when its launch tag is stale. Serialize the probe
+ * through the first pong, not just bind: concurrent starters must not spawn
+ * redundant workers or truncate one another's log. The OS releases the
+ * Windows mutex / Linux abstract socket if the starter dies.
  */
 export async function connectSharedWorker<Req, Res>(
 	launch: SharedWorkerLaunch,
@@ -318,11 +319,28 @@ export async function connectSharedWorker<Req, Res>(
 	await fs.promises.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
 	const endpoint = ipcEndpoint(runtimeDir, name);
 	const logPath = sharedWorkerLogPath(runtimeDir, name);
-	const probed = await probeSharedWorker(endpoint, launch.tag);
-	if (probed.kind === "live") return createSocketWorkerHandle(probed.channel, logPath);
-	if (probed.kind === "stale") await waitForEndpointRelease(endpoint);
-	const spawned = await launch.spawn(endpoint, logPath);
-	return createSocketWorkerHandle(await awaitSpawnedWorker(launch, spawned, endpoint, READY_TIMEOUT_MS), logPath);
+	const lease = await acquireFileLock(logPath, {
+		retries: Math.ceil((READY_TIMEOUT_MS + SHUTDOWN_WAIT_MS) / PROBE_INTERVAL_MS) + 1,
+		retryDelayMs: PROBE_INTERVAL_MS,
+	});
+	try {
+		const probed = await probeSharedWorker(endpoint, launch.tag);
+		if (probed.kind === "live") return createSocketWorkerHandle(probed.channel, logPath);
+		if (probed.kind === "stale") await waitForEndpointRelease(endpoint);
+		const spawned = await launch.spawn(endpoint, logPath);
+		try {
+			return createSocketWorkerHandle(
+				await awaitSpawnedWorker(launch, spawned, endpoint, READY_TIMEOUT_MS),
+				logPath,
+			);
+		} catch (error) {
+			// A detached child that never bound its endpoint has no idle timer.
+			if (spawned.proc.exitCode === null) spawned.proc.kill("SIGKILL");
+			throw error;
+		}
+	} finally {
+		lease.release();
+	}
 }
 
 /**

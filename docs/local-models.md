@@ -44,11 +44,13 @@ The tiny-model CLI and source registry retain **title** and **memory** groupings
   ONNX and MLX workers for the same model can coexist. The first oms process that needs
   the pair spawns it detached (log next to the socket, `<model>-<backend>.log`);
   other oms processes connect, so weights are not duplicated per oms instance.
-  Nothing supervises it: the worker exits on its own
-  after 15 minutes without a request (`OMS_TINY_WORKER_IDLE_MS` overrides the window for tests),
-  unlinks its socket, and the next request from any oms process spawns a fresh one. Concurrent
-  spawns race on a `.bind.lock` file lock: the loser sees a live socket and exits while its parent
-  adopts the winner. `ping` returns a launch tag (`<oms version>|onnx|<device>|<dtype>` or
+  The worker exits after 15 minutes without a request (`OMS_TINY_WORKER_IDLE_MS` overrides
+  the window for tests). With no connected clients, it finishes any in-flight work and
+  allows five seconds for reconnection before exiting (MLX checks every five seconds).
+  The next request starts a fresh worker. A per-worker OS lock serializes startup through
+  the first successful ping: a Windows named mutex, a Linux abstract Unix socket, or
+  `flock` on other Unix systems. The OS releases the lock if the starter dies.
+  `ping` returns a launch tag (`<oms version>|onnx|<device>|<dtype>` or
   `mlx|<mlx-lm version>|<script crc>`), so an oms upgrade or a changed
   `providers.tinyModelDevice`/`providers.tinyModelDtype` replaces a stale ONNX worker;
   MLX replacement follows its runtime version/script tag. Concurrent ONNX clients with

@@ -1,0 +1,75 @@
+name: Build experimental AOT binary
+
+on:
+   workflow_dispatch:
+      inputs:
+         runner:
+            description: Native build host (Bun AOT cannot cross-compile)
+            type: choice
+            required: true
+            default: ubuntu-22.04
+            options:
+               - ubuntu-22.04
+               - ubuntu-24.04-arm
+               - windows-2025
+               - macos-15
+               - macos-15-intel
+
+permissions:
+   contents: read
+
+jobs:
+   build:
+      runs-on: ${{ inputs.runner }}
+      timeout-minutes: 90
+      env:
+         OMS_NATIVE_CARGO_PROFILE: ci
+         CMAKE_GENERATOR: Ninja
+      steps:
+         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version: canary
+              no-cache: true
+         - name: Install Linux build dependencies
+           if: runner.os == 'Linux'
+           run: |
+              sudo apt-get update
+              sudo apt-get install -y clang libclang-dev llvm-dev ninja-build libssl-dev pkg-config
+              echo "LIBCLANG_PATH=$(llvm-config --libdir)" >> "$GITHUB_ENV"
+         - name: Configure Xcode and Ninja
+           if: runner.os == 'macOS'
+           run: |
+              command -v ninja || brew install ninja
+              echo "LIBCLANG_PATH=$(dirname "$(xcrun --find clang)")/../lib" >> "$GITHUB_ENV"
+         - name: Configure Windows native tools
+           if: runner.os == 'Windows'
+           shell: pwsh
+           run: |
+              choco install nasm --yes --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              "LIBCLANG_PATH=$(Split-Path (Get-Command clang.exe -ErrorAction Stop).Source)" >> $env:GITHUB_ENV
+              "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
+         - run: bun install --frozen-lockfile --ignore-scripts
+         # Canary's minifier produces different viewer bytes than the release Bun pin.
+         - run: bun run gen:export-viewer --write
+         - run: bun run build:native
+         - run: bun run build:aot
+         - name: Smoke test standalone binary
+           shell: bash
+           env:
+              OMS_SMOKE_REQUIRE_AGY_TRANSPORT: "1"
+           run: |
+              binary="$PWD/packages/coding-agent/dist/oms-aot${{ runner.os == 'Windows' && '.exe' || '' }}"
+              cd "$RUNNER_TEMP"
+              "$binary" --version
+              "$binary" --smoke-test
+         - name: Preserve executable permissions
+           if: runner.os != 'Windows'
+           run: tar -czf oms-aot.tar.gz -C packages/coding-agent/dist oms-aot
+         - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: oms-aot-${{ runner.os }}-${{ runner.arch }}
+              path: ${{ runner.os == 'Windows' && 'packages/coding-agent/dist/oms-aot.exe' || 'oms-aot.tar.gz' }}
+              if-no-files-found: error
+              retention-days: 7

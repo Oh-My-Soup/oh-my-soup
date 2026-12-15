@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Build a separate `oms-aot` executable for the current platform with `bun run build:aot`, including minification and trimming unused Bun and Node.js APIs.
+
+### Fixed
+
+- Idle broker and prediction connections no longer keep completed commands running or reopen after shutdown.
+- Concurrent sessions share one model worker startup, and unused model workers exit shortly after the last client disconnects.
+
 ## [18.20.11] - 2026-12-11
 
 ### Fixed

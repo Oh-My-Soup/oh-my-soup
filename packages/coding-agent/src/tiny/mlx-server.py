@@ -53,6 +53,7 @@ COMPLETE_MARKER = ".oms-complete.json"
 PROGRESS_INTERVAL_S = 0.1
 CHUNK_BYTES = 1 << 20
 IDLE_POLL_S = 5.0
+DISCONNECTED_GRACE_S = 5.0
 
 
 def log(message):
@@ -223,6 +224,7 @@ class Server:
         self.activity_lock = threading.Lock()
         self.last_activity = time.monotonic()
         self.in_flight = 0
+        self.connections = 0
         self.socket_path = None
 
     def _touch(self, delta):
@@ -242,9 +244,9 @@ class Server:
         while True:
             time.sleep(IDLE_POLL_S)
             with self.activity_lock:
-                idle = self.in_flight == 0 and time.monotonic() - self.last_activity >= self.idle_seconds
-            if idle:
-                self._exit(f"idle for {self.idle_seconds:.0f}s")
+                window = self.idle_seconds if self.connections else min(self.idle_seconds, DISCONNECTED_GRACE_S)
+                if self.in_flight == 0 and time.monotonic() - self.last_activity >= window:
+                    self._exit(f"idle for {window:.0f}s")
 
     def handle(self, emit, req):
         kind = req.get("type")
@@ -291,6 +293,11 @@ class Server:
         except (BrokenPipeError, ConnectionResetError, OSError):
             # Client went away mid-request; nothing left to report to.
             pass
+        finally:
+            with self.activity_lock:
+                self.connections -= 1
+                if not self.connections:
+                    self.last_activity = time.monotonic()
 
     def _bind(self, socket_path):
         """Clear a stale socket file (dead predecessor) but defer to a live one (a concurrent spawn that won)."""
@@ -330,6 +337,10 @@ class Server:
         sys.stdout.flush()
         while True:
             conn, _ = server.accept()
+            with self.activity_lock:
+                if not self.connections:
+                    self.last_activity = time.monotonic()
+                self.connections += 1
             threading.Thread(target=self.serve_connection, args=(conn,), daemon=True).start()
 
 

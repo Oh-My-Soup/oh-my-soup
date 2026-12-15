@@ -427,9 +427,14 @@ bun dev       # run the CLI from source
 | `bun dev -- --version` | Non-interactive smoke check |
 | `bun check` | Typecheck (never use `tsc` directly) |
 | `bun run build:native` | Rebuild the Rust/N-API addon after crate changes |
+| `bun run build:aot` | Build `packages/coding-agent/dist/oms-aot` (`.exe` on Windows) with Bun's experimental [ahead-of-time compiler](https://bun.com/docs/compiler/aot), production minification and [unused runtime API trimming](https://bun.com/docs/compiler/size) |
 | `bun run test:rs` | Rust tests (`cargo nextest` plus a doctest pass) |
 | `bun run gen:compat` | Recompile the KDL model-policy tree into `rules.json` |
 | `bash crates/pi-edit/fuzz/run.sh smoke 50` | Regenerate fixture-based edit seeds, sample staging success, and run both coverage-guided fuzz targets |
+
+After `bun setup`, `bun run build:aot` requires a Bun release with `bun compile` support. Windows builds use Visual Studio C++ Build Tools with the Windows SDK, CMake, Ninja, LLVM and (on x64) NASM. No WSL is required. AOT builds for the host only: leave `CROSS_TARGET` and `BUN_COMPILE_EXECUTABLE_PATH` unset. Run `packages/coding-agent/dist/oms-aot --smoke-test` to check the embedded assets and workers.
+
+For a hosted build, select **Actions → Build experimental AOT binary → Run workflow** and choose a native runner. The workflow uses Bun canary, builds the native addon and transport, and uploads the smoke-tested executable as a seven-day artifact (`.exe` on Windows, `.tar.gz` on Linux and macOS). It does not publish a release.
 
 Nix users get the pinned toolchains and native build dependencies with `nix develop`; `bun run gen:nix` regenerates `nix/bun.nix` after dependency changes.
 

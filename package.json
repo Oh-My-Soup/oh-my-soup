@@ -79,6 +79,7 @@
 		"meta": "bun --cwd=packages/metaharness run dev",
 		"claude:trace": "bun scripts/claude-trace.ts",
 		"build": "bun run --workspaces --if-present build",
+		"build:aot": "bun --cwd=packages/coding-agent run build:aot",
 		"build:native": "bun --cwd=packages/natives run build",
 		"test": "bun scripts/ci-test-ts.ts local",
 		"test:ts": "bun scripts/ci-test-ts.ts local-ts",

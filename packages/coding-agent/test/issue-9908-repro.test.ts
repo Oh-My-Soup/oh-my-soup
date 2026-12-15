@@ -27,7 +27,7 @@ import {
 const MODEL = "fast-bge-small-en-v1.5";
 
 describe("issue #9908 — one embedding server per model, freed once idle", () => {
-	it("serves every client from a single server process that exits after the idle window", async () => {
+	it("starts one server for concurrent clients, reuses it, and exits after the last client leaves", async () => {
 		const runtimeDir = await fs.mkdtemp(path.join(os.tmpdir(), "oms-embed-9908-"));
 		const spawned: SpawnedWorker[] = [];
 		const base = mnemopiEmbedLaunch(MODEL, { [MNEMOPI_EMBED_IDLE_MS_ENV]: "2000" });
@@ -40,21 +40,16 @@ describe("issue #9908 — one embedding server per model, freed once idle", () =
 			},
 		};
 		const name = mnemopiEmbedServerName(MODEL, path.join(runtimeDir, "cache"));
+		const connect = () =>
+			connectSharedWorker<MnemopiEmbedServerRequest, MnemopiEmbedServerResponse>(launch, runtimeDir, name);
 		try {
-			const sessionA = await connectSharedWorker<MnemopiEmbedServerRequest, MnemopiEmbedServerResponse>(
-				launch,
-				runtimeDir,
-				name,
-			);
-			const sessionB = await connectSharedWorker<MnemopiEmbedServerRequest, MnemopiEmbedServerResponse>(
-				launch,
-				runtimeDir,
-				name,
-			);
+			const [sessionA, sessionB] = await Promise.all([connect(), connect()]);
+			const sessionC = await connect();
 			expect(spawned).toHaveLength(1);
 
 			await sessionA.terminate();
 			await sessionB.terminate();
+			await sessionC.terminate();
 			const server = spawned[0]!;
 			// Spawned detached and unref'd; hold the loop while awaiting its idle exit.
 			server.proc.ref();

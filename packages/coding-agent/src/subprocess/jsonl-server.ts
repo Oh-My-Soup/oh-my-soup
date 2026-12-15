@@ -1,6 +1,9 @@
 import { type IpcConnection, IpcServer } from "@oh-my-soup/pi-natives";
 import { logger, postmortem } from "@oh-my-soup/pi-utils";
 
+// Allow a client handoff without retaining an unowned model for the full warm-cache window.
+const DISCONNECTED_GRACE_MS = 5_000;
+
 /** Writes one JSON line back to the connection a request arrived on. */
 export interface JsonLineReply<Res> {
 	send(message: Res): void;
@@ -63,12 +66,13 @@ export class JsonLineServer<Req, Res> {
 	/** Count `work` as in flight, holding off idle exit until it settles. */
 	async busy<T>(work: () => Promise<T>): Promise<T> {
 		this.#inFlight += 1;
-		this.#armIdle();
+		// The last completion restarts the idle window, even if its client has gone.
+		if (this.#inFlight === 1) clearTimeout(this.#idleTimer);
 		try {
 			return await work();
 		} finally {
 			this.#inFlight -= 1;
-			this.#armIdle();
+			if (this.#inFlight === 0) this.#armIdle();
 		}
 	}
 
@@ -80,6 +84,7 @@ export class JsonLineServer<Req, Res> {
 
 	#accept(connection: IpcConnection): void {
 		this.#connections.add(connection);
+		if (this.#connections.size === 1) this.#armIdle();
 		const reply: JsonLineReply<Res> = { send: message => connection.send(JSON.stringify(message)) };
 		connection.start(
 			line => {
@@ -92,19 +97,19 @@ export class JsonLineServer<Req, Res> {
 				}
 				this.#options.onRequest(request, reply);
 			},
-			() => this.#connections.delete(connection),
+			() => {
+				if (this.#connections.delete(connection) && this.#connections.size === 0) this.#armIdle();
+			},
 		);
 	}
 
 	#armIdle(): void {
+		if (this.#stopping || this.#inFlight > 0) return;
 		clearTimeout(this.#idleTimer);
-		this.#idleTimer = setTimeout(() => {
-			if (this.#inFlight > 0) {
-				this.#armIdle();
-				return;
-			}
-			this.exit(`idle for ${this.#options.idleMs}ms`);
-		}, this.#options.idleMs);
+		const idleMs = this.#connections.size
+			? this.#options.idleMs
+			: Math.min(this.#options.idleMs, DISCONNECTED_GRACE_MS);
+		this.#idleTimer = setTimeout(() => this.exit(`idle for ${idleMs}ms`), idleMs);
 	}
 
 	#shutdown(): Promise<void> {

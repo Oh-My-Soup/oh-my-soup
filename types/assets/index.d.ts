@@ -13,6 +13,12 @@ declare module "*.py" {
 	export default content;
 }
 
+// Eval preludes are JavaScript source imported with { type: "text" }.
+declare module "*/prelude.js" {
+	const content: string;
+	export default content;
+}
+
 declare module "*.java" {
 	const content: string;
 	export default content;

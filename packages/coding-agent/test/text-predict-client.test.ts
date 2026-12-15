@@ -66,6 +66,14 @@ async function serveDaemon(version: string): Promise<string[]> {
 }
 
 describe("text-predict client against a daemon from another oms version", () => {
+	it("does not send a completion on a connection that arrives after the editor closes", async () => {
+		const received = await serveDaemon(VERSION);
+		const prediction = requestTextPrediction("ngram", "please ", "re");
+		closeTextPrediction();
+		await expect(prediction).rejects.toThrow();
+		expect(received).not.toContain("complete");
+	});
+
 	it("uses a daemon from a newer oms instead of shutting it down", async () => {
 		// After an in-place upgrade, a session still running the old build must not
 		// stop the daemon every session on the new build is using.

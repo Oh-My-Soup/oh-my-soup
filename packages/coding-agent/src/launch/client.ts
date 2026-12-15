@@ -141,6 +141,7 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		if (this.#closed) throw new Error("Daemon broker client is closed");
 		if (signal?.aborted) throw new Error("Daemon broker request aborted");
 		await this.#connect();
+		if (this.#closed) throw new Error("Daemon broker client is closed");
 		const socket = this.#socket;
 		if (!socket || socket.closed) throw new Error("Daemon broker socket is unavailable");
 
@@ -275,6 +276,7 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		// replacement broker may have started from a different file, or a deleted
 		// runtime dir may need a fresh one before any broker can start.
 		this.#token = await readOrCreateToken(this.#runtimeDir);
+		if (this.#closed) return;
 		try {
 			this.#bindSocket(await IpcConnection.connect(this.#endpoint, { framing: "lines", timeoutMs: 250 }));
 			return;
@@ -283,10 +285,11 @@ class SocketDaemonClient implements DaemonBrokerClient {
 			// process-owned lease selects one winner before any candidate touches
 			// the socket.
 		}
+		if (this.#closed) return;
 		this.#spawnBroker();
 		const deadline = Date.now() + CONNECT_TIMEOUT_MS;
 		let lastError: Error | undefined;
-		while (Date.now() < deadline) {
+		while (!this.#closed && Date.now() < deadline) {
 			try {
 				this.#bindSocket(await IpcConnection.connect(this.#endpoint, { framing: "lines", timeoutMs: 250 }));
 				return;
@@ -321,6 +324,11 @@ class SocketDaemonClient implements DaemonBrokerClient {
 	}
 
 	#bindSocket(socket: IpcConnection): void {
+		// close() can race a native dial. Never resurrect a released broker lease.
+		if (this.#closed) {
+			socket.destroy();
+			return;
+		}
 		this.#socket = socket;
 		socket.start(
 			line => this.#onLine(line),
@@ -331,6 +339,8 @@ class SocketDaemonClient implements DaemonBrokerClient {
 				this.#scheduleCompletionReconnect();
 			},
 		);
+		// Pending RPC deadlines keep the loop alive. A cached lease alone must not.
+		socket.unref();
 	}
 
 	#onLine(line: string): void {
@@ -486,9 +496,9 @@ export async function daemonClientForGlobal(service: string): Promise<DaemonBrok
 export async function closeDaemonClients(): Promise<void> {
 	const pending = [...sharedClients.values()];
 	sharedClients.clear();
-	for (const client of await Promise.all(pending)) client.close();
 	cancelExitCleanup?.();
 	cancelExitCleanup = undefined;
+	await Promise.all(pending.map(async client => (await client).close()));
 }
 
 /** Exercise worker-host broker startup and authenticated RPC for distribution smoke tests. */

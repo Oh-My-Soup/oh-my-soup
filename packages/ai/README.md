@@ -1218,9 +1218,11 @@ Rust/wreq helper. Source checkouts build it with
 `bun run --cwd packages/ai build:agy-transport`; installed SDK packages use
 `bun run --cwd node_modules/@oh-my-soup/pi-ai build:agy-transport`.
 Install Rust (the checkout's pinned toolchain, or stable for SDK packages),
-a C++ compiler, CMake, Clang/libclang, and NASM first.
-On Windows x64, the build uses WSL with stable Rust, MinGW-w64 C/C++,
-CMake, Clang/libclang, and NASM, then copies back a standalone `.exe`.
+a C++ compiler, CMake, Ninja, and Clang/libclang first.
+Windows builds use MSVC and the Windows SDK directly, without WSL. Install
+Visual Studio's Desktop development with C++ workload, LLVM, and (on x64)
+NASM. The build looks for NASM on `PATH`, in `%ProgramFiles%\NASM`, and in
+`%LOCALAPPDATA%\Programs\NASM`.
 `bun run setup` also builds the helper. Compiled CLI builds embed their
 target's helper; cross-target builds require that target's Rust and C++ tools.
 The pinned BoringSSL patches and descriptor assets ship with the SDK; do not
