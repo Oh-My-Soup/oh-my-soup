@@ -10,7 +10,7 @@ vmon sandboxes share no filesystem: every job forks the same `oms-ci` snapshot a
 | bun package store | `~/.bun/install/cache` in the template; `bun-<os>-<lockhash>` Actions cache entry | template build; main's GitHub-hosted jobs (`bun-cache-warm.yml`, release jobs) | vmon jobs (template); GitHub-hosted jobs (Actions cache) |
 | Cargo registry | `~/.cargo/registry` in the template | template build | `check` (`cargo fetch --locked`, then offline `cargo deny`) |
 | linux-x64 addon pair | Actions cache `natives-linux-x64-v1-<native inputs hash>` | main's `native_addons` | PR `native_addons` |
-| Addons within a run | workflow artifacts `natives-linux-x64`, `native-addons` (1 day) | `native_addons`, `native_addons_cross` | test and release jobs (`.github/actions/native-artifacts`) |
+| Addons within a run | workflow artifacts `natives-linux-x64` (pair) and one `natives-<target>` per cross target (1 day) | `native_addons`, non-PR `native_addons_cross` matrix | test and release jobs download only matching artifacts (`.github/actions/native-artifacts`) |
 
 Template caches are refreshed by rebuilding `oms-ci` ([02-oms-ci-template.md](02-oms-ci-template.md#2-freshness)).
 
@@ -24,7 +24,7 @@ Inspect or drop entries with `vmon admin ci caches --repo <OWNER>/<REPO>` and `v
 
 When the node serves it, the vmon runner exports `VMON_CACHE_URL` to every step; the node then serves a per-repository Bazel HTTP cache at `$VMON_CACHE_URL/bazel`. [`.github/actions/bazel-cache`](../../.github/actions/bazel-cache/action.yml) writes a bazelrc fragment (`rc` output) for `bazelisk --bazelrc=…`:
 
-- not a vmon runner (`VMON_CI` unset): `--config=ci` only, uncached;
+- not a vmon runner (`VMON_CI` unset): `--config=ci` with disk and repository caches restored through Actions cache. Each non-PR `native_addons_cross` matrix leg runs on a separate runner and uses its artifact name (the Bazel label without `//:`, e.g. `natives-linux-musl-arm64`) as its hosted cache scope, with `linux` as the fallback;
 - vmon runner: `--config=ci`, `--repository_cache=/opt/bazel-repo-cache`, `--repo_env=OMS_XWIN_CACHE_DIR=/opt/bazel-repo-cache/xwin` (template-baked, [02-oms-ci-template.md](02-oms-ci-template.md#1-what-oms-ci-adds));
 - plus, with `VMON_CACHE_URL` set: `--remote_cache=$VMON_CACHE_URL/bazel` with `--config=cache-rw` on branch and tag events or `--config=cache-ro` on `pull_request*` events (the node answers 403 to uploads from pull request jobs). Without `VMON_CACHE_URL` the step warns and builds without a remote cache.
 

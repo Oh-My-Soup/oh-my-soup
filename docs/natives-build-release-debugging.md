@@ -190,7 +190,7 @@ bazelisk --bazelrc="$rc" build --config=rustfmt //crates/...
 - `--config=clippy-ported` retains zero rustc warnings while allowing the clippy groups permitted by the ported `pi-builtins` manifest.
 - `--config=rustfmt` = rustfmt aspect against the workspace `rustfmt.toml`.
 
-On main, `native_addons` builds `NATIVES_X64_TARGETS` and `native_addons_cross` builds `NATIVES_CROSS_TARGETS` in parallel, each one target per invocation to avoid concurrent-link OOMs; the cross job then checks that the two lists together equal the `//:natives-all` srcs, and that the darwin-arm64 addon embeds the Apple Foundation Models bridge dylib while linking neither the Swift runtime nor FoundationModels (the addon dlopens the bridge only on macOS 27+). The TS fan-out waits only for the pair. `native_addons` uploads the pair as `natives-linux-x64`; `native_addons_cross` uploads everything else as `native-addons`. Downstream jobs use `.github/actions/native-artifacts`: it downloads `natives-linux-x64`, adds `native-addons` only when a requested target is outside that pair, and installs the requested target set without invoking Bazel.
+On non-PR events, `native_addons` builds `NATIVES_X64_TARGETS` one at a time to avoid concurrent-link OOMs and uploads the pair as `natives-linux-x64`. In parallel, `native_addons_cross` uses the target list from `release_metadata` to build the other seven targets, each on a separate Linux runner. CI checks once that the pair and matrix together cover exactly the `//:natives-all` srcs. Only the darwin-arm64 leg checks that its addon embeds the Apple Foundation Models bridge dylib while linking neither the Swift runtime nor FoundationModels (the addon dlopens the bridge only on macOS 27+).
 
 Bazel native jobs require bazelisk and Python 3 on the runner. The optional vmon `oms-ci` template (`infra/vmon/oms_ci_template.py`) bakes bazelisk, Bazel and a warm repository cache; hosted jobs restore the repository cache with the disk cache. Bazel fetches Rust/zig/LLVM/xwin/Swift and the macOS SDK hermetically (the SDK unpack uses Python 3). `macos-15` and `windows-11-arm` only run the release smoke tests; they build nothing.
 
@@ -204,9 +204,13 @@ Single source of truth for cache wiring, emitted as a bazelrc fragment (its `rc`
 
 Off vmon, the action restores `~/.cache/oms-bazel-disk` and `~/.cache/oms-bazel-repo` through actions/cache. Keys include the scope, runner OS/architecture, configuration hash, and source hash; restore fallbacks try the same configuration, then the same scope, then an optional sibling scope. The emitted fragment uses `--config=ci` with both caches. Only main saves a new exact-key archive, using the action's `cache-key` and `save-needed` outputs. Disk entries untouched for 14 days are pruned; extracted repository contents are never pruned file-by-file because their original archive timestamps do not indicate cache age.
 
+Each `native_addons_cross` leg uses its Bazel label without `//:` (for example, `natives-linux-musl-arm64`) as its hosted cache scope, with `linux` as the fallback.
+
 ### Native artifact actions
 
-`.github/actions/native-artifacts` installs addons without building: `natives-linux-x64` download (plus `native-addons` for any other target) → `scripts/bazel-natives.ts --source`, which stamps the version into each addon on whatever host runs it (a signed darwin addon gets its ad-hoc signature's page hashes refreshed in place, so Linux jobs stamp darwin addons too).
+Each cross leg uploads an artifact named after its Bazel label without `//:`. `.github/actions/native-artifacts` downloads only the artifacts matching the requested targets, using `natives-linux-x64` for either member of the pair. It merges the archives into one source directory while preserving `natives-<target>/<canonical>.node` paths: glibc and musl addons can share a filename.
+
+`scripts/bazel-natives.ts --source` installs the requested addons without building and stamps the version into each addon on whatever host runs it (a signed darwin addon gets its ad-hoc signature's page hashes refreshed in place, so Linux jobs stamp darwin addons too).
 
 ### Release binary builds and publishing
 

@@ -1,9 +1,8 @@
 name: "Install native addon artifacts"
 description: >
-   Downloads the native addons built once by the native_addons jobs and
-   installs exact targets without invoking Bazel. The linux-x64 pair ships as
-   its own small `natives-linux-x64` artifact; the rest (`native-addons`) is
-   fetched only when a requested target needs it.
+   Downloads only the requested native addon artifacts and installs their
+   targets without invoking Bazel. The linux-x64 pair shares one artifact;
+   each cross target has its own.
 
 inputs:
    targets:
@@ -29,34 +28,31 @@ runs:
              echo "::error::At least one native addon target is required"
              exit 1
            fi
+           artifacts=()
            x64=false
-           rest=false
            for t in "${targets[@]}"; do
              case "$t" in
                linux-x64-baseline|linux-x64-modern) x64=true ;;
-               *) rest=true ;;
+               *) artifacts+=("natives-$t") ;;
              esac
            done
-           # ci.yml uploads `native-addons` on non-PR events only.
-           if [ "$rest" = true ] && [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+           # PR runs publish only the shared linux-x64 artifact.
+           if [ "${#artifacts[@]}" -gt 0 ] && [ "$GITHUB_EVENT_NAME" = pull_request ]; then
              echo "::error::PR runs only publish natives-linux-x64; targets outside linux-x64-baseline/linux-x64-modern are unavailable: $NATIVE_TARGETS"
              exit 1
            fi
-           echo "x64=$x64" >> "$GITHUB_OUTPUT"
-           echo "rest=$rest" >> "$GITHUB_OUTPUT"
+           if [ "$x64" = true ]; then
+             artifacts+=(natives-linux-x64)
+           fi
+           IFS='|'
+           echo "pattern=@(${artifacts[*]})" >> "$GITHUB_OUTPUT"
 
-      - name: Download linux-x64 native addon artifact
-        if: steps.need.outputs.x64 == 'true'
+      - name: Download requested native addon artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-           name: natives-linux-x64
-           path: ${{ runner.temp }}/oms-native-artifacts
-
-      - name: Download remaining native addon artifacts
-        if: steps.need.outputs.rest == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-           name: native-addons
+           pattern: ${{ steps.need.outputs.pattern }}
+           # Each archive already contains its natives-<target> directories.
+           merge-multiple: true
            path: ${{ runner.temp }}/oms-native-artifacts
 
       - name: Install native addon targets
