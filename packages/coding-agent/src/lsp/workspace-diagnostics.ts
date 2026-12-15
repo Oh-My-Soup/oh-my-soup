@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
+import { resolveTsrs } from "../utils/tsrs";
 
 /** Project type detection result */
 export interface ProjectType {
@@ -12,7 +13,7 @@ export interface ProjectType {
 /**
  * How many workspace checkers may run at once.
  *
- * Checkers like `cargo check` and `tsc` are each CPU- and memory-hungry and
+ * Checkers like `cargo check` and `tsrs` are each CPU- and memory-hungry and
  * already parallelize internally, so a polyglot root runs them a couple at a
  * time rather than launching every toolchain at once.
  */
@@ -113,8 +114,12 @@ export async function detectProjectTypes(cwd: string, signal?: AbortSignal): Pro
 	}
 
 	if (marker("tsconfig.json")) {
-		const command = ["npx", "tsc", "--noEmit"];
-		detected.push({ type: "typescript", command, description: "TypeScript (tsc --noEmit)" });
+		const tsrs = resolveTsrs(cwd);
+		detected.push({
+			type: "typescript",
+			command: tsrs ? [tsrs, "--noEmit"] : undefined,
+			description: "TypeScript (tsrs --noEmit)",
+		});
 	}
 
 	// Check for Go workspaces before single-module Go projects.
@@ -192,6 +197,9 @@ async function mapWithConcurrency<T, R>(
 async function runProjectDiagnostics(cwd: string, projectType: ProjectType, signal?: AbortSignal): Promise<string> {
 	const command = projectType.command;
 	if (!command) {
+		if (projectType.type === "typescript") {
+			return "TypeScript was not verified: tsrs not found. Install it with `bun add -d tsrs` or set TSRS_BINARY to the native executable.";
+		}
 		return "Cannot detect project type. Supported: Rust (Cargo.toml), TypeScript (tsconfig.json), Go (go.work/go.mod), Python (pyproject.toml)";
 	}
 	try {
@@ -222,7 +230,7 @@ async function runProjectDiagnostics(cwd: string, projectType: ProjectType, sign
 				// crashed, or was killed (OOM). Reporting "No issues found" there
 				// tells the agent the workspace is clean when nothing actually
 				// checked it. A non-zero exit *with* output is the normal way
-				// tsc/cargo/pyright report diagnostics and still falls through to
+				// tsrs/cargo/pyright report diagnostics and still falls through to
 				// the branch below. Mirrors the exit-status gate
 				// `resolveGoWorkspaceDiagnosticsCommand` already applies above.
 				return interpretEmptyDiagnosticsResult(exitCode, proc.signalCode, command);

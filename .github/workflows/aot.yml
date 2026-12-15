@@ -1,4 +1,4 @@
-name: Build experimental AOT binary
+name: Build native OMS binary
 
 on:
    workflow_dispatch:
@@ -54,22 +54,22 @@ jobs:
          # Canary's minifier produces different viewer bytes than the release Bun pin.
          - run: bun run gen:export-viewer --write
          - run: bun run build:native
-         - run: bun run build:aot
+         - run: bun --cwd=packages/coding-agent run build
          - name: Smoke test standalone binary
            shell: bash
            env:
               OMS_SMOKE_REQUIRE_AGY_TRANSPORT: "1"
            run: |
-              binary="$PWD/packages/coding-agent/dist/oms-aot${{ runner.os == 'Windows' && '.exe' || '' }}"
+              binary="$PWD/packages/coding-agent/dist/oms${{ runner.os == 'Windows' && '.exe' || '' }}"
               cd "$RUNNER_TEMP"
               "$binary" --version
               "$binary" --smoke-test
          - name: Preserve executable permissions
            if: runner.os != 'Windows'
-           run: tar -czf oms-aot.tar.gz -C packages/coding-agent/dist oms-aot
+           run: tar -czf oms.tar.gz -C packages/coding-agent/dist oms
          - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
            with:
-              name: oms-aot-${{ runner.os }}-${{ runner.arch }}
-              path: ${{ runner.os == 'Windows' && 'packages/coding-agent/dist/oms-aot.exe' || 'oms-aot.tar.gz' }}
+              name: oms-${{ runner.os }}-${{ runner.arch }}
+              path: ${{ runner.os == 'Windows' && 'packages/coding-agent/dist/oms.exe' || 'oms.tar.gz' }}
               if-no-files-found: error
               retention-days: 7

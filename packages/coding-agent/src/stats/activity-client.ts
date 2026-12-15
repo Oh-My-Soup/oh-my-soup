@@ -1,105 +1,80 @@
 import type { DailyActivityPoint } from "@oh-my-soup/oms-stats/shared-types";
-import {
-	createUnavailableWorker,
-	createWorkerHandle,
-	createWorkerSubprocess,
-	logWorkerMessage,
-	resolveWorkerSpawnCmd,
-	SMOKE_TEST_TIMEOUT_MS,
-	type SpawnedSubprocess,
-	smokeTestWorker,
-	spawnWorkerOrUnavailable,
-	type WorkerHandle,
-	workerEnvFromParent,
-} from "../subprocess/worker-client";
-import { safeSend } from "../utils/ipc";
+import { workerHostEntry } from "@oh-my-soup/pi-utils/worker-host";
+import { SMOKE_TEST_TIMEOUT_MS } from "../subprocess/worker-client";
 import {
 	STATS_ACTIVITY_WORKER_ARG,
 	type StatsActivityWorkerInbound,
 	type StatsActivityWorkerOutbound,
 } from "./activity-protocol";
 
-type StatsActivityWorkerHandle = WorkerHandle<StatsActivityWorkerInbound, StatsActivityWorkerOutbound>;
+type ActivityTask = { push: (points: DailyActivityPoint[]) => void; signal?: AbortSignal } | { timeoutMs: number };
 
-/**
- * Spawn the stats activity worker as a subprocess. Exported for the smoke
- * probe; production callers go through {@link loadDailyActivity}.
- */
-export function createStatsActivitySubprocess(): SpawnedSubprocess<StatsActivityWorkerOutbound> {
-	return createWorkerSubprocess<StatsActivityWorkerOutbound>({
-		spawnCommand: resolveWorkerSpawnCmd(STATS_ACTIVITY_WORKER_ARG),
-		env: workerEnvFromParent(),
-		exitLabel: "stats activity subprocess",
-		// One-shot: a request is always in flight until `terminate()`, so keep
-		// the child referenced or an idle parent loop can starve its IPC reads.
-		unref: false,
-	});
-}
-
-function wrapSubprocess(spawned: SpawnedSubprocess<StatsActivityWorkerOutbound>): StatsActivityWorkerHandle {
-	return createWorkerHandle<StatsActivityWorkerInbound, StatsActivityWorkerOutbound>(spawned, message =>
-		safeSend(spawned.proc, message, "stats-activity"),
-	);
-}
-
-function spawnStatsActivityWorker(): StatsActivityWorkerHandle {
-	return spawnWorkerOrUnavailable(
-		() => wrapSubprocess(createStatsActivitySubprocess()),
-		createUnavailableWorker<StatsActivityWorkerInbound, StatsActivityWorkerOutbound>,
-		"stats activity worker spawn failed; usage history unavailable",
-	);
-}
-
-/**
- * Stream daily activity for the `/usage` heatmap from a one-shot subprocess:
- * `push` receives the cached DB rows first, then the refreshed rows after an
- * incremental session sync. Resolves once the sync settles and rejects when
- * the worker fails or dies; the child is SIGKILLed either way, and aborting
- * `signal` (dashboard closed) kills it mid-sync — per-file writes are
- * transactional and the OS-owned sync lock is released with the process.
- */
-export async function loadDailyActivity(
-	push: (points: DailyActivityPoint[]) => void,
-	signal?: AbortSignal,
-): Promise<void> {
+async function runActivityWorker(task: ActivityTask): Promise<void> {
+	const signal = "push" in task ? task.signal : undefined;
 	if (signal?.aborted) return;
-	const worker = spawnStatsActivityWorker();
+	const hostEntry = workerHostEntry();
+	const worker = hostEntry
+		? new Worker(hostEntry, { type: "module", argv: [STATS_ACTIVITY_WORKER_ARG] })
+		: new Worker(new URL("./activity-worker-entry.ts", import.meta.url).href, { type: "module" });
 	const { promise, resolve, reject } = Promise.withResolvers<void>();
-	const requestId = "load";
-	const offMessage = worker.onMessage(message => {
-		switch (message.type) {
-			case "activity":
-				if (message.id === requestId) push(message.points);
-				return;
-			case "done":
-				resolve();
-				return;
-			case "error":
-				reject(new Error(message.error));
-				return;
-			case "log":
-				logWorkerMessage(message);
-				return;
+	// A thread shares the process's native locks. Wait for the worker to unwind
+	// its sync and close SQLite before terminating, even if rendering failed.
+	const cancel = (): void => worker.postMessage({ type: "cancel" } satisfies StatsActivityWorkerInbound);
+	let renderFailure: { error: unknown } | undefined;
+	worker.onmessage = (event: MessageEvent<StatsActivityWorkerOutbound>) => {
+		const message = event.data;
+		if (message.type === "error") {
+			reject(new Error(message.error));
+		} else if ("timeoutMs" in task) {
+			if (message.type === "pong") resolve();
+			else reject(new Error(`stats activity worker: expected pong, got ${message.type}`));
+		} else if (message.type === "done") {
+			if (renderFailure) reject(renderFailure.error);
+			else resolve();
+		} else if (message.type === "activity" && !signal?.aborted && !renderFailure) {
+			try {
+				task.push(message.points);
+			} catch (error) {
+				renderFailure = { error };
+				cancel();
+			}
 		}
-	});
-	const offError = worker.onError(reject);
-	const onAbort = (): void => resolve();
-	signal?.addEventListener("abort", onAbort, { once: true });
-	worker.send({ type: "load", id: requestId });
+	};
+	worker.onerror = (event: ErrorEvent) => {
+		reject(event.error instanceof Error ? event.error : new Error(event.message || "stats activity worker failed"));
+	};
+	const onClose = (): void => reject(new Error("stats activity worker exited before replying"));
+	worker.addEventListener("close", onClose);
+	signal?.addEventListener("abort", cancel, { once: true });
+	let timer: NodeJS.Timeout | undefined;
 	try {
+		if ("timeoutMs" in task) {
+			timer = setTimeout(
+				() => reject(new Error(`stats activity worker did not pong within ${task.timeoutMs}ms`)),
+				task.timeoutMs,
+			);
+			worker.postMessage({ type: "ping" } satisfies StatsActivityWorkerInbound);
+		} else {
+			worker.postMessage({ type: "load" } satisfies StatsActivityWorkerInbound);
+		}
 		await promise;
 	} finally {
-		signal?.removeEventListener("abort", onAbort);
-		offMessage();
-		offError();
-		await worker.terminate();
+		clearTimeout(timer);
+		signal?.removeEventListener("abort", cancel);
+		worker.removeEventListener("close", onClose);
+		worker.terminate();
 	}
 }
 
-export async function smokeTestStatsActivityWorker({
+/** Stream the cached `/usage` heatmap, then refresh it after incremental session sync. */
+export function loadDailyActivity(push: (points: DailyActivityPoint[]) => void, signal?: AbortSignal): Promise<void> {
+	return runActivityWorker({ push, signal });
+}
+
+export function smokeTestStatsActivityWorker({
 	timeoutMs = SMOKE_TEST_TIMEOUT_MS,
 }: {
 	timeoutMs?: number;
 } = {}): Promise<void> {
-	await smokeTestWorker(wrapSubprocess(createStatsActivitySubprocess()), "stats activity worker", timeoutMs);
+	return runActivityWorker({ timeoutMs });
 }

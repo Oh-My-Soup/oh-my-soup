@@ -374,6 +374,7 @@ import { buildNamedToolChoice } from "./utils/tool-choice";
 import { VibeSessionRegistry } from "./vibe/runtime";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
 import { shutdownTinyTitleClient } from "./tiny/title-client";
+import { shutdownMnemopiEmbedClient } from "./mnemopi/embed-client";
 import { buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
 
 import {
@@ -6009,7 +6010,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		{
 			const originalDispose = session.dispose.bind(session);
-			let tinyClientReleased = false;
+			let modelClientsReleased = false;
 			session.dispose = async (disposeOptions?: AgentSessionDisposeOptions) => {
 				try {
 					// Reject new session work (eval starts) the moment disposal
@@ -6036,16 +6037,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 					await originalDispose(disposeOptions);
 				} finally {
-					// The tiny-model client is a process singleton shared by every session.
-					// Only the session that owns process state drops its connections, once:
-					// that fails every request still in flight, and a repeat dispose must not
-					// cancel requests other sessions made since.
-					if (bindsProcessState && !tinyClientReleased) {
-						tinyClientReleased = true;
+					// Only the process owner may release shared inference workers, after
+					// consolidation. A helper finishing must not cancel another session's requests.
+					if (bindsProcessState && !modelClientsReleased) {
+						modelClientsReleased = true;
 						try {
-							await shutdownTinyTitleClient();
+							await Promise.all([shutdownTinyTitleClient(), shutdownMnemopiEmbedClient()]);
 						} catch (error) {
-							logger.warn("Session dispose: tiny-model client shutdown failed", { error: String(error) });
+							logger.warn("Session dispose: model client shutdown failed", { error: String(error) });
 						}
 					}
 					unregisterUnlessParked();

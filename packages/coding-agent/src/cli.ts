@@ -38,7 +38,7 @@ import {
 	DAEMON_BROKER_WORKER_ARG,
 	IDA_HOST_WORKER_ARG,
 	LSP_MUX_WORKER_ARG,
-	MNEMOPI_EMBED_SERVER_WORKER_ARG,
+	SLANG_EMBED_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
 	STATS_ACTIVITY_WORKER_ARG,
 	SUBAGENT_WORKER_ARG,
@@ -48,6 +48,10 @@ import {
 import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
+import type * as ActivityThread from "./stats/activity-worker";
+import type * as BlobThread from "./blob-broker/server";
+import type * as MuxThread from "./lsp/mux/server";
+import type * as PredictionThread from "./predict/daemon";
 
 if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
 	process.stderr.write(
@@ -311,14 +315,33 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		await runIpcSubprocessWorker(startMnemopiEmbedWorker);
 		return true;
 	}
-	if (arg === MNEMOPI_EMBED_SERVER_WORKER_ARG) {
-		const { startMnemopiEmbedServerFromEnvironment } = await import("./mnemopi/embed-server");
-		await startMnemopiEmbedServerFromEnvironment();
-		return true;
-	}
-	if (arg === STATS_ACTIVITY_WORKER_ARG) {
-		const { startStatsActivityWorker } = await import("./stats/activity-worker");
-		await runIpcSubprocessWorker(startStatsActivityWorker);
+	if (
+		arg === SLANG_EMBED_WORKER_ARG ||
+		arg === STATS_ACTIVITY_WORKER_ARG ||
+		arg === LSP_MUX_WORKER_ARG ||
+		arg === BLOB_BROKER_WORKER_ARG ||
+		arg === TEXT_PREDICT_WORKER_ARG
+	) {
+		const port = getWorkerParentPort();
+		if (!port) throw new Error(`${arg} requires a worker thread`);
+		installWorkerInbox(port);
+		// The stats aggregator can itself start parser threads.
+		if (arg === STATS_ACTIVITY_WORKER_ARG) {
+			declareWorkerHostEntry();
+			const { startStatsActivityThread }: typeof ActivityThread = require("./stats/activity-worker");
+			startStatsActivityThread();
+		} else if (arg === SLANG_EMBED_WORKER_ARG) {
+			require("./mnemopi/slang-worker");
+		} else if (arg === LSP_MUX_WORKER_ARG) {
+			const { startLspMuxThread }: typeof MuxThread = require("./lsp/mux/server");
+			startLspMuxThread();
+		} else if (arg === BLOB_BROKER_WORKER_ARG) {
+			const { startBlobBrokerThread }: typeof BlobThread = require("./blob-broker/server");
+			startBlobBrokerThread();
+		} else {
+			const { startTextPredictThread }: typeof PredictionThread = require("./predict/daemon");
+			startTextPredictThread();
+		}
 		return true;
 	}
 	if (arg === TERMINAL_OUTPUT_WORKER_ARG) {
@@ -340,24 +363,9 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		await startDaemonBrokerFromEnvironment();
 		return true;
 	}
-	if (arg === LSP_MUX_WORKER_ARG) {
-		const { startLspMuxFromEnvironment } = await import("./lsp/mux/server");
-		await startLspMuxFromEnvironment();
-		return true;
-	}
 	if (arg === IDA_HOST_WORKER_ARG) {
 		const { startIdaHostFromEnvironment } = await import("./ida/host");
 		await startIdaHostFromEnvironment();
-		return true;
-	}
-	if (arg === BLOB_BROKER_WORKER_ARG) {
-		const { startBlobBrokerFromEnvironment } = await import("./blob-broker/server");
-		await startBlobBrokerFromEnvironment();
-		return true;
-	}
-	if (arg === TEXT_PREDICT_WORKER_ARG) {
-		const { startTextPredictDaemonFromEnvironment } = await import("./predict/daemon");
-		await startTextPredictDaemonFromEnvironment();
 		return true;
 	}
 	if (arg === AUTO_UPDATE_WORKER_ARG) {
@@ -545,8 +553,7 @@ export async function runCli(argv: string[]): Promise<void> {
 	// and importers (`runCli` in profile-CLI tests, SDK embedding) have `import.meta.main === false`
 	// — declaring there would poison `workerHostEntry()` for the whole test process, forcing eval/stats/
 	// browser workers onto the same-realm inline fallback.
-	// This must run before worker selector dispatch so that worker subprocesses
-	// (e.g. stats activity) are registered as hosts and can themselves spawn worker threads.
+	// Selectors that start nested workers also declare the host when re-entered on a thread.
 	if (isProcessEntry) declareWorkerHostEntry();
 
 	// Worker-thread entry dispatch must run before the first `await`: the

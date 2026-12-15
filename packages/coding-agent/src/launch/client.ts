@@ -6,7 +6,8 @@ import { getGlobalDaemonRuntimeDir, isEexist, isEnoent, logger, postmortem, toEr
 import { hostHasInheritableConsole } from "../eval/py/spawn-options";
 import { resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import { resolveDaemonSpawnOptions } from "./spawn-options";
-import { canonicalProjectDir, daemonBrokerEndpoint, daemonRuntimeDir } from "./paths";
+import { canonicalProjectDir, DAEMON_META_FILE, daemonBrokerEndpoint, daemonRuntimeDir } from "./paths";
+import { readLiveDaemonBrokerPid } from "./presence";
 import {
 	DAEMON_BROKER_WORKER_ARG,
 	DAEMON_IDLE_GRACE_ENV,
@@ -52,6 +53,8 @@ export interface DaemonCompletionUnregisterOptions {
 
 /** Persistent per-process connection to one project or global daemon broker. */
 export interface DaemonBrokerClient {
+	/** True only when a passive list needs neither a broker connection nor record recovery. */
+	isServiceScopeEmpty?(): Promise<boolean>;
 	onCompletion(
 		owner: string,
 		sink: (notification: DaemonCompletionNotification) => Promise<void> | void,
@@ -135,6 +138,29 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		this.#endpoint = daemonBrokerEndpoint(runtimeDir);
 		this.#token = token;
 		this.#idleGraceMs = options.idleGraceMs;
+	}
+
+	async isServiceScopeEmpty(): Promise<boolean> {
+		if (this.#closed || this.#socket || this.#connectPromise) return false;
+		if ((await readLiveDaemonBrokerPid(this.#runtimeDir)) !== undefined) return false;
+
+		// Even a terminal record may carry pending completions for a resumed session.
+		const root = path.join(this.#runtimeDir, "daemons");
+		const entries = await fs.readdir(root, { withFileTypes: true }).catch(error => {
+			if (isEnoent(error)) return [];
+			throw error;
+		});
+		for (const entry of entries) {
+			if (!entry.isDirectory()) continue;
+			try {
+				await fs.access(path.join(root, entry.name, DAEMON_META_FILE));
+				return false;
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+			}
+		}
+		// A local start may have begun during the filesystem checks.
+		return !this.#closed && !this.#socket && !this.#connectPromise;
 	}
 
 	async request(operation: DaemonOperation, signal?: AbortSignal): Promise<DaemonRpcResult> {

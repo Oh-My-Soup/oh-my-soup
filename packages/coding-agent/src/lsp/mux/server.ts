@@ -1,14 +1,13 @@
 import { type } from "@oh-my-soup/omstype";
 import { type IpcConnection, IpcServer } from "@oh-my-soup/pi-natives";
-import { isRecord, logger, postmortem, ptree, setProcessName } from "@oh-my-soup/pi-utils";
+import { isRecord, logger, ptree } from "@oh-my-soup/pi-utils";
 import { encodeMessageFrame, MessageFramer } from "../../jsonrpc/message-framing";
+import { registerDaemonProjectPresence } from "../../launch/presence";
+import { endServiceThread, serveInThread } from "../../subprocess/service-thread";
 import type { LspJsonRpcId, LspJsonRpcNotification, LspJsonRpcRequest, LspJsonRpcResponse } from "../types";
 import { uriToFile } from "../utils";
 import { advertisesWatchedFiles, WATCHED_FILES_METHOD, WatchedFilesForwarder } from "../watched-files";
 import {
-	LSP_MUX_PROJECT_DIR_ENV,
-	LSP_MUX_SOCKET_ENV,
-	lspMuxReadyBanner,
 	MUX_CONNECT_METHOD,
 	MUX_PING_METHOD,
 	MUX_PING_RESULT,
@@ -29,7 +28,7 @@ interface ForwardedRequest {
 	originalId?: LspJsonRpcId;
 	drop?: boolean;
 	initialize?: boolean;
-	resolveInternal?: () => void;
+	onResponse?: () => void;
 }
 
 interface ClientRequestPending {
@@ -99,7 +98,7 @@ class ServerInstance {
 	initializedSent = false;
 	nextId = 1;
 	nextClientId = 1;
-	lingerTimer?: NodeJS.Timeout;
+	stopTimer?: NodeJS.Timeout;
 	stopping = false;
 	/**
 	 * Watches for the server's `workspace/didChangeWatchedFiles` registrations, for every
@@ -143,7 +142,7 @@ function rpcError(id: LspJsonRpcId, code: number, message: string): LspJsonRpcRe
 }
 
 /**
- * Broker-owned, in-process-testable multiplexer for shared language-server children.
+ * Project-wide multiplexer for shared language-server children.
  */
 export class LspMuxServer {
 	/** Called after the mux has had no connected sessions for its idle grace period. */
@@ -182,21 +181,24 @@ export class LspMuxServer {
 	async #performShutdown(): Promise<void> {
 		this.#shuttingDown = true;
 		clearTimeout(this.#idleTimer);
-		for (const session of Array.from(this.#sessions)) session.connection.destroy();
+		const closing: Promise<unknown>[] = [];
+		if (this.#ipcServer) closing.push(this.#ipcServer.close());
+		this.#ipcServer = undefined;
+		for (const session of this.#sessions) session.connection.destroy();
 		// Children killed earlier (restart, failed init) are still in #servers until they exit;
 		// await every exit so no child outlives shutdown holding its cwd or pipes.
-		await Promise.all(
-			[...this.#servers].map(async server => {
-				await this.#stopServer(server);
-				await server.proc.exited.catch(() => {});
-			}),
-		);
-		const listener = this.#ipcServer;
-		this.#ipcServer = undefined;
-		await listener?.close();
+		for (const server of this.#servers) {
+			this.#stopServer(server);
+			closing.push(server.proc.exited.catch(() => {}));
+		}
+		await Promise.all(closing);
 	}
 
 	#accept(connection: IpcConnection): void {
+		if (this.#shuttingDown) {
+			connection.destroy();
+			return;
+		}
 		const session = new Session(connection);
 		this.#sessions.add(session);
 		this.#disarmMuxIdle();
@@ -228,7 +230,7 @@ export class LspMuxServer {
 	}
 
 	async #fromSession(session: Session, message: RpcMessage): Promise<void> {
-		if (session.closed) return;
+		if (session.closed || this.#shuttingDown) return;
 		this.#activityClock = Math.max(Date.now(), this.#activityClock + 1);
 		session.lastActivity = this.#activityClock;
 		if (!hasMethod(message)) {
@@ -261,8 +263,8 @@ export class LspMuxServer {
 				server = this.#spawnServer(key, params);
 				spawned = true;
 			}
-			if (server.lingerTimer) clearTimeout(server.lingerTimer);
-			server.lingerTimer = undefined;
+			clearTimeout(server.stopTimer);
+			server.stopTimer = undefined;
 			server.sessions.add(session);
 			session.server = server;
 			session.boundKey = key;
@@ -483,8 +485,8 @@ export class LspMuxServer {
 		const pending = server.pending.get(message.id);
 		if (!pending) return;
 		server.pending.delete(message.id);
-		if (pending.resolveInternal) {
-			pending.resolveInternal();
+		if (pending.onResponse) {
+			pending.onResponse();
 			return;
 		}
 		if (pending.initialize) {
@@ -626,8 +628,9 @@ export class LspMuxServer {
 		if (session.closed) return;
 		session.closed = true;
 		this.#sessions.delete(session);
+		if (this.#sessions.size === 0) this.#armMuxIdle();
 		const server = session.server;
-		if (server) {
+		if (server && !server.stopping && !this.#shuttingDown) {
 			// Detach before awaiting teardown so a link arriving meanwhile can reuse this server.
 			// Teardown writes are enqueued synchronously below, so the server still sees every
 			// orphan didClose/cancel before anything the next session sends.
@@ -637,7 +640,7 @@ export class LspMuxServer {
 			// have exited (crash or mux restart) and writing its stdin then
 			// rejects. #writeServer already logs those failures — a rejection
 			// escaping here runs from the connection close handler with no caller
-			// to catch it, and the unhandled rejection would kill the daemon.
+			// to catch it, and the unhandled rejection would kill the worker.
 			const writeBestEffort = (message: RpcMessage): Promise<void> =>
 				this.#writeServer(server, message).catch(() => {});
 			let cleanup: Promise<void> | undefined;
@@ -665,47 +668,37 @@ export class LspMuxServer {
 			// The write queue is serial, so the last teardown write settling means all have.
 			await cleanup;
 			if (server.sessions.size === 0 && !server.stopping) {
-				clearTimeout(server.lingerTimer);
-				server.lingerTimer = setTimeout(() => {
-					if (server.sessions.size === 0) void this.#stopServer(server);
+				clearTimeout(server.stopTimer);
+				server.stopTimer = setTimeout(() => {
+					if (server.sessions.size === 0) this.#stopServer(server);
 				}, SERVER_LINGER_MS);
 			}
 		}
-		if (this.#sessions.size === 0) this.#armMuxIdle();
 	}
 
 	#serverExited(server: ServerInstance): void {
 		server.stopping = true;
 		server.watchedFiles?.close();
 		this.#servers.delete(server);
-		if (server.lingerTimer) clearTimeout(server.lingerTimer);
+		clearTimeout(server.stopTimer);
 		server.pending.clear();
 		for (const session of Array.from(server.sessions)) session.connection.destroy();
 		server.sessions.clear();
 	}
 
-	async #stopServer(server: ServerInstance): Promise<void> {
+	#stopServer(server: ServerInstance): void {
 		if (server.stopping) return;
 		server.stopping = true;
-		if (server.lingerTimer) clearTimeout(server.lingerTimer);
+		clearTimeout(server.stopTimer);
+		// Bound the entire exchange, including blocked stdin and a server that
+		// acknowledges shutdown but never exits. #serverExited cancels the timer.
+		server.stopTimer = setTimeout(() => this.#killServer(server), SHUTDOWN_BUDGET_MS);
+		const send = (message: RpcMessage): void => {
+			void this.#writeServer(server, message).catch(() => this.#killServer(server));
+		};
 		const id = server.muxId();
-		const { promise, resolve } = Promise.withResolvers<void>();
-		server.pending.set(id, { resolveInternal: resolve });
-		try {
-			await this.#writeServer(server, { jsonrpc: "2.0", id, method: "shutdown", params: null });
-			const timeout = Promise.withResolvers<void>();
-			const timer = setTimeout(timeout.resolve, SHUTDOWN_BUDGET_MS);
-			try {
-				await Promise.race([promise, timeout.promise]);
-			} finally {
-				clearTimeout(timer);
-			}
-			await this.#writeServer(server, { jsonrpc: "2.0", method: "exit" });
-		} catch (error) {
-			logger.warn("LSP mux graceful server shutdown failed", { server: server.key, error: String(error) });
-		} finally {
-			this.#killServer(server);
-		}
+		server.pending.set(id, { onResponse: () => send({ jsonrpc: "2.0", method: "exit" }) });
+		send({ jsonrpc: "2.0", id, method: "shutdown", params: null });
 	}
 
 	#killServer(server: ServerInstance): void {
@@ -731,28 +724,23 @@ export class LspMuxServer {
 	}
 }
 
-/** Start the detached LSP mux selected by the CLI worker host environment. */
-export async function startLspMuxFromEnvironment(): Promise<void> {
-	const endpoint = process.env[LSP_MUX_SOCKET_ENV];
-	const projectDir = process.env[LSP_MUX_PROJECT_DIR_ENV];
-	if (!endpoint || !projectDir) throw new Error("LSP mux environment is incomplete");
-	delete process.env[LSP_MUX_SOCKET_ENV];
-	delete process.env[LSP_MUX_PROJECT_DIR_ENV];
-	setProcessName("oms lsp mux");
-	const server = new LspMuxServer();
-	const stopped = Promise.withResolvers<void>();
-	server.onIdle = () => {
-		void server.shutdown().finally(() => {
-			stopped.resolve();
-			process.exit(0);
-		});
-	};
-	const cancelCleanup = postmortem.register("lsp-mux", () => server.shutdown());
-	try {
-		await server.listen(endpoint);
-		process.stdout.write(`${lspMuxReadyBanner(endpoint)}\n`);
-		await stopped.promise;
-	} finally {
-		cancelCleanup();
-	}
+/** Serve the project socket until the last client goes idle or our host shuts down. */
+export function startLspMuxThread(): void {
+	serveInThread(async ({ endpoint, projectDir, runtimeDir }) => {
+		if (!endpoint || !projectDir || !runtimeDir) throw new Error("LSP mux worker configuration is incomplete");
+		// Without a broker PID, the dead-scope sweep must still leave our socket alone.
+		// The server root need not be the interactive session's working directory.
+		const presence = await registerDaemonProjectPresence(projectDir, runtimeDir);
+		const server = new LspMuxServer();
+		server.onIdle = endServiceThread;
+		try {
+			await server.listen(endpoint);
+		} catch (error) {
+			await presence.close();
+			throw error;
+		}
+		return () => server.shutdown().finally(presence.close);
+	});
 }
+
+if (!Bun.isMainThread && Bun.main === import.meta.path) startLspMuxThread();

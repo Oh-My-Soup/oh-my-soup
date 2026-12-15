@@ -318,7 +318,11 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							text: `Workspace diagnostics (${result.projectType.description}):\n${result.output}`,
 						},
 					],
-					details: { action, success: true, request: params },
+					details: {
+						action,
+						success: result.projectTypes.every(project => project.command !== undefined),
+						request: params,
+					},
 				};
 			}
 

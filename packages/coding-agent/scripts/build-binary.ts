@@ -1,7 +1,6 @@
 #!/usr/bin/env bun
 
 import * as path from "node:path";
-import { $ } from "bun";
 import { compileCodingAgent } from "./compile-binary";
 
 const packageDir = path.join(import.meta.dir, "..");
@@ -54,22 +53,11 @@ async function runCommand(command: string[]): Promise<void> {
 
 async function main(): Promise<void> {
 	const crossBuild = resolveCrossBuild(Bun.env.CROSS_TARGET);
-	const aot = Bun.argv.includes("--aot");
-	if (aot) {
-		if (crossBuild || Bun.env.BUN_COMPILE_EXECUTABLE_PATH) {
-			throw new Error("Bun AOT builds use the host runtime. Unset CROSS_TARGET and BUN_COMPILE_EXECUTABLE_PATH.");
-		}
-		// Older Bun versions silently ignore unknown Bun.build options.
-		const help = await $`${process.execPath} build --help`.text();
-		if (!help.includes("--aot ") || !help.includes("--trim ")) {
-			throw new Error("build:aot requires a Bun version with experimental `bun compile --trim` support.");
-		}
-	}
 	const shouldAdhocSign =
 		process.platform === "darwin" &&
 		(!crossBuild || crossBuild.platform === "darwin") &&
 		Bun.env.BUN_NO_CODESIGN_MACHO_BINARY !== "1";
-	const outName = crossBuild ? `oms-${crossBuild.id}` : aot ? "oms-aot" : "oms";
+	const outName = crossBuild ? `oms-${crossBuild.id}` : "oms";
 	const outputPath = path.join(packageDir, "dist", outName);
 	// Generate inside the try so the finally always restores the empty checked-in
 	// placeholders (stats client archive, docs index) even on failure.
@@ -80,7 +68,6 @@ async function main(): Promise<void> {
 		await runCommand(["bun", "--cwd=../tool-views", "run", "gen:export-viewer"]);
 		await compileCodingAgent({
 			repoRoot,
-			aot,
 			entrypoint: path.join(packageDir, "src", "cli.ts"),
 			outfile: outputPath,
 			native: crossBuild ?? { platform: process.platform, arch: process.arch },

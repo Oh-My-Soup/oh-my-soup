@@ -79,11 +79,12 @@ const SYNC_INLINE_READS = 8;
  * The native lock is owned by an operating-system primitive, so an interrupted
  * owner is released automatically and a live owner is never displaced.
  */
-export async function withStatsSyncLock<T>(dbPath: string, fn: () => Promise<T>): Promise<T> {
+export async function withStatsSyncLock<T>(dbPath: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
 	await fs.promises.mkdir(path.dirname(dbPath), { recursive: true });
 	return await withFileLock(`${dbPath}.sync`, fn, {
 		retryDelayMs: STATS_SYNC_LOCK_RETRY_MS,
 		retries: Math.ceil(STATS_SYNC_LOCK_WAIT_MS / STATS_SYNC_LOCK_RETRY_MS),
+		signal,
 	});
 }
 
@@ -104,6 +105,8 @@ export interface SyncProgress {
 }
 
 export interface SyncOptions {
+	/** Stop waiting for the sync lock or drain in-flight reads and release it between batches. */
+	signal?: AbortSignal;
 	/** Called after each file completes. Synchronous; keep it cheap. */
 	onProgress?: (event: SyncProgress) => void;
 	/**
@@ -253,16 +256,21 @@ export async function smokeTestSyncWorker({ timeoutMs = 5_000 }: { timeoutMs?: n
  * bar walks at a steady rate).
  */
 export async function syncAllSessions(opts?: SyncOptions): Promise<{ processed: number; files: number }> {
-	return withStatsSyncLock(getStatsDbPath(), async () => {
-		let processed = 0;
-		let files = 0;
-		while (true) {
-			const result = await syncAllSessionsLocked(opts);
-			processed += result.processed;
-			files += result.files;
-			if (!result.reconcile) return { processed, files };
-		}
-	});
+	return withStatsSyncLock(
+		getStatsDbPath(),
+		async () => {
+			let processed = 0;
+			let files = 0;
+			while (true) {
+				opts?.signal?.throwIfAborted();
+				const result = await syncAllSessionsLocked(opts);
+				processed += result.processed;
+				files += result.files;
+				if (!result.reconcile) return { processed, files };
+			}
+		},
+		opts?.signal,
+	);
 }
 
 /** Recency tiers for {@link orderForIngest}, newest first. */
@@ -277,10 +285,11 @@ const INGEST_TIERS_MS = [24 * 60 * 60 * 1000, 7 * 24 * 60 * 60 * 1000];
  * than a parent idle for a day: the fork then owns the copied entries, which
  * changes per-session attribution but never totals.
  */
-async function orderForIngest(files: string[]): Promise<string[]> {
+async function orderForIngest(files: string[], signal?: AbortSignal): Promise<string[]> {
 	const now = Date.now();
 	const ranked: { file: string; tier: number; born: number; index: number }[] = [];
 	for (let start = 0; start < files.length; start += SYNC_METADATA_FILES) {
+		signal?.throwIfAborted();
 		const batch = files.slice(start, start + SYNC_METADATA_FILES);
 		const stats = await Promise.all(batch.map(file => fs.promises.stat(file).catch(() => null)));
 		for (let i = 0; i < batch.length; i++) {
@@ -295,6 +304,7 @@ async function orderForIngest(files: string[]): Promise<string[]> {
 			});
 		}
 	}
+	signal?.throwIfAborted();
 	ranked.sort((a, b) => a.tier - b.tier || a.born - b.born || a.index - b.index);
 	return ranked.map(entry => entry.file);
 }
@@ -303,9 +313,11 @@ async function syncAllSessionsLocked(
 	opts?: SyncOptions,
 ): Promise<{ processed: number; files: number; reconcile: boolean }> {
 	await initDb();
+	const signal = opts?.signal;
+	signal?.throwIfAborted();
 	const replay = prepareSessionSync();
 
-	const files = opts?.files ?? (await orderForIngest(await listAllSessionFiles()));
+	const files = opts?.files ?? (await orderForIngest(await listAllSessionFiles(), signal));
 	let totalProcessed = 0;
 	let totalChanges = 0;
 	let filesProcessed = 0;
@@ -345,6 +357,7 @@ async function syncAllSessionsLocked(
 	};
 
 	const finish = () => {
+		signal?.throwIfAborted();
 		flush();
 		// A targeted sync cannot settle reconciliation or backfills (they need
 		// every transcript); leave their markers for the next full sync.
@@ -383,6 +396,7 @@ async function syncAllSessionsLocked(
 		// Capture the position before awaiting: another worker can start the next metadata batch.
 		const metadataIndex = index - metadataStart;
 		const { fileStats, stored } = (await metadata)[metadataIndex];
+		signal?.throwIfAborted();
 		if (failed || !fileStats) return null;
 		if (
 			!replay &&
@@ -413,6 +427,7 @@ async function syncAllSessionsLocked(
 	};
 
 	const acceptFile = (sessionFile: string, parsed: ParsedSession | null) => {
+		signal?.throwIfAborted();
 		if (!parsed) {
 			report(sessionFile);
 			return;

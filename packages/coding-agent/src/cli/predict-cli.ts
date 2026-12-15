@@ -4,7 +4,7 @@
  *
  * Each lane runs the composer's own {@link WordCompletionProvider} (prose
  * gates, single-letter queries, projection) against the shared text-prediction
- * daemon, so what a lane shows is what the composer would show with that
+ * service, so what a lane shows is what the composer would show with that
  * `spelling.autocomplete` setting. Comparison typing never teaches the
  * engines: lanes send no feedback and nothing is synced into history.
  */
@@ -30,7 +30,6 @@ import {
 } from "@oh-my-soup/pi-tui/prompt/word-completion";
 import chalk from "@oh-my-soup/pi-utils/chalk";
 import type { TspSpan } from "@oh-my-soup/pi-wire";
-import { closeDaemonClients } from "../launch/client";
 import type { TextPredictMethod } from "../predict/protocol";
 import { closeTextPrediction, requestTextPrediction } from "../predict/client";
 
@@ -347,6 +346,5 @@ export async function runPredictCompare(): Promise<void> {
 		overlay.hide();
 		ui.stop();
 		closeTextPrediction();
-		await closeDaemonClients();
 	}
 }

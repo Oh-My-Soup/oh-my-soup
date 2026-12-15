@@ -3,12 +3,13 @@ declare module "*.md" {
 	export default content;
 }
 
-declare module "*.txt" {
+// Bun already declares *.txt. Declare the additional text assets imported by OMS.
+declare module "*.py" {
 	const content: string;
 	export default content;
 }
 
-declare module "*.py" {
+declare module "*.slang" {
 	const content: string;
 	export default content;
 }

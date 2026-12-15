@@ -395,7 +395,8 @@ bazelisk build //:natives-darwin-arm64
 # Regenerate TS typedefs + enum exports (napi CLI, only on Rust API changes)
 bun --cwd=packages/natives run build:bindings
 
-# Compile a standalone binary embedding the host addon (CROSS_TARGET=<id> for another target)
+# Build dist/oms (oms.exe on Windows) with host AOT and the native addon.
+# CROSS_TARGET or a custom BUN_COMPILE_EXECUTABLE_PATH selects the deprecated JIT build.
 bun --cwd=packages/coding-agent run build
 ```
 

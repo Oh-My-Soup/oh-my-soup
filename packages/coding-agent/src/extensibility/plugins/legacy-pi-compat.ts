@@ -2800,6 +2800,9 @@ function resolveLegacyPiSpecifier(args: { path: string; importer: string }): Leg
 		// "file:file:…"` (#12293). Importers whose native resolution differs (a
 		// plugin-local copy) still get the host path.
 		if (resolved && !resolved.namespace && remappedSpecifier === args.path) {
+			// A source shim imports the canonical root it re-exports. Redirecting
+			// that edge back to the shim makes cold worker imports self-referential.
+			if (args.importer === resolved.path) return undefined;
 			try {
 				if (Bun.resolveSync(args.path, path.dirname(args.importer)) === resolved.path) {
 					return undefined;

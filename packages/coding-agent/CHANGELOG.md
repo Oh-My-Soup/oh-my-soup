@@ -2,14 +2,32 @@
 
 ## [Unreleased]
 
+## [19.0.0] - 2026-12-15
+
+### Breaking Changes
+
+- Native host builds now compile `oms` (`oms.exe` on Windows) ahead of time and trim unused runtime APIs. Replace `bun run build:aot` with `bun --cwd=packages/coding-agent run build` and use Bun with `--aot` and `--trim` support. Cross-target and custom-runtime builds still use the deprecated JIT path.
+- TypeScript and JavaScript language intelligence now prefers `tsrs`; workspace diagnostics and Cleanse use it instead of `tsc`. Install `tsrs` in the project or point `TSRS_BINARY` at its native executable.
+
 ### Added
 
-- Build a separate `oms-aot` executable for the current platform with `bun run build:aot`, including minification and trimming unused Bun and Node.js APIs.
+- Run local Mnemopi embeddings with the Slang SDK on CUDA, Vulkan, Direct3D 12 or WebGPU. Use `MNEMOPI_EMBEDDING_BACKEND=dx12` for native Direct3D 12 on Windows x64 or `fastembed` to force CPU inference.
+- Get language server support for `.slang` files when `slangd` is on `PATH`.
+- Build and download a smoke-tested native executable from the **Build native OMS binary** workflow.
+
+### Changed
+
+- Text prediction, shared language-server routing, blob serving and usage history now run on OMS worker threads instead of launching separate OMS services.
+- Sessions in one OMS process share local embedding models instead of using a machine-wide server. Slang runs on a worker thread; FastEmbed runs in an isolated child.
+- Mnemopi reuses compiled CUDA kernels across launches to reduce GPU startup time.
+- Automatic GPU selection on Windows and Linux tries CUDA when it detects the toolkit, then Vulkan, Direct3D 12 on Windows x64, WebGPU and finally CPU inference.
 
 ### Fixed
 
+- Windows Task Manager now shows `OMS` instead of `Bun` for the standalone executable.
 - Idle broker and prediction connections no longer keep completed commands running or reopen after shutdown.
 - Concurrent sessions share one model worker startup, and unused model workers exit shortly after the last client disconnects.
+- Fixed source installs failing to start Mnemopi with a missing `streamSimple` export after extension loading.
 
 ## [18.20.11] - 2026-12-11
 

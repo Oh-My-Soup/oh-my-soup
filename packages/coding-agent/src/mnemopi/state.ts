@@ -60,14 +60,14 @@ function installLocalModelInitializer(setInitializer: (initializer: LocalModelIn
 	setInitializer(({ model, cacheDir }) =>
 		mnemopiEmbedClient.initialize(model, cacheDir).then(handle => {
 			if (handle) return handle;
-			throw new Error("mnemopi embedding server unavailable");
+			throw new Error("mnemopi embedding worker unavailable");
 		}),
 	);
 }
 
 /**
- * Lazily load `@oh-my-soup/pi-mnemopi` (memoized) and route fastembed loads
- * through the machine-shared embedding server. The override is installed once
+ * Lazily load `@oh-my-soup/pi-mnemopi` and route local embeddings through
+ * the process's shared worker client. The override is installed once
  * — before any consumer gets the chance to call `embed()` — so
  * `onnxruntime-node`'s NAPI constructor + finalizer never run inside the
  * agent's address space (issue #3031). Test seams that swap the initializer
@@ -1058,7 +1058,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	 * budget). When the cap is hit, dispose returns immediately and detaches the
 	 * still-in-flight consolidate; the SQLite handles are closed in the
 	 * background once the consolidate settles so writes never race a closed handle,
-	 * and any pending embeddings are SIGKILL'd along with the embed worker
+	 * and worker shutdown can interrupt pending embeddings
 	 * (a tolerable loss — working memory rows are durable; only the
 	 * episodic promotion / embedding for the LAST few turns is skipped,
 	 * and `maybeRetainOnAgentEnd` has already retained earlier turns).
@@ -1112,8 +1112,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 				// Defer close until the in-flight consolidate settles so SQLite
 				// writes don't race a closed handle. The process is on the way
 				// to `postmortem.quit(0)`; if it exits first, the OS reclaims
-				// the handles (and a still-pending embed() goes down with the
-				// embed worker the caller is about to SIGKILL).
+				// the handles and releases any remaining model resources.
 				void consolidatePromise.finally(closeOwned);
 				return;
 			}

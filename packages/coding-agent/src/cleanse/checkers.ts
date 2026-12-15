@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vcs from "@oh-my-soup/pi-natives/vcs";
 import { $which, isRecord, ptree, sanitizeText } from "@oh-my-soup/pi-utils";
+import { resolveTsrs } from "../utils/tsrs";
 import { CLEANSE_PARSER_KINDS, CleanseStreamParser, type CleanseParserKind, parseCleanseDiagnostics } from "./parsers";
 import type { CleanseCheckResult, CleanseDiagnostic, CleanseDiagnosticReport, SkippedCleanseCheck } from "./types";
 
@@ -42,7 +43,8 @@ interface PlanRequest {
 	binaries: string[];
 	args: string[];
 	parser: CleanseParserKind;
-	executable?: string;
+	/** A null result from a specialized resolver must not fall back to wrapper scripts. */
+	executable?: string | null;
 	mutates?: boolean;
 	/** Skip silently instead of recording a skip when the binary is missing (alternative toolings). */
 	optional?: boolean;
@@ -372,7 +374,10 @@ function resolveBinary(projectCwd: string, root: string, names: readonly string[
 
 function addPlan(state: DiscoveryState, request: PlanRequest): void {
 	const cwd = path.resolve(state.projectCwd, request.root);
-	const executable = request.executable ?? resolveBinary(state.projectCwd, request.root, request.binaries);
+	const executable =
+		request.executable === undefined
+			? resolveBinary(state.projectCwd, request.root, request.binaries)
+			: request.executable;
 	const rootLabel = request.root === "." ? "." : request.root;
 	if (!executable) {
 		if (request.optional) return;
@@ -699,12 +704,14 @@ async function discoverJavaScript(state: DiscoveryState): Promise<void> {
 	for (const root of rootsForBasenames(state.files, { "tsconfig.json": true })) {
 		const prefix = root === "." ? "" : `${root}/`;
 		const hasVue = state.files.some(file => file.startsWith(prefix) && file.endsWith(".vue"));
+		const vueTsc = hasVue ? resolveBinary(state.projectCwd, root, ["vue-tsc"]) : undefined;
 		addPlan(state, {
 			id: "typescript",
 			label: hasVue ? "Vue TypeScript" : "TypeScript",
 			language: "TypeScript",
 			root,
-			binaries: hasVue ? ["vue-tsc", "tsgo", "tsc"] : ["tsgo", "tsc"],
+			binaries: hasVue ? ["vue-tsc", "tsrs"] : ["tsrs"],
+			executable: vueTsc ?? resolveTsrs(path.resolve(state.projectCwd, root)),
 			args: ["--noEmit", "--pretty", "false"],
 			parser: "generic",
 		});

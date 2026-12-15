@@ -1,5 +1,5 @@
 /**
- * Worker entry for the project-shared blob daemon (`__oms_worker_blob_broker`).
+ * Worker thread entry for the project-shared blob service.
  *
  * Hosts a {@link LocalBlobBackend} (store + exposure or uploader) plus an HTTP
  * control plane on a Unix socket. Sessions register blobs over the socket;
@@ -9,21 +9,20 @@
  */
 
 import * as fs from "node:fs";
-import { logger } from "@oh-my-soup/pi-utils";
+import { probeEndpoint } from "../service/endpoint";
+import { endServiceThread, serveInThread } from "../subprocess/service-thread";
 import { isUploaderKind, LocalBlobBackend } from "./broker";
 import {
-	BLOB_BROKER_CONFIG_ENV,
-	BLOB_BROKER_SOCKET_ENV,
+	blobBrokerConfigKey,
 	type BlobBrokerDoctorRequest,
 	type BlobBrokerDoctorResponse,
-	type BlobBrokerInfo,
+	type BlobBrokerInstance,
 	type BlobBrokerProbeRequest,
 	type BlobBrokerProbeResponse,
 	type BlobBrokerPurgeRequest,
 	type BlobBrokerPurgeResponse,
 	type BlobBrokerStatus,
 	type BlobBrokerWorkerConfig,
-	blobBrokerReadyBanner,
 	type EnsureBlobRequest,
 	type EnsureBlobResponse,
 	type EnsureLazyRequest,
@@ -34,11 +33,6 @@ import { type BlobBrokerSavingsStatus, readBlobBrokerSavingsStatus } from "./sav
 
 const CALLBACK_TIMEOUT_MS = 30_000;
 
-/** Stable identity for a worker config, used by clients to detect drift. */
-export function blobBrokerConfigKey(config: BlobBrokerWorkerConfig): string {
-	return Bun.hash(JSON.stringify(config)).toString(16);
-}
-
 function json(body: unknown, status = 200): Response {
 	return Response.json(body, { status });
 }
@@ -46,7 +40,7 @@ function json(body: unknown, status = 200): Response {
 async function backendStatus(
 	backend: LocalBlobBackend,
 	config: BlobBrokerWorkerConfig,
-	baseUrl: string,
+	info: BlobBrokerInstance,
 ): Promise<BlobBrokerStatus> {
 	const emptySavings: BlobBrokerSavingsStatus = {
 		journalPath: config.persist?.savingsPath ?? "",
@@ -66,37 +60,37 @@ async function backendStatus(
 		}
 	}
 	return {
-		baseUrl,
-		lazy: backend.supportsLazy,
-		configKey: blobBrokerConfigKey(config),
+		baseUrl: info.baseUrl,
+		lazy: info.lazy,
+		configKey: info.configKey,
 		...backend.storeStatus(),
 		savings,
 	};
 }
 
-/** Serve the control plane against a backend; exported for the smoke probe and tests. */
-export function createControlHandler(
+function createControlHandler(
 	backend: LocalBlobBackend,
 	config: BlobBrokerWorkerConfig,
-	baseUrl: string,
+	info: BlobBrokerInstance,
 ): (request: Request) => Promise<Response> {
 	return async request => {
 		const pathname = new URL(request.url).pathname;
-		if (request.method === "GET" && pathname === "/info") {
-			const info: BlobBrokerInfo & { configKey: string } = {
-				baseUrl,
-				lazy: backend.supportsLazy,
-				configKey: blobBrokerConfigKey(config),
-			};
-			return json(info);
+		if (request.method === "GET" && pathname === "/info") return json(info);
+		const expected = request.headers.get("if-match");
+		if (request.method === "POST" && pathname === "/shutdown") {
+			const stopping = expected === info.instanceId;
+			// Let Bun write the acknowledgement before closing the control socket.
+			if (stopping) setImmediate(endServiceThread);
+			return json({ stopping });
 		}
+		if (expected && expected !== info.instanceId) return json({ error: "service replaced" }, 412);
 		if (request.method === "GET" && pathname === "/status") {
-			return json(await backendStatus(backend, config, baseUrl));
+			return json(await backendStatus(backend, config, info));
 		}
 		if (request.method === "POST" && pathname === "/doctor") {
 			const body = (await request.json()) as BlobBrokerDoctorRequest;
 			const response: BlobBrokerDoctorResponse = {
-				status: await backendStatus(backend, config, baseUrl),
+				status: await backendStatus(backend, config, info),
 				checks: [
 					{ name: "control", ok: true, status: "pass", detail: "daemon control plane is responding" },
 					...(await backend.doctor(body.probe !== false)),
@@ -144,36 +138,49 @@ export function createControlHandler(
 	};
 }
 
-/** Boot the blob daemon from worker environment variables and serve forever. */
-export async function startBlobBrokerFromEnvironment(): Promise<void> {
-	const socketPath = Bun.env[BLOB_BROKER_SOCKET_ENV];
-	const configJson = Bun.env[BLOB_BROKER_CONFIG_ENV];
-	if (!socketPath || !configJson) {
-		throw new Error(`blob broker worker requires ${BLOB_BROKER_SOCKET_ENV} and ${BLOB_BROKER_CONFIG_ENV}`);
-	}
-	const config = JSON.parse(configJson) as BlobBrokerWorkerConfig;
-	const backend = new LocalBlobBackend(config);
-	// Bring the exposure up before advertising readiness so a ready daemon is a
-	// serving daemon. Uploader configs have nothing to start.
-	const baseUrl = isUploaderKind(config.kind) ? "" : await backend.ensureStarted();
-	if (baseUrl === null) {
-		throw new Error("blob broker exposure failed to start");
-	}
-	try {
-		fs.rmSync(socketPath, { force: true });
-	} catch {
-		// A live daemon holding the socket loses the start race in the broker.
-	}
-	Bun.serve({ unix: socketPath, fetch: createControlHandler(backend, config, baseUrl) });
-	// The daemon broker tears us down with a signal; flush the persisted
-	// url index rather than losing the debounced write.
-	process.on("SIGTERM", () => {
-		backend.stop();
-		process.exit(0);
+/** Bind only under the service lease, after the public origin is healthy. */
+export function startBlobBrokerThread(): void {
+	serveInThread(async ({ endpoint, configJson }, signal) => {
+		if (!endpoint || !configJson) throw new Error("Missing blob service worker data");
+		const config = JSON.parse(configJson) as BlobBrokerWorkerConfig;
+		const backend = new LocalBlobBackend(config);
+		let server: Bun.Server<undefined> | undefined;
+		let bound: fs.Stats | undefined;
+		const close = async () => {
+			await Promise.all([server?.stop(true), backend.close()]);
+			if (!bound?.isSocket()) return;
+			const current = fs.lstatSync(endpoint, { throwIfNoEntry: false });
+			if (current?.ino === bound.ino && current.dev === bound.dev) fs.unlinkSync(endpoint);
+		};
+		// Startup can be interrupted while a tunnel is still waiting for its URL.
+		const cancelStartup = () => backend.stop();
+		signal.addEventListener("abort", cancelStartup, { once: true });
+		try {
+			const baseUrl = isUploaderKind(config.kind) ? "" : await backend.ensureStarted();
+			signal.throwIfAborted();
+			if (baseUrl === null) throw new Error("Blob broker exposure failed to start");
+			const info: BlobBrokerInstance = {
+				baseUrl,
+				lazy: backend.supportsLazy,
+				configKey: blobBrokerConfigKey(configJson),
+				instanceId: crypto.randomUUID(),
+			};
+			// A legacy listener may not hold our lease. Never unlink a live peer.
+			const state = await probeEndpoint(endpoint);
+			signal.throwIfAborted();
+			if (state === "listening") throw new Error("Blob service socket already in use");
+			if (state === "stale") fs.unlinkSync(endpoint);
+			server = Bun.serve({ unix: endpoint, fetch: createControlHandler(backend, config, info) });
+			// Windows denies stat on an active AF_UNIX socket.
+			if (process.platform !== "win32") bound = fs.lstatSync(endpoint, { throwIfNoEntry: false });
+			return close;
+		} catch (error) {
+			await close();
+			throw error;
+		} finally {
+			signal.removeEventListener("abort", cancelStartup);
+		}
 	});
-	logger.info("blob-broker daemon up", { kind: config.kind, baseUrl, socketPath });
-	// Readiness banner consumed by the daemon broker's ready matcher.
-	console.log(blobBrokerReadyBanner(baseUrl || `upload:${config.kind}`));
-	// Serve until the daemon broker tears the process down with the project.
-	await Promise.withResolvers<never>().promise;
 }
+
+if (!Bun.isMainThread && Bun.main === import.meta.path) startBlobBrokerThread();

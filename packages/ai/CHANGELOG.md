@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.0.0] - 2026-12-15
+
 ### Fixed
 
 - Windows x64 builds compile the Antigravity helper with MSVC and the Windows SDK instead of requiring WSL and MinGW.

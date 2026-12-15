@@ -222,10 +222,11 @@ The following servers ship in `defaults.json` and are eligible for auto-detectio
 | ----------------------------- | ----------------------------- | --------------------------------- |
 | `rust-analyzer`               | Rust                          | `rust-analyzer`                   |
 | `clangd`                      | C, C++, ObjC, CUDA            | `clangd`                          |
+| `slangd`                      | Slang shaders (`.slang`)      | `slangd`                          |
 | `zls`                         | Zig                           | `zls`                             |
 | `gopls`                       | Go                            | `gopls`                           |
-| `typescript-language-server`  | TypeScript, JavaScript (≤ 6)  | `typescript-language-server`      |
-| `typescript-native`           | TypeScript, JavaScript (7+)   | `tsc --lsp --stdio`               |
+| `typescript-native`           | TypeScript, JavaScript        | `tsrs --lsp --stdio`              |
+| `typescript-language-server`  | TypeScript, JavaScript        | `typescript-language-server` (fallback) |
 | `denols`                      | TypeScript, JavaScript (Deno) | `deno`                            |
 | `biome`                       | TS/JS/JSON/CSS (linter)       | `biome`                           |
 | `eslint`                      | TS/JS/Vue/Svelte (linter)     | `vscode-eslint-language-server`   |
@@ -276,4 +277,6 @@ The following servers ship in `defaults.json` and are eligible for auto-detectio
 | `swiftlint`                   | Swift (linter)                | `swiftlint`                       |
 | `tlaplus`                     | TLA+                          | `tlapm_lsp`                       |
 
-Only one TypeScript server is kept per project: when the resolved `tsc` belongs to a TypeScript install without `lib/tsserver.js` (TypeScript 7+), or reports version 7+ from an install without an npm `package.json` (such as nixpkgs), `typescript-native` wins and `typescript-language-server` is dropped; otherwise `typescript-native` is dropped because older `tsc` rejects `--lsp`.
+OMS prefers [tsrs](https://github.com/oxc-project/tsrs) for TypeScript and JavaScript. Install it with `bun add -d tsrs` in the project, put a standalone `tsrs` on `PATH`, or set `TSRS_BINARY` to the native executable. The override takes precedence. For npm installs OMS looks for the platform binary under `@tsrs/` in the project or its ancestors so the language server can start without a Node.js launcher.
+
+The server key remains `typescript-native`. If it is disabled or unavailable, OMS can use an installed `typescript-language-server` instead. Workspace diagnostics and Cleanse use `tsrs`, not `tsc` or `npx`; Cleanse still prefers `vue-tsc` for Vue projects.

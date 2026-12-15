@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -7,9 +7,10 @@ import {
 	combineProjectDescriptions,
 	detectProjectTypes,
 	interpretEmptyDiagnosticsResult,
+	runWorkspaceDiagnostics,
 } from "../src/lsp/workspace-diagnostics";
 
-const command = ["npx", "tsc", "--noEmit"];
+const command = ["tsrs", "--noEmit"];
 
 const roots: string[] = [];
 
@@ -23,6 +24,15 @@ function makeRoot(...markers: string[]): string {
 	return root;
 }
 
+function installCompiler(root: string): string {
+	const bin = path.join(root, "node_modules", ".bin");
+	fs.mkdirSync(bin, { recursive: true });
+	const compiler = path.join(bin, process.platform === "win32" ? "tsrs.exe" : "tsrs");
+	fs.writeFileSync(compiler, "");
+	if (process.platform !== "win32") fs.chmodSync(compiler, 0o755);
+	return compiler;
+}
+
 afterAll(() => {
 	for (const root of roots) {
 		fs.rmSync(root, { recursive: true, force: true });
@@ -31,15 +41,16 @@ afterAll(() => {
 
 describe("interpretEmptyDiagnosticsResult", () => {
 	test("reports a silent non-zero exit as an unverified workspace", () => {
-		expect(interpretEmptyDiagnosticsResult(17, null, command)).toBe(
-			"Failed to run npx tsc --noEmit: the checker exited with code 17 without reporting anything, so the workspace was not verified",
-		);
+		const output = interpretEmptyDiagnosticsResult(17, null, command);
+		expect(output).toContain(command.join(" "));
+		expect(output).toContain("code 17");
+		expect(output).toContain("not verified");
 	});
 
 	test("reports a signal when the checker was killed silently", () => {
-		expect(interpretEmptyDiagnosticsResult(137, "SIGKILL", command)).toBe(
-			"Failed to run npx tsc --noEmit: the checker was killed by SIGKILL without reporting anything, so the workspace was not verified",
-		);
+		const output = interpretEmptyDiagnosticsResult(137, "SIGKILL", command);
+		expect(output).toContain("SIGKILL");
+		expect(output).toContain("not verified");
 	});
 
 	test("preserves the clean-workspace result for a successful silent checker", () => {
@@ -48,15 +59,32 @@ describe("interpretEmptyDiagnosticsResult", () => {
 });
 
 describe("detectProjectTypes", () => {
+	let originalPath: string | undefined;
+	let originalBinary: string | undefined;
+	beforeEach(() => {
+		originalPath = process.env.PATH;
+		originalBinary = process.env.TSRS_BINARY;
+		process.env.PATH = makeRoot();
+		delete process.env.TSRS_BINARY;
+	});
+	afterEach(() => {
+		if (originalPath === undefined) delete process.env.PATH;
+		else process.env.PATH = originalPath;
+		if (originalBinary === undefined) delete process.env.TSRS_BINARY;
+		else process.env.TSRS_BINARY = originalBinary;
+	});
+
 	// #8385: detection returned on the first matching marker, so a root holding
 	// both `Cargo.toml` and `tsconfig.json` only ever ran cargo and reported the
 	// workspace verified while TypeScript was never checked at all.
 	test("detects every language in a polyglot root instead of only the first", async () => {
-		const detected = await detectProjectTypes(makeRoot("Cargo.toml", "tsconfig.json"));
+		const root = makeRoot("Cargo.toml", "tsconfig.json");
+		installCompiler(root);
+		const detected = await detectProjectTypes(root);
 
 		const descriptions = detected.map(entry => entry.description);
 		expect(detected.map(entry => entry.type)).toEqual(["rust", "typescript"]);
-		expect(descriptions).toEqual(["Rust (cargo check)", "TypeScript (tsc --noEmit)"]);
+		expect(descriptions).toEqual(["Rust (cargo check)", "TypeScript (tsrs --noEmit)"]);
 		for (const entry of detected) {
 			expect(entry.command?.length ?? 0).toBeGreaterThan(0);
 		}
@@ -67,14 +95,25 @@ describe("detectProjectTypes", () => {
 		const detected = await detectProjectTypes(makeRoot(...markers));
 
 		expect(detected.map(entry => entry.type)).toEqual(["rust", "typescript", "go", "python"]);
+		expect(detected[1]?.command).toBeUndefined();
 	});
 
 	test("returns a single entry for a single-language root", async () => {
-		const detected = await detectProjectTypes(makeRoot("tsconfig.json"));
+		const root = makeRoot("tsconfig.json");
+		const compiler = installCompiler(root);
+		const detected = await detectProjectTypes(root);
 
 		expect(detected).toHaveLength(1);
 		expect(detected[0]?.type).toBe("typescript");
-		expect(detected[0]?.command).toEqual(["npx", "tsc", "--noEmit"]);
+		expect(detected[0]?.command).toEqual([compiler, "--noEmit"]);
+	});
+
+	test("reports an unverified TypeScript workspace when tsrs is missing", async () => {
+		const result = await runWorkspaceDiagnostics(makeRoot("tsconfig.json"));
+		expect(result.projectType.type).toBe("typescript");
+		expect(result.projectType.command).toBeUndefined();
+		expect(result.output).toContain("bun add -d tsrs");
+		expect(result.output).not.toContain("No issues found");
 	});
 
 	test("treats go.work and go.mod as one toolchain, preferring the workspace", async () => {
@@ -105,10 +144,10 @@ describe("combineProjectDescriptions", () => {
 	test("names every checker that ran", () => {
 		const combined = combineProjectDescriptions([
 			{ type: "rust", description: "Rust (cargo check)" },
-			{ type: "typescript", description: "TypeScript (tsc --noEmit)" },
+			{ type: "typescript", description: "TypeScript (tsrs --noEmit)" },
 		]);
 
-		expect(combined).toBe("Rust (cargo check) + TypeScript (tsc --noEmit)");
+		expect(combined).toBe("Rust (cargo check) + TypeScript (tsrs --noEmit)");
 	});
 
 	test("leaves a single description untouched", () => {
@@ -125,9 +164,8 @@ describe("combineDiagnosticsOutputs", () => {
 
 	test("labels each language so a failure is attributable to its checker", () => {
 		const rust = { description: "Rust (cargo check)", output: "No issues found" };
-		const ts = { description: "TypeScript (tsc --noEmit)", output: "src/a.ts(1,1): error TS2304" };
-		const expected =
-			"=== Rust (cargo check) ===\nNo issues found\n\n=== TypeScript (tsc --noEmit) ===\nsrc/a.ts(1,1): error TS2304";
+		const ts = { description: "TypeScript (tsrs --noEmit)", output: "src/a.ts(1,1): error TS2304" };
+		const expected = `=== ${rust.description} ===\n${rust.output}\n\n=== ${ts.description} ===\n${ts.output}`;
 
 		expect(combineDiagnosticsOutputs([rust, ts])).toBe(expected);
 	});

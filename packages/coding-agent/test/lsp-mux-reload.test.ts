@@ -1,13 +1,13 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ipcEndpoint } from "@oh-my-soup/pi-natives";
 import { TempDir } from "@oh-my-soup/pi-utils";
-import * as daemonClient from "../src/launch/client";
-import { daemonRuntimeDir } from "../src/launch/paths";
+import { canonicalProjectDir, daemonRuntimeDir } from "../src/launch/paths";
 import * as lspClient from "../src/lsp/client";
 import { LspMuxServer } from "../src/lsp/mux/server";
 import type { ServerConfig } from "../src/lsp/types";
+import { stopServiceThread } from "../src/subprocess/service-thread";
 
 const fixturePath = path.join(import.meta.dir, "fixtures", "fake-lsp-server.ts");
 
@@ -31,32 +31,51 @@ async function waitForProcessExit(pid: number, timeoutMs: number): Promise<boole
 }
 
 describe("lsp reload through the shared mux", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
+	const config: ServerConfig = {
+		command: process.execPath,
+		args: ["run", fixturePath],
+		fileTypes: [".ts"],
+		rootMarkers: [],
+	};
+	let tempDir: TempDir;
+	let runtimeDir: string;
+	let endpoint: string;
+	let shared: { release(): void };
+
+	beforeEach(async () => {
+		tempDir = await TempDir.create("@oms-lsp-mux-reload-");
+		runtimeDir = daemonRuntimeDir(await canonicalProjectDir(tempDir.path()));
+		endpoint = ipcEndpoint(runtimeDir, "lsp-mux");
+		shared = lspClient.holdSharedLsp(true);
 	});
 
-	it("stops the server of a superseded shared client instead of leaving it idle in the mux", async () => {
-		const tempDir = TempDir.createSync("@oms-lsp-mux-reload-");
-		const runtimeDir = daemonRuntimeDir(tempDir.path());
-		const mux = new LspMuxServer();
-		const shared = lspClient.holdSharedLsp(true);
-		try {
-			await fs.mkdir(runtimeDir, { recursive: true });
-			await mux.listen(ipcEndpoint(runtimeDir, "lsp-mux"));
-			// The client finds this in-process mux at the project's endpoint; the broker only has to answer its ping.
-			vi.spyOn(daemonClient, "daemonClientForProject").mockResolvedValue({
-				projectDir: tempDir.path(),
-				request: async () => ({}),
-			} as unknown as daemonClient.DaemonBrokerClient);
+	afterEach(async () => {
+		shared.release();
+		await lspClient.shutdownAll();
+		await stopServiceThread(endpoint);
+		await fs.rm(runtimeDir, { recursive: true, force: true });
+		await tempDir.remove();
+	});
 
-			const config: ServerConfig = {
-				command: process.execPath,
-				args: ["run", fixturePath],
-				fileTypes: [".ts"],
-				rootMarkers: [],
-			};
+	it("hosts the mux in this process and reaps its idle server when the worker stops", async () => {
+		const client = await lspClient.getOrCreateClient(config, tempDir.path());
+		expect(client.proc.sharedMux).toBe(true);
+		const serverPid = client.proc.pid;
+		if (serverPid === undefined) throw new Error("mux handshake reported no server pid");
+		expect(await lspClient.sendRequest(client, "test/state", null)).toMatchObject({ processId: process.pid });
+		await lspClient.shutdownAll();
+		expect(isRunning(serverPid)).toBe(true);
+		await stopServiceThread(endpoint);
+		expect(isRunning(serverPid)).toBe(false);
+	}, 15_000);
+
+	it("stops the server of a superseded shared client instead of leaving it idle in the mux", async () => {
+		const mux = new LspMuxServer();
+		try {
+			await mux.listen(endpoint);
 			const client = await lspClient.getOrCreateClient(config, tempDir.path());
 			expect(client.proc.sharedMux).toBe(true);
+			expect(mux.serverKeys).toHaveLength(1);
 			const serverPid = client.proc.pid;
 			if (serverPid === undefined) throw new Error("mux handshake reported no server pid");
 			expect(isRunning(serverPid)).toBe(true);
@@ -65,11 +84,7 @@ describe("lsp reload through the shared mux", () => {
 			expect(await lspClient.shutdownStaleClients(tempDir.path(), [reloaded])).toEqual([process.execPath]);
 			expect(await waitForProcessExit(serverPid, 3_000)).toBe(true);
 		} finally {
-			shared.release();
-			await lspClient.shutdownAll();
 			await mux.shutdown();
-			await fs.rm(runtimeDir, { recursive: true, force: true });
-			tempDir.removeSync();
 		}
 	}, 15_000);
 });

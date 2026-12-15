@@ -28,6 +28,7 @@ const EXTENSION_LANG: Record<string, readonly [string, string]> = {
 	hxx: ["cpp", "cpp"],
 	cu: ["cpp", "cpp"],
 	cuh: ["cpp", "cpp"],
+	slang: ["cpp", "slang"],
 	ino: ["cpp", "cpp"],
 	zig: ["zig", "zig"],
 

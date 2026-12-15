@@ -40,7 +40,7 @@ export const cfgLspShared = register({
 		group: "LSP",
 		label: "Shared Language Servers",
 		description:
-			"Start language servers through the per-project daemon broker. Each connection gets its own server. While another oms instance in the project is running, a released server stays warm and the next connection reuses it instead of cold-starting (falls back to private servers when unavailable)",
+			"Use the project's LSP mux over local IPC. An OMS worker thread hosts the mux. Each connection gets its own server, which stays warm after release for up to 5 minutes while the host is alive. If the mux is unavailable, OMS starts private servers.",
 	},
 });
 

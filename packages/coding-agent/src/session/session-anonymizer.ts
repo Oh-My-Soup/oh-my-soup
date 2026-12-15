@@ -838,6 +838,7 @@ const SHELL_COMMANDS = new Set([
 	"mvn",
 	"gradle",
 	"tsc",
+	"tsrs",
 	"eslint",
 	"prettier",
 	"biome",

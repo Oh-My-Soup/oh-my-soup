@@ -48,6 +48,35 @@ async function startBroker(projectDir: string, runtimeDir: string): Promise<Embe
 }
 
 describe("session-owned supervised services", () => {
+	it("lists an empty scope without subscribing or requesting a broker", async () => {
+		using tempDir = TempDir.createSync("@oms-service-empty-");
+		const projectDir = path.join(tempDir.path(), "project");
+		const runtimeDir = path.join(tempDir.path(), "runtime");
+		await fs.mkdir(projectDir);
+		const client = await brokerClients.createDaemonBrokerClient(projectDir, { runtimeDir });
+		const session: ToolSession = {
+			cwd: projectDir,
+			hasUI: false,
+			settings: Settings.isolated(),
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getSessionId: () => "empty-session",
+		};
+		try {
+			vi.spyOn(brokerClients, "daemonClientForProject").mockResolvedValue(client);
+			const subscribe = vi.spyOn(client, "onCompletion");
+			const request = vi.spyOn(client, "request");
+			expect(await listServices(session)).toEqual([]);
+			await fs.mkdir(path.join(runtimeDir, "daemons"));
+			expect(await listServices(session)).toEqual([]);
+			expect(subscribe).not.toHaveBeenCalled();
+			expect(request).not.toHaveBeenCalled();
+		} finally {
+			vi.restoreAllMocks();
+			client.close();
+		}
+	});
+
 	it("delivers a failed service only to its session when another session shares the broker", async () => {
 		using tempDir = TempDir.createSync("@oms-service-completion-");
 		const projectDir = path.join(tempDir.path(), "project");
@@ -205,6 +234,7 @@ describe("session-owned supervised services", () => {
 		try {
 			vi.spyOn(brokerClients, "daemonClientForProject").mockImplementation(async () => client);
 			await listServices(makeSession("original-session", [], callback => disposeOriginal.push(callback)));
+			expect(disposeOriginal).toHaveLength(1);
 			const started = await client.request({
 				op: "start",
 				owner: "original-session",
@@ -229,6 +259,7 @@ describe("session-owned supervised services", () => {
 			await broker.finished;
 
 			client = await brokerClients.createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+			expect(await client.isServiceScopeEmpty?.()).toBe(false);
 			broker = await startBroker(projectDir, runtimeDir);
 			const running = await listServices(makeSession("later-session", laterCompletions));
 			expect(running.find(daemon => daemon.name === "detached-service")?.pid).toBe(daemonPid);

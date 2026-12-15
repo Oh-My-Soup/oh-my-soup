@@ -1,30 +1,23 @@
 /**
- * Client half of the project-shared blob daemon.
- *
- * `connectDaemonBlobBackend` ensures the blob daemon is running under the
- * daemon broker (same lifecycle as the shared Chromium and LSP mux: started on
- * first use, stopped when the last oms process in the project exits), then
- * speaks the HTTP-over-Unix-socket control plane from `protocol.ts`. Every
- * failure returns `null` so callers fall back to an in-process backend.
+ * Client half of the project-shared blob service. The first session hosts a
+ * service thread; peers use the same private HTTP socket. If the shared path
+ * is unavailable, callers fall back to their local backend.
  */
 
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { logger, ptree } from "@oh-my-soup/pi-utils";
-import { daemonClientForProject } from "../launch/client";
-import { describeQuietly, stopQuietly, waitReady } from "../launch/ensure";
-import { daemonRuntimeDir } from "../launch/paths";
-import { resolveWorkerSpawnCmd, SMOKE_TEST_TIMEOUT_MS, workerEnvFromParent } from "../subprocess/worker-client";
+import { logger } from "@oh-my-soup/pi-utils";
+import { BLOB_BROKER_WORKER_ARG } from "../cli/worker-selectors";
+import { canonicalProjectDir, daemonRuntimeDir } from "../launch/paths";
+import { ensureServiceThread, stopServiceThread } from "../subprocess/service-thread";
+import { SMOKE_TEST_TIMEOUT_MS } from "../subprocess/worker-client";
 import type { BlobBackend } from "./broker";
 import {
-	BLOB_BROKER_CONFIG_ENV,
-	BLOB_BROKER_DAEMON_NAME,
-	BLOB_BROKER_READY_PATTERN,
-	BLOB_BROKER_SOCKET_ENV,
-	BLOB_BROKER_WORKER_ARG,
+	blobBrokerConfigKey,
 	type BlobBrokerDoctorRequest,
 	type BlobBrokerDoctorResponse,
-	type BlobBrokerInfo,
+	type BlobBrokerInstance,
 	type BlobBrokerProbeRequest,
 	type BlobBrokerProbeResponse,
 	type BlobBrokerPurgeRequest,
@@ -35,16 +28,13 @@ import {
 	type EnsureBlobResponse,
 } from "./protocol";
 import type { BlobPublication } from "./publication";
-import { blobBrokerConfigKey } from "./server";
 import type { LazyBlobFetcher } from "./store";
 
 const PROBE_TIMEOUT_MS = 1_500;
 const REQUEST_TIMEOUT_MS = 90_000;
 const READY_TIMEOUT_MS = 45_000;
-/** probe→describe→start rounds; bounds cross-process start races and wedged-daemon replacement. */
+/** Bound contention between sessions starting with different settings. */
 const ENSURE_ATTEMPTS = 3;
-
-type DaemonInfo = BlobBrokerInfo & { configKey: string };
 
 /** Session-side callback registry the daemon renders lazy blobs through. */
 export interface RenderCallbackHost {
@@ -64,20 +54,22 @@ async function fetchUnix<T>(socket: string, input: string, init?: RequestInit & 
 	return (await response.json()) as T;
 }
 
-async function probeDaemon(socket: string): Promise<DaemonInfo | null> {
+async function probeDaemon(socket: string): Promise<BlobBrokerInstance | null> {
 	try {
-		return await fetchUnix<DaemonInfo>(socket, "/info", { timeoutMs: PROBE_TIMEOUT_MS });
+		return await fetchUnix<BlobBrokerInstance>(socket, "/info", { timeoutMs: PROBE_TIMEOUT_MS });
 	} catch {
 		return null;
 	}
 }
 
+async function projectSocket(projectDir: string): Promise<string> {
+	return blobBrokerEndpoint(daemonRuntimeDir(await canonicalProjectDir(projectDir)));
+}
+
 async function liveBlobBrokerSocket(projectDir: string): Promise<string | null> {
 	if (process.platform === "win32") return null;
 	try {
-		const client = await daemonClientForProject(projectDir);
-		await client.request({ op: "ping" });
-		const socket = blobBrokerEndpoint(daemonRuntimeDir(client.projectDir));
+		const socket = await projectSocket(projectDir);
 		return (await probeDaemon(socket)) ? socket : null;
 	} catch {
 		return null;
@@ -113,12 +105,15 @@ export async function queryBlobBrokerProbe(
 	request: BlobBrokerProbeRequest = {},
 ): Promise<BlobBrokerProbeResponse | null> {
 	if (process.platform === "win32") return null;
-	const info = await ensureBlobDaemon(projectDir, config);
+	const socket = await projectSocket(projectDir);
+	const info = await ensureBlobDaemon(socket, config).catch(error => {
+		logger.debug("Blob service probe could not start", { error });
+		return null;
+	});
 	if (!info) return null;
-	const socket = await liveBlobBrokerSocket(projectDir);
-	if (!socket) return null;
 	return fetchUnix<BlobBrokerProbeResponse>(socket, "/probe", {
 		method: "POST",
+		headers: { "if-match": info.instanceId },
 		body: JSON.stringify(request),
 	});
 }
@@ -136,65 +131,48 @@ export async function queryBlobBrokerPurge(
 	});
 }
 
-/**
- * Ensure the project's blob daemon runs with `config` and return its info.
- * A live daemon with a different config is replaced (settings changed).
- */
-async function ensureBlobDaemon(projectDir: string, config: BlobBrokerWorkerConfig): Promise<DaemonInfo | null> {
-	const client = await daemonClientForProject(projectDir);
-	const socket = blobBrokerEndpoint(daemonRuntimeDir(client.projectDir));
-	// The broker connection doubles as the presence lease keeping the daemon alive.
-	await client.request({ op: "ping" });
-	const wantKey = blobBrokerConfigKey(config);
-	const spawn = resolveWorkerSpawnCmd(BLOB_BROKER_WORKER_ARG);
-	for (let attempt = 0; attempt < ENSURE_ATTEMPTS; attempt++) {
+async function ensureBlobDaemon(
+	socket: string,
+	config: BlobBrokerWorkerConfig,
+	timeoutMs = READY_TIMEOUT_MS,
+): Promise<BlobBrokerInstance | null> {
+	await fs.mkdir(path.dirname(socket), { recursive: true, mode: 0o700 });
+	const configJson = JSON.stringify(config);
+	const wantKey = blobBrokerConfigKey(configJson);
+	let stopping: string | undefined;
+	let matched: BlobBrokerInstance | undefined;
+	const probe = async () => {
 		const live = await probeDaemon(socket);
-		if (live) {
-			if (live.configKey === wantKey) return live;
-			// Exposure settings changed since the daemon started: replace it.
-			await stopQuietly(client, BLOB_BROKER_DAEMON_NAME, "blob broker");
+		if (!live) return false;
+		if (live.configKey === wantKey) {
+			matched = live;
+			return true;
 		}
-		const existing = await describeQuietly(client, BLOB_BROKER_DAEMON_NAME, "blob broker");
-		if (existing && existing.state !== "exited" && existing.state !== "failed") {
-			if (existing.readyAt === undefined) {
-				await waitReady(client, BLOB_BROKER_DAEMON_NAME, "blob broker", undefined, READY_TIMEOUT_MS);
-			}
-			const adopted = await probeDaemon(socket);
-			if (adopted?.configKey === wantKey) return adopted;
-			// Live record but wrong config or nothing listening: replace it.
-			await stopQuietly(client, BLOB_BROKER_DAEMON_NAME, "blob broker");
-			continue;
-		}
-		try {
-			const started = await client.request({
-				op: "start",
-				spec: {
-					name: BLOB_BROKER_DAEMON_NAME,
-					application: spawn.cmd[0]!,
-					args: spawn.cmd.slice(1),
-					env: {
-						[BLOB_BROKER_SOCKET_ENV]: socket,
-						[BLOB_BROKER_CONFIG_ENV]: JSON.stringify(config),
-					},
-					cwd: spawn.cwd ?? client.projectDir,
-					pty: false,
-					ready: { log: BLOB_BROKER_READY_PATTERN, timeoutMs: READY_TIMEOUT_MS },
-					restart: "no",
-					persist: false,
-					detached: false,
-				},
+		// Only the observed instance may retire. Its lifetime lock protects the
+		// socket while it flushes the index and releases the public exposure.
+		if (!live.instanceId) throw new Error("Cannot replace an unrecognized blob service");
+		if (stopping !== live.instanceId) {
+			await fetchUnix(socket, "/shutdown", {
+				method: "POST",
+				headers: { "if-match": live.instanceId },
+				timeoutMs: PROBE_TIMEOUT_MS,
 			});
-			if (started.op !== "start") continue;
-			const info = await probeDaemon(socket);
-			if (info?.configKey === wantKey) return info;
-			await stopQuietly(client, BLOB_BROKER_DAEMON_NAME, "blob broker");
-		} catch (error) {
-			// Lost a cross-process start race; the next round adopts the winner.
-			logger.debug("blob daemon start contention", {
-				name: BLOB_BROKER_DAEMON_NAME,
-				error: error instanceof Error ? error.message : String(error),
-			});
+			stopping = live.instanceId;
 		}
+		return false;
+	};
+	for (let attempt = 0; attempt < ENSURE_ATTEMPTS; attempt++) {
+		await ensureServiceThread(
+			BLOB_BROKER_WORKER_ARG,
+			new URL("./server.ts", import.meta.url),
+			socket,
+			{ endpoint: socket, configJson },
+			probe,
+			timeoutMs,
+		);
+		// A concurrent local caller may have started a different configuration.
+		const info = matched ?? (await probeDaemon(socket));
+		if (info?.configKey === wantKey) return info;
 	}
 	return null;
 }
@@ -202,11 +180,13 @@ async function ensureBlobDaemon(projectDir: string, config: BlobBrokerWorkerConf
 class DaemonBlobBackend implements BlobBackend {
 	#socket: string;
 	#callbacks: RenderCallbackHost;
+	#headers: Record<string, string>;
 	readonly supportsLazy: boolean;
 
-	constructor(socket: string, info: DaemonInfo, callbacks: RenderCallbackHost) {
+	constructor(socket: string, info: BlobBrokerInstance, callbacks: RenderCallbackHost) {
 		this.#socket = socket;
 		this.#callbacks = callbacks;
+		this.#headers = { "if-match": info.instanceId };
 		this.supportsLazy = info.lazy;
 	}
 
@@ -222,11 +202,13 @@ class DaemonBlobBackend implements BlobBackend {
 			// first, and on conversation resume.
 			const probe = await fetchUnix<EnsureBlobResponse>(this.#socket, "/blob", {
 				method: "POST",
+				headers: this.#headers,
 				body: JSON.stringify({ key, mimeType }),
 			});
 			if (probe.publication) return probe.publication;
 			const { publication } = await fetchUnix<EnsureBlobResponse>(this.#socket, "/blob", {
 				method: "POST",
+				headers: this.#headers,
 				body: JSON.stringify({ key, mimeType, data: getBase64?.() ?? getBytes().toBase64() }),
 			});
 			return publication ?? null;
@@ -246,6 +228,7 @@ class DaemonBlobBackend implements BlobBackend {
 		try {
 			const { publication } = await fetchUnix<EnsureBlobResponse>(this.#socket, "/lazy", {
 				method: "POST",
+				headers: this.#headers,
 				body: JSON.stringify({
 					key,
 					mimeType,
@@ -263,7 +246,7 @@ class DaemonBlobBackend implements BlobBackend {
 	}
 
 	stop(): void {
-		// The daemon outlives this session; the broker lease handles teardown.
+		// The project service can still be serving publications for other sessions.
 	}
 }
 
@@ -280,9 +263,8 @@ export async function connectDaemonBlobBackend(
 ): Promise<BlobBackend | null> {
 	if (process.platform === "win32") return null;
 	try {
-		const client = await daemonClientForProject(projectDir);
-		const socket = blobBrokerEndpoint(daemonRuntimeDir(client.projectDir));
-		const info = await ensureBlobDaemon(projectDir, config);
+		const socket = await projectSocket(projectDir);
+		const info = await ensureBlobDaemon(socket, config);
 		if (!info) return null;
 		return new DaemonBlobBackend(socket, info, callbacks);
 	} catch (error) {
@@ -293,37 +275,19 @@ export async function connectDaemonBlobBackend(
 	}
 }
 
-/** Exercise worker-host blob daemon startup and the /info probe for distribution smoke tests. */
+/** Exercise the real service thread, private control plane, and public origin. */
 export async function smokeTestBlobBroker(): Promise<void> {
-	const socket = path.join(os.tmpdir(), `oms-blob-smoke-${process.pid.toString(36)}.sock`);
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "oms-blob-"));
+	const socket = blobBrokerEndpoint(dir);
 	const config: BlobBrokerWorkerConfig = {
 		kind: "direct",
 		options: {},
 		credentials: {},
 		bindHost: "127.0.0.1",
 	};
-	const spawn = resolveWorkerSpawnCmd(BLOB_BROKER_WORKER_ARG);
-	const proc = ptree.spawn(spawn.cmd, {
-		cwd: spawn.cwd,
-		env: workerEnvFromParent({
-			[BLOB_BROKER_SOCKET_ENV]: socket,
-			[BLOB_BROKER_CONFIG_ENV]: JSON.stringify(config),
-		}),
-	});
 	try {
-		const deadline = Date.now() + SMOKE_TEST_TIMEOUT_MS;
-		let info: DaemonInfo | null = null;
-		while (Date.now() < deadline) {
-			if (proc.exitCode !== null) break;
-			info = await probeDaemon(socket);
-			if (info) break;
-			await Bun.sleep(200);
-		}
-		if (!info) {
-			throw new Error(
-				`blob broker smoke failed: no /info response (${proc.peekStderr().slice(-500) || "no stderr"})`,
-			);
-		}
+		const info = await ensureBlobDaemon(socket, config, SMOKE_TEST_TIMEOUT_MS);
+		if (!info) throw new Error("blob broker smoke failed: no matching /info response");
 		const { publication } = await fetchUnix<EnsureBlobResponse>(socket, "/blob", {
 			method: "POST",
 			body: JSON.stringify({
@@ -345,7 +309,10 @@ export async function smokeTestBlobBroker(): Promise<void> {
 			throw new Error("blob broker smoke failed: status metrics did not roundtrip");
 		}
 	} finally {
-		proc.kill();
-		await proc.exited.catch(() => {});
+		try {
+			await stopServiceThread(socket);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
 	}
 }

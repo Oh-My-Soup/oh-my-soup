@@ -30,6 +30,12 @@
 		"fileTypes": [".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".hxx", ".cu", ".cuh", ".m", ".mm"],
 		"rootMarkers": ["compile_commands.json", "CMakeLists.txt", ".clangd", ".clang-format", "Makefile"]
 	},
+	"slangd": {
+		"command": "slangd",
+		"args": [],
+		"fileTypes": [".slang"],
+		"rootMarkers": ["*.slang", "shaders", "CMakeLists.txt", ".git"]
+	},
 	"zls": {
 		"command": "zls",
 		"args": [],
@@ -55,7 +61,7 @@
 	"typescript-language-server": {
 		"command": "typescript-language-server",
 		"args": ["--stdio"],
-		"fileTypes": [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"],
+		"fileTypes": [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"],
 		"rootMarkers": ["package.json", "tsconfig.json", "jsconfig.json"],
 		"initOptions": {
 			"hostInfo": "oms-coding-agent",
@@ -67,9 +73,9 @@
 		}
 	},
 	"typescript-native": {
-		"command": "tsc",
+		"command": "tsrs",
 		"args": ["--lsp", "--stdio"],
-		"fileTypes": [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"],
+		"fileTypes": [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"],
 		"rootMarkers": ["package.json", "tsconfig.json", "jsconfig.json"]
 	},
 	"biome": {

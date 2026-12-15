@@ -97,10 +97,10 @@ let idleTimeoutMs: number | null = null;
 let idleCheckInterval: NodeJS.Timeout | null = null;
 const IDLE_CHECK_INTERVAL_MS = 60 * 1000;
 
-// Broker-shared server mode: language servers hosted by the per-project LSP mux
-// daemon, one per connection; a released server lingers for reuse while the mux runs.
+// A worker thread hosts the project mux, one language server per connection.
+// Released servers linger for reuse while the mux runs.
 // The newest hold decides; with none it is off, so embedders and tests that drive
-// getOrCreateClient directly never touch the daemon broker. Each process-binding SDK
+// getOrCreateClient directly never touch the mux. Each process-binding SDK
 // session holds it from its `lsp.shared` setting until disposed, then hands it back to
 // the previous holder. Only consulted at cold-start, so running clients keep their transport.
 interface SharedLspHold {
@@ -109,7 +109,7 @@ interface SharedLspHold {
 const sharedLspHolds: SharedLspHold[] = [];
 const sharedLspListeners = new Set<(enabled: boolean) => void>();
 
-/** Whether a client cold start attaches to a broker-shared language server. */
+/** Whether a client cold start attaches to a shared language server. */
 export function isSharedLspEnabled(): boolean {
 	return sharedLspHolds.at(-1)?.enabled ?? false;
 }
@@ -1455,9 +1455,9 @@ export async function getOrCreateClient(
 			? await getLspmuxCommand(baseCommand, baseArgs)
 			: { command: baseCommand, args: baseArgs };
 
-		// Prefer the broker-shared server unless an external lspmux wrapper is
+		// Prefer the shared server unless an external lspmux wrapper is
 		// already multiplexing this command. Any shared-path failure falls back
-		// to a private spawn so LSP never regresses on broker trouble.
+		// to a private spawn so LSP still works if the mux cannot start.
 		let proc: LspTransport | null = null;
 		if (isSharedLspEnabled() && command === baseCommand) {
 			proc = await connectSharedLspTransport({ command, args, cwd, env, initializationOptions, signal });
@@ -2380,7 +2380,7 @@ export async function shutdownClientInstance(client: LspClient): Promise<boolean
 /**
  * Tear down a client together with the language-server process behind it.
  *
- * A broker-shared link's own `shutdown`/`exit` only detaches it: the mux answers
+ * A shared link's own `shutdown`/`exit` only detaches it: the mux answers
  * both and keeps the server idle for reuse. When the server must not survive —
  * a restart, or a superseded configuration that no reconnect will ask for —
  * ask the mux to kill the link's server first (best-effort: the link may be the

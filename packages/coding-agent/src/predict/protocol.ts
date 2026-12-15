@@ -1,44 +1,22 @@
 /**
- * Cross-process contract for the machine-global text-prediction daemon.
- *
- * One daemon per agent directory runs under the `text-predict` global daemon
- * broker (`oms ps --global text-predict`) and serves ghost-text word
- * completion to every oms process over newline-delimited JSON on a native IPC
- * endpoint (`ipcEndpoint`). Each request carries a numeric `id` echoed by its
- * response; responses may arrive out of order.
+ * One worker thread per agent directory serves word completion to every
+ * oms process over newline-delimited JSON. Each request carries a numeric
+ * `id` echoed by its response; responses may arrive out of order.
  */
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ipcEndpoint, type PredictedWord } from "@oh-my-soup/pi-natives";
-export { TEXT_PREDICT_WORKER_ARG } from "../cli/worker-selectors";
-
-/** Global broker scope owning the daemon. */
-export const TEXT_PREDICT_BROKER_SCOPE = "text-predict";
-
-/** Environment key carrying the endpoint the daemon listens on. */
-export const TEXT_PREDICT_SOCKET_ENV = "OMS_TEXT_PREDICT_SOCKET";
-
-/** Environment key carrying the agent directory whose history and state the daemon serves. */
-export const TEXT_PREDICT_AGENT_DIR_ENV = "OMS_TEXT_PREDICT_AGENT_DIR";
-
-/** Broker readiness regex matched against {@link textPredictReadyBanner}. */
-export const TEXT_PREDICT_READY_PATTERN = String.raw`oms text-predict listening on \S+`;
+import { getGlobalDaemonRuntimeDir } from "@oh-my-soup/pi-utils";
 
 /** Engines the daemon can open (`TextPredictor` methods); clients resolve `auto` before asking. */
 export type TextPredictMethod = "ngram" | "smollm" | "apple";
 
-/** Banner printed on stdout once the daemon accepts connections. */
-export function textPredictReadyBanner(endpoint: string): string {
-	return `oms text-predict listening on ${endpoint}`;
-}
-
-/**
- * Daemon identity for one agent directory: the broker daemon name and its
- * endpoint inside the broker runtime dir. Different agent directories (profiles,
- * tests) get separate daemons because history and learned state are per agent dir.
- */
-export function textPredictDaemon(runtimeDir: string, agentDir: string): { name: string; endpoint: string } {
+/** Keep the existing address so sessions on different versions can hand off learned state. */
+export async function textPredictEndpoint(agentDir: string): Promise<string> {
+	const runtimeDir = getGlobalDaemonRuntimeDir("text-predict");
+	await fs.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
 	const key = Bun.hash.wyhash(path.resolve(agentDir)).toString(16).padStart(16, "0").slice(0, 12);
-	return { name: `oms.text-predict.${key}`, endpoint: ipcEndpoint(runtimeDir, `text-predict-${key}`) };
+	return ipcEndpoint(await fs.realpath(runtimeDir), `text-predict-${key}`);
 }
 
 /** Client → daemon request. */

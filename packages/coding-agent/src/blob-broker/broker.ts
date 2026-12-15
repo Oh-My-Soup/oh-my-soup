@@ -24,7 +24,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { logger } from "@oh-my-soup/pi-utils";
 import type { BlobDestinationId } from "./destinations";
-import { type ExposureConfig, type ExposureKind, probeExposureHealth, startExposure } from "./exposure";
+import {
+	type ExposureConfig,
+	type ExposureKind,
+	killTunnelProcess,
+	probeExposureHealth,
+	startExposure,
+} from "./exposure";
 import type {
 	BlobBrokerDoctorCheck,
 	BlobBrokerProbeResponse,
@@ -91,7 +97,9 @@ export class LocalBlobBackend implements BlobBackend {
 	#config: BlobBrokerWorkerConfig;
 	#store: BlobRegistry;
 	#server: Bun.Server<undefined> | undefined;
+	#serverStopped: Promise<void> | undefined;
 	#exposure: { baseUrl: string; stop(): void } | undefined;
+	#tunnel: Bun.Subprocess | undefined;
 	#startPromise: Promise<string | null> | undefined;
 	#upload: ((hash: string, request: BlobUploadRequest) => Promise<BlobPublication | null>) | undefined;
 	#fetch: typeof globalThis.fetch;
@@ -157,15 +165,23 @@ export class LocalBlobBackend implements BlobBackend {
 				sshRemotePort: this.#config.sshRemotePort,
 				options: this.#config.options,
 				credentials: this.#config.credentials,
+				onSpawn: proc => {
+					this.#tunnel = proc;
+					if (this.#dead) killTunnelProcess(proc);
+				},
 			};
 			const exposure = await startExposure(exposureConfig, port);
+			if (this.#dead) {
+				exposure.stop();
+				return null;
+			}
+			this.#exposure = exposure;
 			try {
 				await probeExposureHealth(exposure.baseUrl);
 			} catch (error) {
 				exposure.stop();
 				throw error;
 			}
-			this.#exposure = exposure;
 			void exposure.exited?.then(() => {
 				if (this.#dead) return;
 				this.#dead = true;
@@ -428,6 +444,15 @@ export class LocalBlobBackend implements BlobBackend {
 		this.#dead = true;
 		this.#store.flush();
 		this.#exposure?.stop();
-		this.#server?.stop(true);
+		// A first launch or Pinggy reconnect can still be waiting for its URL.
+		if (this.#tunnel) killTunnelProcess(this.#tunnel);
+		this.#serverStopped ??= this.#server?.stop(true);
+	}
+
+	/** A worker must stay alive through the tunnel's SIGKILL escalation timer. */
+	async close(): Promise<void> {
+		this.stop();
+		await this.#serverStopped;
+		await this.#tunnel?.exited;
 	}
 }

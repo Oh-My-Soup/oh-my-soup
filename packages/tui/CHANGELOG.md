@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [19.0.0] - 2026-12-15
+
+### Added
+
+- `.slang` shader files now use C++ syntax highlighting and the Slang language ID for editor requests.
+
 ## [18.20.3] - 2026-11-16
 
 ### Added

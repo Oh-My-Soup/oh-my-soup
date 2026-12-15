@@ -3109,118 +3109,103 @@ describe("lsp regressions", () => {
 		}
 	});
 
-	it("detects Windows local .exe LSP shims in node_modules/.bin", async () => {
-		if (process.platform !== "win32") {
-			return;
-		}
-
-		const tempDir = TempDir.createSync("@oms-lsp-win32-bin-");
-		const whichSpy = vi.spyOn(Bun, "which").mockReturnValue(null);
-
-		try {
-			await Bun.write(path.join(tempDir.path(), "package.json"), "{}");
-			const binDir = path.join(tempDir.path(), "node_modules", ".bin");
-			await fs.promises.mkdir(binDir, { recursive: true });
-			const localTsServer = path.join(binDir, "typescript-language-server.exe");
-			await Bun.write(localTsServer, "");
-
-			const config = loadConfig(tempDir.path());
-			expect(config.servers["typescript-language-server"]?.resolvedCommand).toBe(localTsServer);
-			expect(whichSpy).not.toHaveBeenCalledWith("typescript-language-server");
-		} finally {
-			vi.restoreAllMocks();
-			tempDir.removeSync();
-		}
-	});
-
-	// TypeScript 7 dropped lib/tsserver.js (typescript-language-server's backend) and
-	// speaks LSP via `tsc --lsp --stdio`; older tsc rejects `--lsp`. Exactly one of the
-	// two servers must survive config loading, chosen from the resolved tsc install.
 	describe("TypeScript server selection", () => {
-		async function writeTypescriptWorkspace(root: string, options: { tsserver: boolean; symlinkTsc: boolean }) {
-			await Bun.write(path.join(root, "package.json"), "{}");
-			const binDir = path.join(root, "node_modules", ".bin");
-			const pkgDir = path.join(root, "node_modules", "typescript");
-			await fs.promises.mkdir(binDir, { recursive: true });
-			await Bun.write(path.join(pkgDir, "package.json"), '{"name":"typescript"}');
-			await Bun.write(path.join(pkgDir, "bin", "tsc"), "");
-			if (options.tsserver) await Bun.write(path.join(pkgDir, "lib", "tsserver.js"), "");
-			if (options.symlinkTsc) {
-				await fs.promises.symlink(path.join("..", "typescript", "bin", "tsc"), path.join(binDir, "tsc"));
-			} else {
-				await Bun.write(path.join(binDir, "tsc"), "");
-			}
-			await Bun.write(path.join(binDir, "typescript-language-server"), "");
+		let workspace: TempDir;
+		let originalPath: string | undefined;
+		let originalTsrsBinary: string | undefined;
+
+		beforeEach(() => {
+			workspace = TempDir.createSync("@oms-lsp-typescript-");
+			originalPath = process.env.PATH;
+			originalTsrsBinary = process.env.TSRS_BINARY;
+			process.env.PATH = workspace.join("bin");
+			delete process.env.TSRS_BINARY;
+			fs.writeFileSync(workspace.join("package.json"), "{}");
+		});
+
+		afterEach(() => {
+			restoreEnvValue("PATH", originalPath);
+			restoreEnvValue("TSRS_BINARY", originalTsrsBinary);
+			workspace.removeSync();
+		});
+
+		function executable(name: string, dir = workspace.join("node_modules", ".bin")): string {
+			fs.mkdirSync(dir, { recursive: true });
+			const file = path.join(dir, process.platform === "win32" ? `${name}.exe` : name);
+			fs.writeFileSync(file, "", { mode: 0o755 });
+			return file;
 		}
 
-		it("prefers tsc --lsp when the workspace TypeScript ships no tsserver.js", async () => {
-			if (process.platform === "win32") return;
-			const tempDir = TempDir.createSync("@oms-lsp-ts7-");
-			vi.spyOn(Bun, "which").mockReturnValue(null);
-			try {
-				await writeTypescriptWorkspace(tempDir.path(), { tsserver: false, symlinkTsc: true });
-				const config = loadConfig(tempDir.path());
-				expect(Object.keys(config.servers)).toEqual(["typescript-native"]);
-				expect(config.servers["typescript-native"]?.resolvedCommand).toBe(
-					path.join(tempDir.path(), "node_modules", ".bin", "tsc"),
-				);
-				expect(config.servers["typescript-native"]?.args).toEqual(["--lsp", "--stdio"]);
-			} finally {
-				vi.restoreAllMocks();
-				tempDir.removeSync();
+		it("prefers the native tsrs package over its launcher and typescript-language-server", () => {
+			executable("typescript-language-server");
+			executable("tsrs");
+			const suffixes = process.platform === "linux" ? ["-gnu", "-musl"] : [""];
+			const binaries = suffixes.map(suffix =>
+				executable("tsrs", workspace.join("node_modules", "@tsrs", `${process.platform}-${process.arch}${suffix}`)),
+			);
+
+			const config = loadConfig(workspace.path());
+			expect(Object.keys(config.servers)).toEqual(["typescript-native"]);
+			const native = config.servers["typescript-native"];
+			expect(native.command).toBe("tsrs");
+			expect(native.args).toEqual(["--lsp", "--stdio"]);
+			if (!native.resolvedCommand) throw new Error("Expected a resolved tsrs executable");
+			expect(binaries).toContain(native.resolvedCommand);
+			for (const ext of [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]) {
+				expect(getServersForFile(config, `file${ext}`)[0]?.[0]).toBe("typescript-native");
 			}
 		});
 
-		it("keeps typescript-language-server when tsserver.js exists", async () => {
-			const tempDir = TempDir.createSync("@oms-lsp-ts5-");
-			vi.spyOn(Bun, "which").mockReturnValue(null);
-			try {
-				await writeTypescriptWorkspace(tempDir.path(), { tsserver: true, symlinkTsc: false });
-				const config = loadConfig(tempDir.path());
-				expect(Object.keys(config.servers)).toEqual(["typescript-language-server"]);
-			} finally {
-				vi.restoreAllMocks();
-				tempDir.removeSync();
-			}
+		it("falls back to local typescript-language-server, including Windows .exe shims, before PATH", () => {
+			const legacy = executable("typescript-language-server");
+			const which = vi.spyOn(Bun, "which");
+			const config = loadConfig(workspace.path());
+			expect(Object.keys(config.servers)).toEqual(["typescript-language-server"]);
+			expect(config.servers["typescript-language-server"].resolvedCommand).toBe(legacy);
+			expect(which.mock.calls.some(([name]) => name === "typescript-language-server")).toBe(false);
 		});
 
-		it("drops tsc --lsp when the tsc install layout is unrecognized", async () => {
-			const tempDir = TempDir.createSync("@oms-lsp-ts-unknown-");
-			vi.spyOn(Bun, "which").mockReturnValue(null);
-			try {
-				await Bun.write(path.join(tempDir.path(), "package.json"), "{}");
-				const binDir = path.join(tempDir.path(), "node_modules", ".bin");
-				await fs.promises.mkdir(binDir, { recursive: true });
-				await Bun.write(path.join(binDir, "tsc"), "");
-				await Bun.write(path.join(binDir, "typescript-language-server"), "");
-				const config = loadConfig(tempDir.path());
-				expect(Object.keys(config.servers)).toEqual(["typescript-language-server"]);
-			} finally {
-				vi.restoreAllMocks();
-				tempDir.removeSync();
-			}
+		it("does not adopt a local tsc when TypeScript ships no tsserver.js", () => {
+			executable("tsc");
+			executable("typescript-language-server");
+			const pkg = workspace.join("node_modules", "typescript");
+			fs.mkdirSync(pkg);
+			fs.writeFileSync(path.join(pkg, "package.json"), '{"name":"typescript","version":"7.0.2"}');
+			expect(Object.keys(loadConfig(workspace.path()).servers)).toEqual(["typescript-language-server"]);
 		});
 
-		it("prefers tsc --lsp for a TypeScript 7 install outside any npm layout", async () => {
-			// #17659: nixpkgs ships TypeScript 7 without a package.json.
-			if (process.platform === "win32") return;
-			const tempDir = TempDir.createSync("@oms-lsp-ts7-native-");
-			const tsc = tempDir.join("store", "typescript-7.0.2", "bin", "tsc");
-			await Bun.write(tsc, "#!/bin/sh\nprintf 'Version 7.0.2\\n'\n");
-			await fs.promises.chmod(tsc, 0o755);
-			const project = tempDir.join("project");
-			await Bun.write(path.join(project, "tsconfig.json"), "{}");
-			const originalPath = process.env.PATH;
-			process.env.PATH = `${path.dirname(tsc)}${path.delimiter}${originalPath ?? ""}`;
-			try {
-				const config = loadConfig(project);
-				expect(Object.keys(config.servers)).toEqual(["typescript-native"]);
-				expect(config.servers["typescript-native"]?.resolvedCommand).toBe(tsc);
-			} finally {
-				if (originalPath === undefined) delete process.env.PATH;
-				else process.env.PATH = originalPath;
-				tempDir.removeSync();
-			}
+		it("does not probe or adopt tsc on PATH", () => {
+			executable("tsc", workspace.join("bin"));
+			const which = vi.spyOn(Bun, "which");
+			expect(loadConfig(workspace.path()).servers).toEqual({});
+			expect(which.mock.calls.some(([name]) => name === "tsc")).toBe(false);
+		});
+
+		it("finds standalone tsrs on PATH outside an npm workspace", () => {
+			const tsrs = executable("tsrs", workspace.join("bin"));
+			const project = workspace.join("project");
+			fs.mkdirSync(project);
+			fs.writeFileSync(path.join(project, "tsconfig.json"), "{}");
+			const config = loadConfig(project);
+			expect(Object.keys(config.servers)).toEqual(["typescript-native"]);
+			expect(config.servers["typescript-native"].resolvedCommand).toBe(tsrs);
+		});
+
+		it("respects disabled typescript-native even with tsrs installed", () => {
+			executable("tsrs");
+			executable("typescript-language-server");
+			fs.writeFileSync(workspace.join("lsp.json"), '{"typescript-native":{"disabled":true}}');
+			expect(Object.keys(loadConfig(workspace.path()).servers)).toEqual(["typescript-language-server"]);
+		});
+
+		it("resolves a typescript-native command override instead of tsrs", () => {
+			executable("tsrs");
+			executable("typescript-language-server");
+			const custom = executable("custom-ts-server");
+			fs.writeFileSync(workspace.join("lsp.json"), '{"typescript-native":{"command":"custom-ts-server","args":[]}}');
+			const config = loadConfig(workspace.path());
+			expect(Object.keys(config.servers)).toEqual(["typescript-native"]);
+			expect(config.servers["typescript-native"]).toMatchObject({ resolvedCommand: custom, args: [] });
 		});
 	});
 

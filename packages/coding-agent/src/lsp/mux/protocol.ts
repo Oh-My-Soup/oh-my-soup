@@ -1,34 +1,14 @@
 /**
- * Cross-process contract for the broker-owned LSP mux daemon.
+ * Cross-process contract for the project-wide LSP mux.
  *
- * One mux daemon runs per project scope (launched through the same daemon
- * broker that owns the shared Chromium and long-lived tool services). It assigns
- * each concurrent OMS link its own language-server process, then retains idle
- * processes briefly for reuse by later links. The link speaks plain
+ * One OMS worker thread per project assigns each concurrent link its own
+ * language-server process, then retains idle processes briefly for reuse by
+ * later links. The link speaks plain
  * Content-Length-framed LSP JSON-RPC after a one-request handshake
  * ({@link MUX_CONNECT_METHOD}); everything below is shared by the worker
  * entry (`server.ts`), the client connector (`daemon.ts`), and tests.
  */
 import { stableStringifyJson } from "@oh-my-soup/pi-utils";
-
-export { LSP_MUX_WORKER_ARG } from "../../cli/worker-selectors";
-
-/** Environment key carrying the socket endpoint the mux must listen on. */
-export const LSP_MUX_SOCKET_ENV = "OMS_LSP_MUX_SOCKET";
-
-/** Environment key carrying the canonical project directory the mux serves. */
-export const LSP_MUX_PROJECT_DIR_ENV = "OMS_LSP_MUX_PROJECT_DIR";
-
-/** Stable broker daemon name for the shared LSP mux. */
-export const LSP_MUX_DAEMON_NAME = "oms.lsp.mux";
-
-/** Broker readiness regex matched against the banner printed by the worker. */
-export const LSP_MUX_READY_PATTERN = String.raw`oms lsp mux listening on \S+`;
-
-/** Banner printed on stdout once the mux socket accepts connections. */
-export function lspMuxReadyBanner(endpoint: string): string {
-	return `oms lsp mux listening on ${endpoint}`;
-}
 
 // =============================================================================
 // Mux-private JSON-RPC methods
@@ -44,7 +24,7 @@ export const MUX_CONNECT_METHOD = "oms/muxConnect";
 
 /**
  * Liveness probe answered with {@link MUX_PING_RESULT} without binding the
- * link to a server. Used by the smoke probe and the ensure loop.
+ * link to a server. Used to discover peers and verify worker startup.
  */
 export const MUX_PING_METHOD = "oms/muxPing";
 export const MUX_PING_RESULT = "pong";
@@ -66,7 +46,7 @@ export interface MuxConnectParams {
 	args: string[];
 	/** Workspace root the server runs in; part of the server identity key. */
 	cwd: string;
-	/** Extra environment overlaid on the mux daemon's own env for the spawn. */
+	/** Extra environment overlaid on the mux worker's own env for the spawn. */
 	env?: Record<string, string>;
 	/**
 	 * `initializationOptions` the client sends in its `initialize` request. A

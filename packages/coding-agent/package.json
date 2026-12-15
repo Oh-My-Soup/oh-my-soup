@@ -1,6 +1,6 @@
 {
 	"name": "@oh-my-soup/pi-coding-agent",
-	"version": "18.20.11",
+	"version": "19.0.0",
 	"description": "Coding agent CLI with read, bash, edit, write tools and session management",
 	"oms": { "dist": "binary" },
 	"keywords": [
@@ -523,7 +523,6 @@
 	},
 	"scripts": {
 		"build": "bun scripts/build-binary.ts",
-		"build:aot": "bun scripts/build-binary.ts --aot",
 		"check": "oxlint . && oxfmt --check --no-error-on-unmatched-pattern 'src/**/*.{ts,tsx}' '{test,bench,examples,scripts}/**/*.ts' '*.ts' && bun run check:types",
 		"check:types": "bun check --no-script -p tsconfig.json",
 		"lint": "oxlint .",
@@ -539,6 +538,7 @@
 	},
 	"dependencies": {
 		"@babel/parser": "catalog:",
+		"@bufbuild/protobuf": "2.15.0",
 		"@noble/ciphers": "catalog:",
 		"@oh-my-soup/oms-stats": "catalog:",
 		"@oh-my-soup/omstype": "catalog:",
@@ -568,7 +568,8 @@
 		"puppeteer-core": "catalog:"
 	},
 	"devDependencies": {
-		"@types/bun": "catalog:"
+		"@types/bun": "catalog:",
+		"@webgpu/types": "0.1.74"
 	},
 	"engines": {
 		"bun": ">=1.4.4"

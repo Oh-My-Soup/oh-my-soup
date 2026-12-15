@@ -9,11 +9,15 @@ import { getProjectDir } from "@oh-my-soup/pi-utils";
 import * as snapcompact from "@oh-my-soup/snapcompact";
 import { LocalBlobBackend } from "../src/blob-broker/broker";
 import { contextHasImageUrls, supportsRemoteImageUrls } from "../src/blob-broker/context-images";
+import { queryBlobBrokerProbe, queryBlobBrokerStatus } from "../src/blob-broker/daemon";
+import { blobBrokerEndpoint, type BlobBrokerInstance, type BlobBrokerWorkerConfig } from "../src/blob-broker/protocol";
 import { ImageUrlService } from "../src/blob-broker/service";
 import { type BlobPersistence, BlobRegistry } from "../src/blob-broker/store";
 import { wrapStreamFnWithBlobUrlFallback } from "../src/blob-broker/stream-fallback";
 import { createCommandUploader, extractUploadUrl, splitCommandTemplate } from "../src/blob-broker/uploaders";
+import { daemonRuntimeDir } from "../src/launch/paths";
 import { BlobStore as SessionBlobStore } from "../src/session/blob-store";
+import { stopServiceThread } from "../src/subprocess/service-thread";
 import { writeFakeExecutable } from "./helpers/fake-executable";
 
 const PNG_B64 = Buffer.from("blob-broker-test-bytes-1").toString("base64");
@@ -73,6 +77,61 @@ function makeService(): ImageUrlService {
 
 afterAll(() => {
 	for (const cleanup of cleanups) cleanup();
+});
+
+describe("project-shared blob service", () => {
+	it.skipIf(process.platform === "win32")(
+		"shares lazy callbacks across sessions and fences stale replacement requests",
+		async () => {
+			const project = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "oms-blob-project-")));
+			const runtime = daemonRuntimeDir(project);
+			const socket = blobBrokerEndpoint(runtime);
+			const config: BlobBrokerWorkerConfig = { kind: "direct", options: {}, credentials: {}, bindHost: "127.0.0.1" };
+			const first = new ImageUrlService(project, [config]);
+			const second = new ImageUrlService(project, [config]);
+			try {
+				expect(await queryBlobBrokerStatus(project)).toBeNull();
+				const shape = snapcompact.resolveShape();
+				const text = "shared lazy frame\n".repeat(40);
+				const initial = await first.frameSink.framesFor(text, shape, 1);
+				const shared = await second.frameSink.framesFor(text, shape, 1);
+				const initialUrl = initial?.[0]?.url;
+				const url = shared?.[0]?.url;
+				if (!initialUrl || !url) throw new Error("Expected both sessions to publish a frame");
+				expect(url).toBe(initialUrl);
+				const info = (await (
+					await fetch("http://blob-broker.local/info", { unix: socket })
+				).json()) as BlobBrokerInstance;
+				expect(new URL(url).origin).toBe(info.baseUrl);
+				first.stop();
+				// The second registration must now serve the frame, not a dead callback.
+				const response = await fetch(url);
+				expect(response.status).toBe(200);
+				expect((await response.arrayBuffer()).byteLength).toBeGreaterThan(8);
+				expect((await queryBlobBrokerStatus(project))?.metrics.hits).toBe(1);
+
+				const changed = { ...config, options: { bindHost: config.bindHost } };
+				expect((await queryBlobBrokerProbe(project, changed))?.ok).toBe(true);
+				const stale = await fetch("http://blob-broker.local/shutdown", {
+					unix: socket,
+					method: "POST",
+					headers: { "if-match": info.instanceId },
+				});
+				expect(await stale.json()).toEqual({ stopping: false });
+				second.stop();
+				const status = await queryBlobBrokerStatus(project);
+				expect(status?.configKey).not.toBe(info.configKey);
+				expect(status?.metrics.activeBlobs).toBe(0);
+			} finally {
+				first.stop();
+				second.stop();
+				await stopServiceThread(socket);
+				fs.rmSync(project, { recursive: true, force: true });
+				fs.rmdirSync(runtime);
+			}
+		},
+		30_000,
+	);
 });
 
 describe("LocalBlobBackend (serve mode)", () => {

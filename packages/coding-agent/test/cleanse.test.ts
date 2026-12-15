@@ -65,6 +65,47 @@ describe("cleanse diagnostics", () => {
 		});
 	});
 
+	test("resolves each nested TypeScript compiler without falling back to legacy tools", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "oms-cleanse-tsrs-"));
+		const originalPath = process.env.PATH;
+		const originalBinary = process.env.TSRS_BINARY;
+		const suffix = process.platform === "win32" ? ".exe" : "";
+		try {
+			process.env.PATH = root;
+			delete process.env.TSRS_BINARY;
+			for (const [project, binaries] of [
+				["app", ["tsrs"]],
+				["legacy", ["tsc", "tsgo"]],
+				["vue", ["tsrs", "vue-tsc"]],
+			] as const) {
+				const cwd = path.join(root, project);
+				await Bun.write(path.join(cwd, "tsconfig.json"), "{}");
+				await Bun.write(path.join(cwd, "index.ts"), "export {};");
+				if (project === "vue") await Bun.write(path.join(cwd, "App.vue"), "<template />");
+				for (const name of binaries) {
+					const executable = path.join(cwd, "node_modules", ".bin", name + suffix);
+					await Bun.write(executable, "");
+					if (process.platform !== "win32") await fs.chmod(executable, 0o755);
+				}
+			}
+
+			const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(root);
+			expect(suite.checkers).toMatchObject([
+				{ cwd: "app", command: `tsrs${suffix} --noEmit --pretty false` },
+				{ cwd: "vue", command: `vue-tsc${suffix} --noEmit --pretty false` },
+			]);
+			expect(suite.skipped).toEqual([
+				{ label: "TypeScript (legacy)", language: "TypeScript", reason: "executable not found: tsrs" },
+			]);
+		} finally {
+			if (originalPath === undefined) delete process.env.PATH;
+			else process.env.PATH = originalPath;
+			if (originalBinary === undefined) delete process.env.TSRS_BINARY;
+			else process.env.TSRS_BINARY = originalBinary;
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
 	test("discovers package test scripts only when test mode is enabled", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "oms-cleanse-tests-"));
 		try {

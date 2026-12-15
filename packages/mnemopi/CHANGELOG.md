@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [19.0.0] - 2026-12-15
+
+### Added
+
+- Local embedding hosts can resolve a cached FastEmbed model's ONNX path and pooling mode without loading ONNX Runtime.
+
 ## [18.20.0] - 2026-11-12
 
 ### Fixed

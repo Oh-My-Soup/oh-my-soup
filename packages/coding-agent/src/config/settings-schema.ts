@@ -292,7 +292,7 @@ export const DEFAULT_BASH_INTERCEPTOR_RULES: BashInterceptorRule[] = [
 	},
 	{
 		pattern:
-			"^\\s*(?:(?:bun|npm|pnpm|yarn)\\s+(?:run\\s+)?\\S+|cargo\\s+watch|watchexec|pytest|vitest|jest|tsc)(?:.|\\n)*(?:--watch|-w)(?:\\s|$)",
+			"^\\s*(?:(?:bun|npm|pnpm|yarn)\\s+(?:run\\s+)?\\S+|cargo\\s+watch|watchexec|pytest|vitest|jest|tsc|tsrs)(?:.|\\n)*(?:--watch|-w)(?:\\s|$)",
 		tool: "hub",
 		message: 'Use the `hub` tool (`op:"start"`) for watch mode so its output, input, and lifecycle stay managed.',
 	},
@@ -4108,7 +4108,7 @@ export const SETTINGS_SCHEMA = {
 			group: "LSP",
 			label: "Shared Language Servers",
 			description:
-				"Share one language server per project across oms instances via the daemon broker (falls back to private servers when unavailable)",
+				"Use the project's LSP mux over local IPC. An OMS worker thread hosts the mux. Each connection gets its own server, which stays warm after release for up to 5 minutes while the host is alive. If the mux is unavailable, OMS starts private servers.",
 		},
 	},
 

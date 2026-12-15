@@ -197,6 +197,20 @@ new Mnemopi({
 });
 ```
 
+### Optional local GPU embeddings
+
+[Slang](https://shader-slang.org/) runs local embeddings on a GPU using the existing FastEmbed cache and model IDs. Supported BERT-family ONNX graphs need named FP16 or FP32 weights, as in BGE v1.5 and MiniLM. This does not change remote embeddings or the `memory` LLM.
+
+Install the Slang SDK and put `slangc` on `PATH` or set `SLANG_DIR` to the SDK root. OMS loads the SDK's compiler library directly from TypeScript. It does not run `slangc`, require a C++ bridge or start Python. The shader source ships with OMS, including AOT builds.
+
+With `MNEMOPI_EMBEDDING_BACKEND` unset or `auto`, Vulkan is the default native backend on Windows and Linux. OMS tries CUDA first if it finds `nvcc` on `PATH` or NVRTC under `CUDA_PATH`, `CUDA_HOME` or `/usr/local/cuda`. An unavailable CUDA device falls back to Vulkan. If Vulkan cannot run the model, OMS tries Direct3D 12 on Windows x64, then WebGPU, then FastEmbed on CPU. GPU execution requires half-precision support. WebGPU uses the host's implementation or installs Dawn on demand. Without the Slang compiler, OMS uses FastEmbed.
+
+Set `MNEMOPI_EMBEDDING_BACKEND=slang` to require a working GPU path, `dx12` to require native Direct3D 12, or `fastembed` to force CPU inference.
+
+Direct3D 12 compiles the Slang kernels to DXIL and dispatches them directly, without WebGPU. It requires Shader Model 6.2 with native 16-bit operations. Install the Windows SDK or put a matching `dxcompiler.dll` and `dxil.dll` beside the Slang compiler or `dxc.exe` on `PATH`.
+
+CUDA reuses compiled PTX across launches and models at `~/.oms/cache/fastembed-runtime/slang-encoder.ptx`. A shader change, Slang library path or file metadata change, or different `CUDA_PATH`/`CUDA_HOME` invalidates the entry. Corrupt entries are rebuilt; a read-only cache does not prevent compilation. Device setup and weight uploads still happen when a worker loads a model.
+
 ## Operational notes
 
 - The default shared database lives under the agent memories directory in `mnemopi/mnemopi.db`; project-scoped banks use sibling database paths under that Mnemopi directory.
@@ -206,7 +220,7 @@ new Mnemopi({
 - Subagents do not own separate Mnemopi retain loops; they alias the parent state when a parent Mnemopi state exists, and otherwise remain inert.
 - At primary backend startup, eligible working-memory rows are promoted across owned banks before the first write can TTL-trim them. Promotion failures are logged without disabling the backend.
 - Backend startup is best-effort. If database/model initialization fails, the session continues with Mnemopi inert and logs a warning; memory tools then report that the backend is not initialized.
-- Local embedding models load once per machine, not once per session: each (model, fastembed cache dir) pair is served by one detached `oms mnemopi embed <model>` server owning an IPC endpoint under `~/.oms/run/mnemopi/` (log beside it). The first oms process that needs it spawns it; others connect. Inference runs in the server's private `onnxruntime` child. The server exits after 15 minutes without a request, freeing the model's memory, and is replaced when an oms process of another version connects. A steady-state embed that takes longer than 2 minutes fails, and the server kills and respawns its inference child.
+- Sessions in the same OMS process share a local encoder per model, cache directory and backend selection. Separate OMS processes load separate models. Slang runs on a dedicated thread; FastEmbed runs in an isolated child because the native ONNX Runtime finalizer can crash Bun on Windows. Workers are released after 15 minutes idle. A steady-state request that exceeds two minutes fails and the next request starts a fresh worker.
 
 ## Shutdown and durability
 
@@ -214,7 +228,7 @@ Normal interactive and print-mode exit uses a deliberately lighter path than `/m
 
 1. The primary state retains the current transcript with new fact extraction disabled.
 2. It flushes extractions that were already in flight, but does not run per-session sleep or full cross-session promotion.
-3. Only after that drain settles does it close the owned SQLite bank handles; the process drops its embedding-server connection after state disposal because the drain may still embed. The server keeps running for other sessions (and finishes a model download already in flight) until it idles out.
+3. Once the drain settles, it closes the owned SQLite bank handles. The process-owning session releases the model workers after disposal, since consolidation may still need them.
 
 Aliased subagent states do not own or close the shared banks; the parent state owns final retention, flushing, and handle closure.
 

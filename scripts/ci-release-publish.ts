@@ -277,12 +277,12 @@ async function preparePackage(pkg: PublishPackage): Promise<PackageManifest> {
 	for (const argv of pkg.preBuild ?? []) {
 		await $`${argv}`.cwd(pkgDir);
 	}
-	await $`bun x tsc -p tsconfig.publish.json`.cwd(pkgDir);
+	await $`bun x --bun --no-install tsrs -p tsconfig.publish.json`.cwd(pkgDir);
 	for (const cfg of pkg.extraTypeConfigs ?? []) {
-		await $`bun x tsc -p ${cfg}`.cwd(pkgDir);
+		await $`bun x --bun --no-install tsrs -p ${cfg}`.cwd(pkgDir);
 	}
 	if (pkg.publishJs) {
-		await $`bun x tsc -p tsconfig.publish.js.json`.cwd(pkgDir);
+		await $`bun x --bun --no-install tsrs -p tsconfig.publish.js.json`.cwd(pkgDir);
 	}
 	// Both emits run under `moduleResolution: "Bundler"`, so relative
 	// specifiers land extensionless — unresolvable for a `nodenext` consumer

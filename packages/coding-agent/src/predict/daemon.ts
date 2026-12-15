@@ -1,6 +1,5 @@
 /**
- * Server half of the machine-global text-prediction daemon (worker selector
- * `__oms_worker_text_predict`, started through the `text-predict` global broker).
+ * Worker thread serving text predictions for one agent directory.
  *
  * Lazily opens one `TextPredictor` per requested engine, keeps each learning
  * engine current with `history.db` (rows past a persisted row-id cursor, on
@@ -16,17 +15,11 @@ import type { Database } from "bun:sqlite";
 import { type PredictedWord, TextPredictor } from "@oh-my-soup/pi-natives";
 import { getHistoryDbPath, getPredictStateDir, isEnoent, logger, VERSION } from "@oh-my-soup/pi-utils";
 import { JsonLineServer } from "../subprocess/jsonl-server";
+import { endServiceThread, serveInThread } from "../subprocess/service-thread";
 import { openSqliteReadConnection } from "../tools/sqlite-reader";
 import { blendPredictions } from "./blend";
 import { readForeignPrompts } from "./foreign-history";
-import {
-	TEXT_PREDICT_AGENT_DIR_ENV,
-	TEXT_PREDICT_SOCKET_ENV,
-	type TextPredictMethod,
-	type TextPredictRequest,
-	type TextPredictResponse,
-	textPredictReadyBanner,
-} from "./protocol";
+import type { TextPredictMethod, TextPredictRequest, TextPredictResponse } from "./protocol";
 import { getSmolLmModelDir, smolLmWeightsReady } from "./smollm-weights";
 
 /** Exit after this long without a request; clients restart the daemon on demand. */
@@ -216,16 +209,25 @@ class TextPredictDaemon {
 	#failedAt = new Map<TextPredictMethod, number>();
 	/** Engines whose weights were missing, keyed to when that was observed. */
 	#missingAt = new Map<TextPredictMethod, number>();
-	#persistCadence = new PersistCadence(PERSIST_DEBOUNCE_MS, PERSIST_MAX_DIRTY_MS, () => void this.#persistAll());
+	#listening = Promise.withResolvers<void>();
+	#persistCadence = new PersistCadence(PERSIST_DEBOUNCE_MS, PERSIST_MAX_DIRTY_MS, () => {
+		// Shutdown drains busy work before the final snapshot and cursor write.
+		void this.#server.busy(() => this.#persistAll());
+	});
 	#server = new JsonLineServer<TextPredictRequest, TextPredictResponse>({
 		name: "text-predict",
 		cleanupLabel: "text-predict-daemon",
 		idleMs: IDLE_EXIT_MS,
-		banner: textPredictReadyBanner,
+		onListening: this.#listening.resolve,
+		onExit: endServiceThread,
 		onRequest: (request, reply) =>
 			void this.#server.busy(() => this.#dispatch(request)).then(response => reply.send(response)),
 		beforeStop: () => this.#persistCadence.cancel(),
-		onStop: () => this.#persistAll(),
+		onStop: () => {
+			// A request draining after beforeStop can schedule another flush.
+			this.#persistCadence.cancel();
+			return this.#persistAll();
+		},
 	});
 
 	constructor(agentDir: string) {
@@ -233,9 +235,11 @@ class TextPredictDaemon {
 		this.#historyDbPath = getHistoryDbPath(agentDir);
 	}
 
-	/** Bind `endpoint` and serve until idle exit or `shutdown`. */
-	serve(endpoint: string): Promise<void> {
-		return this.#server.serve(endpoint);
+	/** Report readiness only once the native listener is bound. */
+	async start(endpoint: string): Promise<() => Promise<void>> {
+		void this.#server.serve(endpoint).catch(this.#listening.reject);
+		await this.#listening.promise;
+		return () => this.#server.shutdown();
 	}
 
 	async #dispatch(request: TextPredictRequest): Promise<TextPredictResponse> {
@@ -381,12 +385,8 @@ class TextPredictDaemon {
 	}
 }
 
-/** Worker entry: serve the endpoint and agent directory named by the broker spec environment. */
-export async function startTextPredictDaemonFromEnvironment(): Promise<void> {
-	const endpoint = Bun.env[TEXT_PREDICT_SOCKET_ENV];
-	const agentDir = Bun.env[TEXT_PREDICT_AGENT_DIR_ENV];
-	if (!endpoint || !agentDir) {
-		throw new Error(`${TEXT_PREDICT_SOCKET_ENV} and ${TEXT_PREDICT_AGENT_DIR_ENV} must be set`);
-	}
-	await new TextPredictDaemon(agentDir).serve(endpoint);
+export function startTextPredictThread(): void {
+	serveInThread(({ agentDir, endpoint }) => new TextPredictDaemon(agentDir).start(endpoint));
 }
+
+if (!Bun.isMainThread && Bun.main === import.meta.path) startTextPredictThread();

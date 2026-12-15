@@ -1,6 +1,7 @@
 // Deep import: the pi-utils barrel loads the host native addon, which is
 // absent on cross-compiling release runners.
 import { USER_AGENT } from "@oh-my-soup/pi-utils/dirs";
+import { $ } from "bun";
 import { embeddedAgyTransportFiles } from "../../ai/scripts/embed-agy-transport";
 import { embeddedAddonFiles, type NativeEmbedTarget } from "../../natives/scripts/embed-native";
 import { camoufoxAssetsPlugin } from "./camoufox-assets-plugin";
@@ -28,8 +29,6 @@ export interface CodingAgentCompileOptions {
 	 * compiles without one (probe builds that never load the addon).
 	 */
 	readonly native: NativeEmbedTarget | null;
-	/** Compile to machine code with the host Bun runtime instead of bundling JavaScript. */
-	readonly aot?: boolean;
 	/** Optional cross-compilation runtime target. */
 	readonly target?: Bun.Build.CompileTarget;
 	/** Optional unmodified Bun executable used as the standalone runtime template. */
@@ -45,6 +44,18 @@ export interface CodingAgentCompileOptions {
  * graph supplied by an in-memory build plugin rather than generated files.
  */
 export async function compileCodingAgent(options: CodingAgentCompileOptions): Promise<void> {
+	// Bun AOT requires the host runtime.
+	const aot = !options.target && !options.executablePath;
+	if (aot) {
+		// Older Bun versions silently ignore unknown Bun.build options.
+		const help = await $`${process.execPath} build --help`.text();
+		if (!help.includes("--aot ") || !help.includes("--trim ")) {
+			throw new Error("Upgrade Bun to a version supporting both --aot and --trim to build OMS.");
+		}
+	} else {
+		console.warn("Explicit Bun targets and runtime templates use the deprecated OMS JIT build.");
+	}
+
 	const previousCodesignSetting = Bun.env.BUN_NO_CODESIGN_MACHO_BINARY;
 	if (options.skipBuiltinCodesign) {
 		Bun.env.BUN_NO_CODESIGN_MACHO_BINARY = "1";
@@ -56,55 +67,51 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 					embeddedAgyTransportFiles(options.native, options.target),
 				])
 			: [{}, {}];
+		const windows = options.target ? options.target.startsWith("bun-windows-") : process.platform === "win32";
 		const output = await Bun.build({
 			entrypoints: [options.entrypoint],
 			root: options.repoRoot,
-			...(options.aot ? { conditions: ["production"], deprecatedNamespaceObjectSetters: false } : {}),
+			...(aot ? { conditions: ["production"], deprecatedNamespaceObjectSetters: false } : {}),
 			external: [...COMPILED_EXTERNAL_DEPENDENCIES],
 			files: { ...nativeFiles, ...agyFiles },
 			define: {
-				...(options.aot ? { "process.env.NODE_ENV": JSON.stringify("production") } : {}),
+				...(aot ? { "process.env.NODE_ENV": JSON.stringify("production") } : {}),
 				"process.env.PI_COMPILED": JSON.stringify("true"),
 				"process.env.PI_DOCS_EMBED": JSON.stringify((await buildDocsIndexPayload()).payload),
 			},
-			// Precompiled bytecode would skip parsing the ~20 MB bundle at boot
-			// (`oms --version` 256 ms -> 30 ms upstream), but with the current
-			// merged module graph the bytecode-compiled binary throws
-			// "SyntaxError: import.meta is only valid inside modules." at startup
-			// (Bun 1.4.2; upstream-pure tree compiles and runs fine, so a
-			// fork-side module trips the CJS lowering). Keep source mode — the
-			// fork always shipped without bytecode — until the offending module
-			// is isolated and re-enablement is verified by the install smoke.
+			// Bun bytecode lowers to CJS and breaks import.meta in the compatibility bundle.
 			format: "esm",
 			splitting: true,
 			// Discovery entry chunks can share a hash; include their source names to avoid collisions.
 			naming: { chunk: "chunks/[name]-[hash].[ext]" },
 			bytecode: false,
 			minify: {
-				identifiers: options.aot || (options.minifyIdentifiers ?? false),
-				syntax: options.aot,
-				whitespace: options.aot,
+				identifiers: aot || (options.minifyIdentifiers ?? false),
+				syntax: aot,
+				whitespace: aot,
 				keepNames: true,
 			},
 			plugins: [
 				// AOT type-checks the plugin's generated JS as JSON instead of the original asset.
-				...(options.aot ? [] : [createJsonParsePlugin()]),
+				...(aot ? [] : [createJsonParsePlugin()]),
 				camoufoxAssetsPlugin,
 				await createLegacyPiVirtualModulePlugin(),
 			],
 			compile: {
 				// Trim unused runtime APIs, but retain disk imports for extensions and function
 				// source for browser callbacks serialized with Function.prototype.toString().
-				...(options.aot ? { aot: true, trim: true, allowCodeFromDisk: true } : {}),
+				...(aot ? { aot: true, trim: true, allowCodeFromDisk: true } : {}),
 				// Bun's process-wide fetch User-Agent default. Any explicit
 				// provider fingerprint (Anthropic/Codex OAuth) still wins.
-				execArgv: [...(options.aot ? ["--smol"] : []), `--user-agent=${USER_AGENT}`],
+				execArgv: [...(aot ? ["--smol"] : []), `--user-agent=${USER_AGENT}`],
 				...(options.executablePath
 					? { executablePath: options.executablePath }
 					: options.target
 						? { target: options.target }
 						: {}),
 				outfile: options.outfile,
+				// Task Manager uses the executable description, not the shared console title.
+				windows: windows ? { title: "OMS", description: "OMS" } : undefined,
 				autoloadBunfig: false,
 				autoloadDotenv: false,
 				autoloadTsconfig: false,

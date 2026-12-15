@@ -1224,11 +1224,6 @@ export function getTinyWorkerRuntimeDir(): string {
 	return dirs.rootSubdir(path.join("run", "tiny"), "state");
 }
 
-/** Directory holding the per-model mnemopi embedding server endpoints and logs (~/.oms/run/mnemopi; XDG default: $XDG_STATE_HOME/oms/run/mnemopi). */
-export function getMnemopiEmbedRuntimeDir(): string {
-	return dirs.rootSubdir(path.join("run", "mnemopi"), "state");
-}
-
 /** Root directory containing every per-project daemon runtime scope (~/.oms/run/daemons; XDG default: $XDG_STATE_HOME/oms/run/daemons). */
 export function getDaemonRuntimeRoot(): string {
 	return dirs.rootSubdir(path.join("run", "daemons"), "state");

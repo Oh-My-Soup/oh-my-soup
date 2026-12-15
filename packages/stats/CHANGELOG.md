@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [19.0.0] - 2026-12-15
+
+### Changed
+
+- Closing the usage heatmap cancels pending stats sync work, including waits for the database sync lock.
+
 ## [18.20.1] - 2026-11-14
 
 ### Fixed

@@ -45,6 +45,8 @@ export interface ExposureConfig {
 	options: DestinationRuntimeConfig["options"];
 	/** Destination credentials. Values must never be included in logs or errors. */
 	credentials: DestinationRuntimeConfig["credentials"];
+	/** Track a tunnel before the first readiness wait, including reconnects. */
+	onSpawn?: (proc: Bun.Subprocess) => void;
 }
 
 /** Live exposure of one local port. */
@@ -214,7 +216,8 @@ export async function probeExposureHealth(
  * observably survives a bare SIGTERM mid-startup, and a leaked funnel child
  * blocks every later funnel invocation on the machine.
  */
-function killTunnelProcess(proc: Bun.Subprocess): void {
+export function killTunnelProcess(proc: Bun.Subprocess): void {
+	if (proc.exitCode !== null || proc.killed) return;
 	proc.kill();
 	const timer = setTimeout(() => {
 		if (proc.exitCode === null) proc.kill("SIGKILL");
@@ -234,6 +237,7 @@ function killTunnelProcess(proc: Bun.Subprocess): void {
  * has neither failure mode, so `exited` remains a trustworthy death signal.
  */
 async function spawnUrlTunnel(
+	config: ExposureConfig,
 	argv: string[],
 	extract: (line: string) => string | null,
 	readyPattern?: RegExp,
@@ -246,6 +250,7 @@ async function spawnUrlTunnel(
 	} finally {
 		fs.closeSync(fd);
 	}
+	config.onSpawn?.(proc);
 
 	const deadline = Date.now() + READY_TIMEOUT_MS;
 	let scanned = 0;
@@ -302,7 +307,12 @@ function processExposure(kind: ExposureKind, baseUrl: string, proc: Bun.Subproce
  * Random-hostname modes deliberately return their child exit to the broker:
  * restarting those would silently invalidate every already-published URL.
  */
-function restartingPinggyExposure(baseUrl: string, argv: string[], initialProc: Bun.Subprocess): ActiveExposure {
+function restartingPinggyExposure(
+	config: ExposureConfig,
+	baseUrl: string,
+	argv: string[],
+	initialProc: Bun.Subprocess,
+): ActiveExposure {
 	let proc = initialProc;
 	let stopping = false;
 	proc.unref();
@@ -311,7 +321,7 @@ function restartingPinggyExposure(baseUrl: string, argv: string[], initialProc: 
 			await proc.exited;
 			if (stopping) return;
 			try {
-				const restarted = await spawnUrlTunnel(argv, parsePinggyUrl);
+				const restarted = await spawnUrlTunnel(config, argv, parsePinggyUrl);
 				if (stopping) {
 					killTunnelProcess(restarted.proc);
 					await restarted.proc.exited;
@@ -349,6 +359,7 @@ export async function startExposure(config: ExposureConfig, port: number): Promi
 		case "cloudflared": {
 			const binary = requireBinary("cloudflared");
 			const { proc, baseUrl } = await spawnUrlTunnel(
+				config,
 				[binary, "tunnel", "--no-autoupdate", "--url", `http://127.0.0.1:${port}`],
 				parseCloudflaredUrl,
 				/Registered tunnel connection/,
@@ -358,6 +369,7 @@ export async function startExposure(config: ExposureConfig, port: number): Promi
 		case "ngrok": {
 			const binary = requireBinary("ngrok");
 			const { proc, baseUrl } = await spawnUrlTunnel(
+				config,
 				[binary, "http", String(port), "--log", "stdout", "--log-format", "json"],
 				parseNgrokUrl,
 			);
@@ -365,12 +377,13 @@ export async function startExposure(config: ExposureConfig, port: number): Promi
 		}
 		case "tailscale": {
 			const binary = requireBinary("tailscale");
-			const { proc, baseUrl } = await spawnUrlTunnel([binary, "funnel", String(port)], parseTailscaleUrl);
+			const { proc, baseUrl } = await spawnUrlTunnel(config, [binary, "funnel", String(port)], parseTailscaleUrl);
 			return processExposure("tailscale", baseUrl, proc);
 		}
 		case "localhost-run": {
 			const binary = requireBinary("ssh");
 			const { proc, baseUrl } = await spawnUrlTunnel(
+				config,
 				[
 					binary,
 					"-o",
@@ -428,15 +441,16 @@ export async function startExposure(config: ExposureConfig, port: number): Promi
 						`0:127.0.0.1:${port}`,
 						"free.pinggy.io",
 					];
-			const { proc, baseUrl } = await spawnUrlTunnel(argv, parsePinggyUrl);
+			const { proc, baseUrl } = await spawnUrlTunnel(config, argv, parsePinggyUrl);
 			if (token && config.publicBaseUrl) {
-				return restartingPinggyExposure(normalizeBaseUrl(config.publicBaseUrl), argv, proc);
+				return restartingPinggyExposure(config, normalizeBaseUrl(config.publicBaseUrl), argv, proc);
 			}
 			return processExposure("pinggy", baseUrl, proc);
 		}
 		case "devtunnel": {
 			const binary = requireBinary("devtunnel");
 			const { proc, baseUrl } = await spawnUrlTunnel(
+				config,
 				[binary, "host", "-p", String(port), "--allow-anonymous", "--protocol", "http"],
 				parseDevtunnelUrl,
 			);
@@ -445,6 +459,7 @@ export async function startExposure(config: ExposureConfig, port: number): Promi
 		case "zrok": {
 			const binary = requireBinary("zrok");
 			const { proc, baseUrl } = await spawnUrlTunnel(
+				config,
 				[binary, "share", "public", `http://127.0.0.1:${port}`, "--headless", "--backend-mode", "proxy"],
 				parseZrokUrl,
 			);
@@ -457,7 +472,7 @@ export async function startExposure(config: ExposureConfig, port: number): Promi
 			const binary = requireBinary("bore");
 			const argv = [binary, "local", String(port), "--to", server];
 			if (secret) argv.push("--secret", secret);
-			const { proc, baseUrl } = await spawnUrlTunnel(argv, line => parseBoreUrl(line, server));
+			const { proc, baseUrl } = await spawnUrlTunnel(config, argv, line => parseBoreUrl(line, server));
 			return processExposure("bore", baseUrl, proc);
 		}
 		case "named-cloudflared": {
@@ -481,6 +496,7 @@ export async function startExposure(config: ExposureConfig, port: number): Promi
 			const argv = [requireBinary("cloudflared"), ...args];
 			const baseUrl = normalizeBaseUrl(config.publicBaseUrl);
 			const { proc } = await spawnUrlTunnel(
+				config,
 				argv,
 				() => baseUrl,
 				/Registered tunnel connection|Connection [a-z0-9-]+ registered/i,
@@ -506,6 +522,7 @@ export async function startExposure(config: ExposureConfig, port: number): Promi
 				],
 				{ env: process.env, stdin: "ignore", stdout: "ignore", stderr: "ignore", cwd: os.homedir() },
 			);
+			config.onSpawn?.(proc);
 			const early = await Promise.race([
 				proc.exited.then(code => code),
 				Bun.sleep(SSH_READY_GRACE_MS).then(() => null),

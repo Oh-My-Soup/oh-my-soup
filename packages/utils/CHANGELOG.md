@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [19.0.0] - 2026-12-15
+
+### Breaking Changes
+
+- Removed `getMnemopiEmbedRuntimeDir()` now that Mnemopi no longer needs a separate embedding server.
+
 ## [18.20.3] - 2026-11-16
 
 ### Fixed

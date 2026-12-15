@@ -1,29 +1,13 @@
-/**
- * Client half of the broker-shared LSP mux.
- *
- * `connectSharedLspTransport` ensures the per-project mux daemon is running
- * under the daemon broker (same lifecycle as the shared Chromium: started on
- * first use, stopped when the last oms process in the project exits), dials
- * its socket, performs the `oms/muxConnect` handshake, and returns an
- * {@link LspTransport} the ordinary LSP client machinery drives exactly like
- * a locally spawned server. Every failure degrades to `null` so callers fall
- * back to a process-local spawn.
- */
-import * as os from "node:os";
+/** Client for the project-wide LSP mux hosted by the first OMS to need it. */
 import { IpcConnection, ipcEndpoint } from "@oh-my-soup/pi-natives";
-import { logger, ptree, toError } from "@oh-my-soup/pi-utils";
+import { logger, TempDir, toError, untilAborted } from "@oh-my-soup/pi-utils";
+import { LSP_MUX_WORKER_ARG } from "../../cli/worker-selectors";
 import { encodeMessageFrame, MessageFramer } from "../../jsonrpc/message-framing";
-import { daemonClientForProject } from "../../launch/client";
-import { describeQuietly, stopQuietly, waitReady } from "../../launch/ensure";
-import { daemonRuntimeDir } from "../../launch/paths";
-import { resolveWorkerSpawnCmd, SMOKE_TEST_TIMEOUT_MS, workerEnvFromParent } from "../../subprocess/worker-client";
+import { canonicalProjectDir, daemonRuntimeDir } from "../../launch/paths";
+import { ensureServiceThread, stopServiceThread } from "../../subprocess/service-thread";
+import { SMOKE_TEST_TIMEOUT_MS } from "../../subprocess/worker-client";
 import type { LspJsonRpcRequest, LspJsonRpcResponse, LspTransport, LspWriteSink } from "../types";
 import {
-	LSP_MUX_DAEMON_NAME,
-	LSP_MUX_PROJECT_DIR_ENV,
-	LSP_MUX_READY_PATTERN,
-	LSP_MUX_SOCKET_ENV,
-	LSP_MUX_WORKER_ARG,
 	MUX_CONNECT_METHOD,
 	MUX_PING_METHOD,
 	MUX_PING_RESULT,
@@ -35,8 +19,6 @@ const CONNECT_TIMEOUT_MS = 3_000;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 const PROBE_TIMEOUT_MS = 1_500;
 const READY_TIMEOUT_MS = 15_000;
-/** probe→describe→start rounds; bounds cross-process start races and wedged-mux replacement. */
-const ENSURE_ATTEMPTS = 3;
 
 interface MuxLinkReader {
 	data(chunk: Uint8Array): void;
@@ -229,72 +211,20 @@ async function probeMux(endpoint: string): Promise<boolean> {
 	}
 }
 
-/**
- * Ensure the project's mux daemon is running under the broker and reachable.
- * Returns its endpoint, or null when the shared path is unavailable.
- */
-async function ensureLspMuxDaemon(projectDir: string, signal?: AbortSignal): Promise<string | null> {
-	const client = await daemonClientForProject(projectDir);
-	const endpoint = ipcEndpoint(daemonRuntimeDir(client.projectDir), "lsp-mux");
-	// The broker connection doubles as the presence lease keeping the daemon alive.
-	await client.request({ op: "ping" }, signal);
-	if (await probeMux(endpoint)) return endpoint;
-	const spawn = resolveWorkerSpawnCmd(LSP_MUX_WORKER_ARG);
-	for (let attempt = 0; attempt < ENSURE_ATTEMPTS; attempt++) {
-		signal?.throwIfAborted();
-		// A concurrent start may have won since the last round; adopt it.
-		if (await probeMux(endpoint)) return endpoint;
-		const existing = await describeQuietly(client, LSP_MUX_DAEMON_NAME, "LSP mux", signal);
-		if (existing && existing.state !== "exited" && existing.state !== "failed") {
-			if (existing.readyAt === undefined) {
-				await waitReady(client, LSP_MUX_DAEMON_NAME, "LSP mux", signal, READY_TIMEOUT_MS);
-			}
-			if (await probeMux(endpoint)) return endpoint;
-			// Live record but nothing listening: replace the wedged daemon.
-			await stopQuietly(client, LSP_MUX_DAEMON_NAME, "LSP mux", signal);
-			continue;
-		}
-		try {
-			const started = await client.request(
-				{
-					op: "start",
-					spec: {
-						name: LSP_MUX_DAEMON_NAME,
-						application: spawn.cmd[0]!,
-						args: spawn.cmd.slice(1),
-						env: {
-							[LSP_MUX_SOCKET_ENV]: endpoint,
-							[LSP_MUX_PROJECT_DIR_ENV]: client.projectDir,
-						},
-						cwd: spawn.cwd ?? client.projectDir,
-						pty: false,
-						ready: { log: LSP_MUX_READY_PATTERN, timeoutMs: READY_TIMEOUT_MS },
-						restart: "no",
-						persist: false,
-						detached: false,
-					},
-				},
-				signal,
-			);
-			if (started.op !== "start") continue;
-			if (await probeMux(endpoint)) return endpoint;
-			await stopQuietly(client, LSP_MUX_DAEMON_NAME, "LSP mux", signal);
-		} catch (error) {
-			signal?.throwIfAborted();
-			// Lost a cross-process start race; the next round adopts the winner.
-			logger.debug("LSP mux start contention", {
-				name: LSP_MUX_DAEMON_NAME,
-				error: error instanceof Error ? error.message : String(error),
-			});
-		}
-	}
-	return null;
+function ensureMux(endpoint: string, projectDir: string, runtimeDir: string, timeoutMs: number): Promise<void> {
+	return ensureServiceThread(
+		LSP_MUX_WORKER_ARG,
+		new URL("./server.ts", import.meta.url),
+		endpoint,
+		{ endpoint, projectDir, runtimeDir },
+		() => probeMux(endpoint),
+		timeoutMs,
+	);
 }
 
 /**
- * Open a broker-shared transport for one language server, ensuring the mux
- * daemon first. Returns null (after a debug log) when the shared path is
- * unavailable so the caller falls back to a process-local spawn.
+ * Attach to the project's mux, starting a worker only if no peer is serving it.
+ * Return null on failure so the caller can spawn a private language server.
  */
 export async function connectSharedLspTransport(opts: {
 	command: string;
@@ -305,8 +235,11 @@ export async function connectSharedLspTransport(opts: {
 	signal?: AbortSignal;
 }): Promise<LspTransport | null> {
 	try {
-		const endpoint = await ensureLspMuxDaemon(opts.cwd, opts.signal);
-		if (!endpoint) return null;
+		opts.signal?.throwIfAborted();
+		const projectDir = await canonicalProjectDir(opts.cwd);
+		const runtimeDir = daemonRuntimeDir(projectDir);
+		const endpoint = ipcEndpoint(runtimeDir, "lsp-mux");
+		await untilAborted(opts.signal, () => ensureMux(endpoint, projectDir, runtimeDir, READY_TIMEOUT_MS));
 		return await dialMuxServer(endpoint, {
 			command: opts.command,
 			args: opts.args,
@@ -327,31 +260,11 @@ export async function connectSharedLspTransport(opts: {
 
 /** Exercise worker-host mux startup and the ping handshake for distribution smoke tests. */
 export async function smokeTestLspMux(): Promise<void> {
-	const endpoint = ipcEndpoint(os.tmpdir(), `oms-lsp-mux-smoke-${process.pid.toString(36)}`);
-	const spawn = resolveWorkerSpawnCmd(LSP_MUX_WORKER_ARG);
-	const proc = ptree.spawn(spawn.cmd, {
-		cwd: spawn.cwd,
-		env: workerEnvFromParent({
-			[LSP_MUX_SOCKET_ENV]: endpoint,
-			[LSP_MUX_PROJECT_DIR_ENV]: process.cwd(),
-		}),
-	});
+	await using temp = await TempDir.create("@oms-lsp-mux-smoke-");
+	const endpoint = ipcEndpoint(temp.path(), "lsp-mux");
 	try {
-		const deadline = Date.now() + SMOKE_TEST_TIMEOUT_MS;
-		let alive = false;
-		while (Date.now() < deadline) {
-			if (proc.exitCode !== null) break;
-			if (await probeMux(endpoint)) {
-				alive = true;
-				break;
-			}
-			await Bun.sleep(200);
-		}
-		if (!alive) {
-			throw new Error(`lsp mux smoke failed: no ping response (${proc.peekStderr().slice(-500) || "no stderr"})`);
-		}
+		await ensureMux(endpoint, temp.path(), temp.path(), SMOKE_TEST_TIMEOUT_MS);
 	} finally {
-		proc.kill();
-		await proc.exited.catch(() => {});
+		await stopServiceThread(endpoint);
 	}
 }

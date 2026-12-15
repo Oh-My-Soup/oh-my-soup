@@ -3,43 +3,32 @@
  *
  * The composer's word-completion provider (`@oh-my-soup/pi-tui/prompt/word-completion`)
  * reaches the daemon through {@link textPredictionBackend}. The first request
- * starts the daemon under the `text-predict` global broker when nothing is
- * listening; one connection per process then carries every request. Failures never
- * surface to the editor: a query that cannot be answered shows no ghost text.
+ * starts a worker thread if no other session is listening; one connection per
+ * process then carries every request. Failures never surface to the editor:
+ * a query that cannot be answered shows no ghost text.
  */
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { IpcConnection, ipcEndpoint, type PredictedWord } from "@oh-my-soup/pi-natives";
 import type { WordCompletionEngine, WordPredictionBackend } from "@oh-my-soup/pi-tui/prompt/word-completion";
-import { compareVersions, getAgentDir, logger, ptree, VERSION } from "@oh-my-soup/pi-utils";
-import { daemonClientForGlobal } from "../launch/client";
-import { describeQuietly, stopQuietly, waitReady } from "../launch/ensure";
-import { resolveWorkerSpawnCmd, SMOKE_TEST_TIMEOUT_MS, workerEnvFromParent } from "../subprocess/worker-client";
-import { prefetchSmolLmWeights } from "./smollm-weights";
+import { compareVersions, getAgentDir, logger, TempDir, VERSION } from "@oh-my-soup/pi-utils";
+import { TEXT_PREDICT_WORKER_ARG } from "../cli/worker-selectors";
+import { ensureServiceThread, stopServiceThread } from "../subprocess/service-thread";
+import { SMOKE_TEST_TIMEOUT_MS } from "../subprocess/worker-client";
 import {
-	TEXT_PREDICT_AGENT_DIR_ENV,
-	TEXT_PREDICT_BROKER_SCOPE,
-	TEXT_PREDICT_READY_PATTERN,
-	TEXT_PREDICT_SOCKET_ENV,
-	TEXT_PREDICT_WORKER_ARG,
+	textPredictEndpoint,
 	type TextPredictMethod,
 	type TextPredictRequest,
 	type TextPredictResponse,
-	textPredictDaemon,
 } from "./protocol";
+import { prefetchSmolLmWeights } from "./smollm-weights";
 
-const LABEL = "text-predict daemon";
 const CONNECT_TIMEOUT_MS = 1_500;
-/** Daemon start plus a cold engine load (first bootstrap from history, SmolLM weights). */
+/** Time allowed for a peer handoff and a cold worker start. */
 const READY_TIMEOUT_MS = 30_000;
 /** A first `complete` may wait for its engine to open and ingest history. */
 const COMPLETE_TIMEOUT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 /** After the daemon could not be reached, stay quiet this long before trying again. */
 const RETRY_AFTER_MS = 30_000;
-/** probe→describe→start rounds; bounds cross-process start races and wedged-daemon replacement. */
-const ENSURE_ATTEMPTS = 3;
 
 /**
  * Engine serving a configured method. `auto` is ngram, so it never downloads
@@ -96,7 +85,7 @@ class DaemonConnection {
 			},
 		);
 		// Each pending request has a referenced timeout. An idle editor connection
-		// must not keep an otherwise finished CLI process (and its broker) running.
+		// must not keep an otherwise finished CLI process running.
 		connection.unref();
 	}
 
@@ -146,48 +135,25 @@ async function connectDaemon(endpoint: string): Promise<DaemonConnection | undef
 	return undefined;
 }
 
-/** Find or start the daemon serving `agentDir` under the global broker. */
-async function ensureDaemon(agentDir: string): Promise<DaemonConnection> {
-	const broker = await daemonClientForGlobal(TEXT_PREDICT_BROKER_SCOPE);
-	await broker.request({ op: "ping" });
-	const { name, endpoint } = textPredictDaemon(broker.projectDir, agentDir);
-	const spawn = resolveWorkerSpawnCmd(TEXT_PREDICT_WORKER_ARG);
-	for (let attempt = 0; attempt < ENSURE_ATTEMPTS; attempt++) {
-		const live = await connectDaemon(endpoint);
-		if (live) return live;
-		const existing = await describeQuietly(broker, name, LABEL);
-		if (existing && existing.state !== "exited" && existing.state !== "failed") {
-			if (existing.readyAt === undefined) {
-				await waitReady(broker, name, LABEL, undefined, READY_TIMEOUT_MS);
-				const ready = await connectDaemon(endpoint);
-				if (ready) return ready;
-			}
-			// Live record but nothing usable listening: replace it.
-			await stopQuietly(broker, name, LABEL);
-			continue;
-		}
-		try {
-			await broker.request({
-				op: "start",
-				spec: {
-					name,
-					application: spawn.cmd[0]!,
-					args: spawn.cmd.slice(1),
-					env: { [TEXT_PREDICT_SOCKET_ENV]: endpoint, [TEXT_PREDICT_AGENT_DIR_ENV]: agentDir },
-					cwd: spawn.cwd ?? broker.projectDir,
-					pty: false,
-					ready: { log: TEXT_PREDICT_READY_PATTERN, timeoutMs: READY_TIMEOUT_MS },
-					restart: "no",
-					persist: false,
-					detached: false,
-				},
-			});
-		} catch (error) {
-			// Lost a cross-process start race; the next round adopts the winner.
-			logger.debug("text-predict: daemon start contention", { name, error: String(error) });
-		}
-	}
-	throw new Error("text-predict daemon did not start");
+/** Reuse the successful probe as the editor's long-lived connection. */
+async function ensureDaemon(agentDir: string, endpointOverride?: string): Promise<DaemonConnection> {
+	const endpoint = endpointOverride ?? (await textPredictEndpoint(agentDir));
+	let connection: DaemonConnection | undefined;
+	await ensureServiceThread(
+		TEXT_PREDICT_WORKER_ARG,
+		new URL("./daemon.ts", import.meta.url),
+		endpoint,
+		{ endpoint, agentDir },
+		async () => {
+			connection = await connectDaemon(endpoint);
+			return connection !== undefined;
+		},
+		READY_TIMEOUT_MS,
+	);
+	// A client opened while another was connecting can join its startup without probing.
+	connection ??= await connectDaemon(endpoint);
+	if (!connection) throw new Error("text-predict daemon did not start");
+	return connection;
 }
 
 /** Process-wide daemon access shared by every editor and the submit hook. */
@@ -335,27 +301,14 @@ export function syncTextPrediction(): void {
  * and shut it down.
  */
 export async function smokeTestTextPredictDaemon(): Promise<void> {
-	const root = await fs.mkdtemp(path.join(os.tmpdir(), "oms-text-predict-smoke-"));
-	const endpoint = ipcEndpoint(root, "text-predict");
-	const spawn = resolveWorkerSpawnCmd(TEXT_PREDICT_WORKER_ARG);
-	const proc = ptree.spawn(spawn.cmd, {
-		cwd: spawn.cwd,
-		env: workerEnvFromParent({
-			[TEXT_PREDICT_SOCKET_ENV]: endpoint,
-			[TEXT_PREDICT_AGENT_DIR_ENV]: path.join(root, "agent"),
-		}),
-	});
+	await using root = await TempDir.create("@oms-text-predict-smoke-");
+	const endpoint = ipcEndpoint(root.path(), "text-predict");
 	let connection: DaemonConnection | undefined;
 	try {
-		const deadline = Date.now() + SMOKE_TEST_TIMEOUT_MS;
-		while (!connection && Date.now() < deadline && proc.exitCode === null) {
-			connection = await connectDaemon(endpoint);
-			if (!connection) await Bun.sleep(200);
-		}
-		if (!connection) {
-			throw new Error(
-				`text-predict smoke failed: daemon never answered (${proc.peekStderr().slice(-500) || "no stderr"})`,
-			);
+		connection = await ensureDaemon(root.join("agent"), endpoint);
+		const pong = await connection.request(id => ({ id, op: "ping" }), SMOKE_TEST_TIMEOUT_MS);
+		if (!pong.ok || pong.op !== "ping" || pong.pid !== process.pid) {
+			throw new Error("text-predict smoke failed: worker is not in the CLI process");
 		}
 		const completion = await connection.request(
 			id => ({ id, op: "complete", method: "ngram", before: "please ", prefix: "re" }),
@@ -366,12 +319,27 @@ export async function smokeTestTextPredictDaemon(): Promise<void> {
 		}
 		const sync = await connection.request(id => ({ id, op: "sync" }), SMOKE_TEST_TIMEOUT_MS);
 		if (!sync.ok || sync.op !== "sync") throw new Error("text-predict smoke failed: sync was rejected");
-		await connection.request(id => ({ id, op: "shutdown" }), SMOKE_TEST_TIMEOUT_MS);
-		await proc.exited;
+		const feedback = await connection.request(
+			id => ({
+				id,
+				op: "feedback",
+				method: "ngram",
+				before: "please ",
+				prefix: "re",
+				suggestion: "ad",
+				accepted: true,
+			}),
+			SMOKE_TEST_TIMEOUT_MS,
+		);
+		if (!feedback.ok || feedback.op !== "feedback") {
+			throw new Error("text-predict smoke failed: feedback was rejected");
+		}
+		const shutdown = await connection.request(id => ({ id, op: "shutdown" }), SMOKE_TEST_TIMEOUT_MS);
+		if (!shutdown.ok || shutdown.op !== "shutdown") {
+			throw new Error("text-predict smoke failed: shutdown was rejected");
+		}
 	} finally {
 		connection?.close();
-		proc.kill();
-		await proc.exited.catch(() => {});
-		await fs.rm(root, { recursive: true, force: true });
+		await stopServiceThread(endpoint);
 	}
 }

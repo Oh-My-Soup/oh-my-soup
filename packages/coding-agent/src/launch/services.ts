@@ -113,8 +113,15 @@ async function request(
 	signal?: AbortSignal,
 ): Promise<DaemonRpcResult> {
 	const client = await daemonClientForProject(session.cwd);
-	subscribe(session, client);
-	const result = await client.request(operation, signal);
+	let result: DaemonRpcResult;
+	// Subscribing publishes a ping, so check before either RPC can spawn a broker.
+	if (operation.op === "list" && (await client.isServiceScopeEmpty?.())) {
+		signal?.throwIfAborted();
+		result = { op: "list", daemons: [] };
+	} else {
+		subscribe(session, client);
+		result = await client.request(operation, signal);
+	}
 	if (result.op === "list") {
 		const owner = serviceOwner(session);
 		serviceState(session).owned.clear();

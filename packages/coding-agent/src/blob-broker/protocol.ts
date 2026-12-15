@@ -1,34 +1,17 @@
 /**
- * Cross-process contract for the broker-owned blob daemon.
- *
- * One blob daemon runs per project scope (launched through the same daemon
- * broker that owns the shared Chromium and LSP mux), so every oms process in
- * the project shares one exposure (tunnel or uploader) and one URL per blob.
- * Control traffic rides HTTP over a Unix socket in the daemon runtime dir;
- * public traffic reaches the same store through the exposure.
+ * HTTP contract for the project-shared blob service thread. Every oms session
+ * in the project reuses the same exposure and store. The control socket is
+ * private to the project runtime directory, separate from the public origin.
  */
 import * as path from "node:path";
-export { BLOB_BROKER_WORKER_ARG } from "../cli/worker-selectors";
 import type { BlobDestinationId } from "./destinations";
 import type { BlobPublication, RemoteDeleteAction } from "./publication";
 import type { BlobBrokerSavingsStatus } from "./savings";
 import type { DestinationRuntimeConfig } from "./uploader-runtime";
 
-/** Environment key carrying the control socket path the worker listens on. */
-export const BLOB_BROKER_SOCKET_ENV = "OMS_BLOB_BROKER_SOCKET";
-
-/** Environment key carrying the JSON {@link BlobBrokerWorkerConfig}. */
-export const BLOB_BROKER_CONFIG_ENV = "OMS_BLOB_BROKER_CONFIG";
-
-/** Stable broker daemon name for the shared blob broker. */
-export const BLOB_BROKER_DAEMON_NAME = "oms.blob.broker";
-
-/** Broker readiness regex matched against the banner printed by the worker. */
-export const BLOB_BROKER_READY_PATTERN = String.raw`oms blob broker serving \S+`;
-
-/** Banner printed on stdout once the exposure is up and control is listening. */
-export function blobBrokerReadyBanner(baseUrl: string): string {
-	return `oms blob broker serving ${baseUrl}`;
+/** Stable identity for the exact configuration handed to the worker. */
+export function blobBrokerConfigKey(configJson: string): string {
+	return Bun.hash(configJson).toString(16);
 }
 
 /** Resolve the control socket path for one project scope. */
@@ -36,7 +19,7 @@ export function blobBrokerEndpoint(runtimeDir: string): string {
 	return path.join(runtimeDir, "blob-broker.sock");
 }
 
-/** Exposure or upload configuration serialized into the worker environment. */
+/** Exposure or upload configuration serialized into worker data. */
 export interface BlobBrokerWorkerConfig {
 	kind: BlobDestinationId;
 	/** Destination-specific non-secret settings used by the worker. */
@@ -62,6 +45,12 @@ export interface BlobBrokerInfo {
 	baseUrl: string;
 	/** Whether lazy (render-on-fetch) blobs are supported. */
 	lazy: boolean;
+}
+
+/** The instance ID fences replacement requests against a concurrent restart. */
+export interface BlobBrokerInstance extends BlobBrokerInfo {
+	configKey: string;
+	instanceId: string;
 }
 
 /**

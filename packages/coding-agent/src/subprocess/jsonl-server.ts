@@ -14,15 +14,19 @@ export interface JsonLineServerOptions<Req, Res> {
 	name: string;
 	/** `postmortem` cleanup label. */
 	cleanupLabel: string;
-	/** Idle window (nothing {@link JsonLineServer.busy}, no request received) after which the process exits. */
+	/** Idle window (nothing {@link JsonLineServer.busy}, no request received) before exit. */
 	idleMs: number;
-	/** Stdout line announcing the bound endpoint. */
-	banner(endpoint: string): string;
+	/** Stdout announcement for a standalone process. */
+	banner?(endpoint: string): string;
+	/** Notify the thread host of readiness instead of writing a banner. */
+	onListening?(): void;
+	/** Thread-managed services drain work before releasing the endpoint and exit through this hook. */
+	onExit?(): void;
 	/** Handle one parsed request line; `reply` reaches only the requesting connection. */
 	onRequest(request: Req, reply: JsonLineReply<Res>): void;
 	/** Runs synchronously as stop begins, before connections and the listener close. */
 	beforeStop?(): void;
-	/** Runs once during stop, after the listener closes. */
+	/** Final cleanup; for a thread, runs after busy work settles but before ownership transfers. */
 	onStop?(): Promise<void>;
 }
 
@@ -33,33 +37,41 @@ export interface JsonLineServerOptions<Req, Res> {
  * Owns one endpoint — binding, owner-only permissions, and taking over a
  * crashed predecessor's socket are native; a live owner makes {@link serve}
  * reject with `EADDRINUSE` — feeds every connection's request lines to
- * `onRequest`, and exits the process once idle.
+ * `onRequest`, and exits once idle.
  */
 export class JsonLineServer<Req, Res> {
 	#options: JsonLineServerOptions<Req, Res>;
 	#connections = new Set<IpcConnection>();
 	#inFlight = 0;
 	#idleTimer: NodeJS.Timeout | undefined;
-	#server: IpcServer | undefined;
+	#drained: (() => void) | undefined;
+	#listener: Promise<IpcServer> | undefined;
 	#endpoint = "";
 	#stopped = Promise.withResolvers<void>();
-	#stopping: Promise<void> | undefined;
+	#stopping = false;
 
 	constructor(options: JsonLineServerOptions<Req, Res>) {
 		this.#options = options;
 	}
 
-	/** Bind `endpoint` and serve until idle exit or {@link exit}; resolves once the endpoint is released. */
+	/** Bind `endpoint` and serve until shutdown; settles after cleanup and endpoint release. */
 	async serve(endpoint: string): Promise<void> {
+		if (this.#stopping) return this.#stopped.promise;
 		this.#endpoint = endpoint;
-		this.#server = await IpcServer.listen(endpoint, { framing: "lines" }, connection => this.#accept(connection));
-		const cancelCleanup = postmortem.register(this.#options.cleanupLabel, () => this.#shutdown());
-		this.#armIdle();
-		process.stdout.write(`${this.#options.banner(endpoint)}\n`);
+		this.#listener = IpcServer.listen(endpoint, { framing: "lines" }, connection => this.#accept(connection));
+		await this.#listener;
+		const cancelCleanup = postmortem.register(this.#options.cleanupLabel, () => this.shutdown());
 		try {
+			if (!this.#stopping) {
+				this.#armIdle();
+				if (this.#options.onListening) this.#options.onListening();
+				else if (this.#options.banner) process.stdout.write(`${this.#options.banner(endpoint)}\n`);
+			}
 			await this.#stopped.promise;
 		} finally {
 			cancelCleanup();
+			// A readiness callback can throw after the native bind succeeded.
+			if (!this.#stopping) await this.shutdown();
 		}
 	}
 
@@ -72,22 +84,50 @@ export class JsonLineServer<Req, Res> {
 			return await work();
 		} finally {
 			this.#inFlight -= 1;
-			if (this.#inFlight === 0) this.#armIdle();
+			if (this.#inFlight === 0) {
+				this.#drained?.();
+				this.#armIdle();
+			}
 		}
 	}
 
-	/** Release the endpoint, then exit the process. */
+	/** Release the endpoint, then exit through the thread host or terminate the standalone process. */
 	exit(reason: string): void {
+		if (this.#stopping) return;
 		logger.debug(`${this.#options.name}: ${reason}; exiting`, { endpoint: this.#endpoint });
-		void this.#shutdown().finally(() => process.exit(0));
+		const exit = (): void => {
+			if (this.#options.onExit) this.#options.onExit();
+			else process.exit(0);
+		};
+		// Cleanup failures propagate through serve(); don't leave a second rejected promise unobserved.
+		void this.shutdown().then(exit, exit);
+	}
+
+	/** Stop once without asking the host to exit. Also joins a bind still in progress. */
+	shutdown(): Promise<void> {
+		if (!this.#stopping) {
+			this.#stopping = true;
+			this.#stopped.resolve(this.#stop());
+		}
+		return this.#stopped.promise;
 	}
 
 	#accept(connection: IpcConnection): void {
+		// While persistence owns the endpoint, reject new peers and ignore buffered requests.
+		if (this.#stopping) {
+			connection.destroy();
+			return;
+		}
 		this.#connections.add(connection);
 		if (this.#connections.size === 1) this.#armIdle();
-		const reply: JsonLineReply<Res> = { send: message => connection.send(JSON.stringify(message)) };
+		const reply: JsonLineReply<Res> = {
+			send(message) {
+				if (!connection.closed) connection.send(JSON.stringify(message));
+			},
+		};
 		connection.start(
 			line => {
+				if (this.#stopping) return;
 				let request: Req;
 				try {
 					request = JSON.parse(line) as Req;
@@ -112,20 +152,37 @@ export class JsonLineServer<Req, Res> {
 		this.#idleTimer = setTimeout(() => this.exit(`idle for ${idleMs}ms`), idleMs);
 	}
 
-	#shutdown(): Promise<void> {
-		this.#stopping ??= this.#stop();
-		return this.#stopping;
+	async #close(): Promise<void> {
+		for (const connection of this.#connections) connection.destroy();
+		this.#connections.clear();
+		const server = await this.#listener;
+		this.#listener = undefined;
+		await server?.close();
 	}
 
 	async #stop(): Promise<void> {
 		clearTimeout(this.#idleTimer);
-		this.#options.beforeStop?.();
-		// Clients reconnect on demand.
-		for (const connection of this.#connections) connection.destroy();
-		this.#connections.clear();
-		await this.#server?.close();
-		this.#server = undefined;
-		await this.#options.onStop?.();
-		this.#stopped.resolve();
+		try {
+			this.#options.beforeStop?.();
+		} finally {
+			if (this.#options.onExit) {
+				// Keep the endpoint bound through the final snapshot so a successor can't load stale state.
+				try {
+					while (this.#inFlight > 0) {
+						const { promise, resolve } = Promise.withResolvers<void>();
+						this.#drained = resolve;
+						await promise;
+						this.#drained = undefined;
+					}
+					await this.#options.onStop?.();
+				} finally {
+					await this.#close();
+				}
+			} else {
+				// A standalone model may be wedged; never wait for it before hard exit.
+				await this.#close();
+				await this.#options.onStop?.();
+			}
+		}
 	}
 }

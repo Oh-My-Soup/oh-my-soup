@@ -5,7 +5,7 @@
 <h1 align="center">Oh My Soup</h1>
 
 <p align="center">
-  <strong>A coding agent with the IDE wired in.</strong>
+  <strong>A terminal coding agent for work that outlives your terminal.</strong>
 </p>
 
 <p align="center">
@@ -23,11 +23,38 @@
   <a href="https://discord.gg/Q8CnpEgmgz"><img src="https://img.shields.io/badge/Discord-5865F2?style=flat&colorA=222222&logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
-The most capable agent surface that ships. Continuously tuned by real-world use — complete out of the box, open all the way down.
+**Oh My Soup (`oms`) is a fork of [Oh My Pi (`omp`)](https://github.com/can1357/oh-my-pi).** Both give the agent a Rust-powered shell and search, hash-anchored edits, language servers, a debugger and parallel subagents. OMS adds persistent terminal sessions, Camoufox browsing, dedicated binary analysis tools and project-wide coordination.
 
-`oms` is a terminal coding agent. It reads, edits, searches, runs shells, talks to language servers, and drives a real debugger, all from one self-contained binary. Search, shell, syntax highlighting, and file walking run in-process through a Rust core instead of shelling out, so the same binary behaves the same on macOS, Linux, and Windows. No WSL, no runtime to install.
+[Install](#install) · [Quick start](#quick-start) · [Highlights](#highlights) · [Development](#development)
 
-It exists because most agent harnesses stop at "model + bash". The model here gets the tools your IDE has: rename through the language server and every callsite moves; attach `lldb` to a segfaulting binary and step to the bad pointer; open a PR as if it were a directory. You drive it from the terminal, embed it in Node, or wire it into an editor over ACP.
+## How OMS differs from Oh My Pi
+
+| Workflow | Oh My Pi (`omp`) | Oh My Soup (`oms`) |
+| --- | --- | --- |
+| Managed browser | [WebKit when installed, otherwise Chromium](https://github.com/can1357/oh-my-pi/blob/0ba1ad185a1dc7a8950b5afb99832c53c71d184b/docs/tools/browser.md). | [**Camoufox**](docs/tools/browser.md) by default. Each named tab gets its own Firefox process and profile. Chromium and WebKit remain available. |
+| Web search | Google, Ecosia and Mojeek try HTTP first, then Chromium. Provider selection is opt-in. | [Google and Yandex](docs/tools/web_search.md) use Camoufox directly. Pick a provider per call, or use `web/celestial` to combine Brave and DuckDuckGo results without a browser or API key. |
+| Native IDA Pro integration | IDA is a backend of the [`dsm` Eval API](https://github.com/can1357/oh-my-pi/blob/0ba1ad185a1dc7a8950b5afb99832c53c71d184b/docs/tools/dsm.md). | A dedicated [**`xd://ida`**](docs/tools/ida.md) tool uses IDALib to open, edit, script and save databases shared by agents in the same project. Requires IDA Pro. |
+| Cross-backend analysis | `dsm` uses the configured disassembler. | [`disasm`](docs/tools/disasm.md) lets the agent select IDA, Ghidra or Binary Ninja per request and query each backend with SQL. |
+| Object files and live processes | Binary views through `read` and live debugging over DAP. | Dedicated [LLVM `objdump`](docs/tools/objdump.md) and [Frida](docs/tools/frida.md) tools for object inspection and live instrumentation. |
+| Tool discovery | Less-used tools appear as Bash commands with `--help`. | [Tool devices](#tools) expose their schemas through `read xd://…` and accept JSON via `write`, without a shell. |
+| Remote development | SSH host configuration and `ssh://` file access. | [Named SSH sessions](docs/tools/ssh.md), password authentication, TRAMP paths and a [persistent remote shell](docs/tools/bash.md#ssh-targets) that retains its working directory and variables. |
+| Reconnect after an SSH drop | `--resume` reopens a saved session. `--restore` continues interrupted work. | With [`oms service`](docs/cli-reference.md#oms-service) running, the turn keeps going. Reattach from the same directory or join from several terminals at once. |
+| Project work | `todo` tracks a session’s checklist. | [Beads](docs/tools/beads.md) tracks dependencies and lets agents claim unblocked issues across sessions. No `bd` install required. |
+| Notes and file ownership | `context_notes` keeps an experimental branch notebook. | [Notes](docs/tools/notes.md) can follow a session, project or issue. The [Board](docs/tools/board.md) shares findings, file claims and review requests across worktrees. |
+| Scheduled prompts | `/schedule` queues a prompt for a time or reset. | [`/heartbeat`](#scheduling-and-subagents) adds recurring intervals and cron schedules. Pause, resume or cancel jobs with `/heartbeats`. |
+| Subagent permissions | Agent definitions specify tools; callers can pass Eval-defined tools. | Set [`toolNames`](docs/tools/task.md) per child to grant a subset of enabled built-ins, extensions, MCP tools and devices. |
+| Conversation handoff | `--fork` branches a saved session. | [`agent.fork()`](docs/tools/eval.md) gives a child the current conversation. [`/seance`](docs/tools/task.md#seance) consults a previous session without changing it. |
+| Learning from a session | `learn` saves lessons and managed skills. | [`/refine`](#durable-work-beads-notes-refinement) reviews a session, updates project guidance, memories, skills or agent definitions, and records a rollback point. |
+| Model instructions | Project prompt files and CLI overrides. | [`/sprompt`](docs/system-prompt-customization.md) binds a file to a provider/model pair. The optional `think` tool is enabled alongside native reasoning by default. |
+| Account switching | Stored OAuth accounts rotate automatically. | [`/rotateaccount`](#models-and-prompts) pins the next account for this session and its subagents without changing the global default. |
+| Local memory embeddings | Mnemopi shares a detached FastEmbed server across processes. | [Slang](docs/mnemosyne-memory-backend.md#optional-local-gpu-embeddings) runs supported models on CUDA, Vulkan, Direct3D 12 or WebGPU, with automatic CPU fallback. Each OMS process loads its own model. |
+| Background services | A shared daemon handles prediction and blob serving. | Worker threads inside `oms` handle prediction, blob serving, shared LSP routing and Slang inference. Language servers still run separately. |
+| TypeScript and shaders | The native TypeScript server uses `tsc` from TypeScript 7+. | OMS prefers [`tsrs`](docs/lsp-config.md) for TypeScript and JavaScript and can launch `slangd` for `.slang` files. |
+| Patch placement | Hashline edits reject stale anchors and conflicting ranges. | [`pi-edit`](#edit-engine) also checks ambiguous patch placement and suggests candidate lines instead of guessing. |
+| Standalone builds | Bun bundles precompiled bytecode. | [Native host builds](#development) compile to machine code ahead of time and trim unused runtime APIs. Cross-compiled releases and Nix still use the JIT. |
+| Distribution | Standalone downloads and npm packages. | [GitHub release binaries](#distribution) only, with a separate AVX2 build for Windows x64. No npm release. |
+
+Comparison: [Oh My Pi 19.6.1](https://github.com/can1357/oh-my-pi/tree/0ba1ad185a1dc7a8950b5afb99832c53c71d184b) and [Oh My Soup 19.0.0](packages/coding-agent/CHANGELOG.md#1900---2026-12-15).
 
 <p align="center">
   <img src="assets/screenshots/01-agent-loop.webp" width="49%" alt="One oms turn: it reads src/http/retry.ts, shows an edit diff adding parseRetryAfter, runs bun test (8 pass, 0 fail) and summarizes the fix.">
@@ -44,76 +71,16 @@ It exists because most agent harnesses stop at "model + bash". The model here ge
 </p>
 </details>
 
-## Highlights
-
-Reverse-engineering tools, remote hosts, a persistent terminal service, scheduled prompts, durable issue tracking and notes, and a binaries-only release pipeline. Each item names the command, tool, or setting it ships as, so you can check it against `/help`, `read xd://`, or `oms --help`. The full feature list is under [Features](#features).
-
-### Reverse engineering and binaries
-
-**`disasm`: IDA, Ghidra, and Binary Ninja behind one request shape.** `open` a binary or an existing database, `query` it with backend SQL over functions, xrefs, symbols, types, and decompilation, `execute` IDAPython, Ghidra Java, or Binary Ninja Python against it, then `save`/`close`. The IDA backend finds your installation (`disasm.ida.installDir`, needs IDALib and Python 3.12+), provisions a pinned [ida-bridge](https://github.com/cellebrite-labs/ida-bridge) runtime in a private environment, and runs each database in its own headless worker. Ghidra needs an install plus a JDK 21+ (`disasm.ghidra.installDir`, `disasm.ghidra.javaHome`, or `GHIDRA_INSTALL_DIR`/`JAVA_HOME`); Binary Ninja needs a headless-capable Python API (`disasm.binaryNinja.installDir`, or `BINARYNINJA_INSTALL_DIR`). On by default (`disasm.enabled`), mounted as `xd://disasm`; upstream's standalone `ida` tool is still there too.
-
-```json
-{ "action": "open",  "backend": "ghidra", "file": "./sample.exe" }
-{ "action": "query", "target": "ghidra-1", "sql": "SELECT name, entry FROM functions WHERE name LIKE 'main%'" }
-```
-
-Reference: [disasm](docs/tools/disasm.md), [Binary Ninja backend](docs/tools/disasm-binaryninja.md).
-
-**`frida`: live instrumentation.** Attach to or spawn a process on `local`, `usb`, or `remote` devices, `load` a JavaScript agent, `call` its RPC exports, `hook` native functions with argument and backtrace capture, enumerate `modules`/`exports`/`symbols`/`threads`, and `read`/`write`/`scan` memory. Sessions persist in one process-wide Python worker that OMS provisions itself (`frida.python` picks the interpreter; the pinned `frida` package installs into a private venv). On by default (`frida.enabled`), mounted as `xd://frida`. Reference: [frida](docs/tools/frida.md).
-
-**`objdump`: read-only object inspection.** `headers`, `sections`, `symbols`, `disassemble`, `relocations`, `contents`, and `info` over local executables, objects, and libraries through LLVM `llvm-objdump`, plus `raw: true` to disassemble bare bytes (via `llvm-objcopy`). The release installers provision the LLVM bundle; otherwise run `oms setup objdump`. Available whenever `llvm-objdump` resolves. Reference: [objdump](docs/tools/objdump.md).
-
-### Remote hosts and sessions that outlive the terminal
-
-**`ssh` device and SSH-targeted tools.** `xd://ssh` opens, lists, and closes named sessions (`connect` with `[user@]host[:port]`, agent/default-key auth, a key file, or a password). Every session or `ssh.json` host is then a target for the rest of the toolset: `bash` takes `target: "<session-or-host>"` (or a TRAMP-style cwd `/ssh:user@host#port:/path`) and keeps one POSIX shell per destination so variables, functions, and cwd survive between commands; `read`, `write`, and search accept `ssh://<name>/<path>` and TRAMP paths. `/ssh add --password` and `oms ssh add --password` store password hosts. Needs an OpenSSH client on `PATH`. Reference: [ssh](docs/tools/ssh.md), [bash](docs/tools/bash.md).
-
-**`oms service`: a persistent session host.** `oms service install` registers a per-user, per-profile terminal host (a [WinSW](https://github.com/winsw/winsw)-wrapped Windows service, or a systemd user unit on Linux with lingering enabled when permitted); `start`/`stop`/`status`/`uninstall` manage it; `run` hosts it in the foreground on any platform. While it runs, a plain `oms` in a TTY attaches to the persistent session for the current directory, several terminals can attach to the same session at once, `Ctrl+]` detaches one handle, and an SSH drop no longer ends the turn. `/resume` and `oms --resume` list service-owned sessions as **in progress** and attach to their live runtime; `oms --standalone` keeps the old one-process behavior. Reference: [`oms service`](docs/cli-reference.md#oms-service).
-
-### Durable work: Beads, notes, refinement
-
-**`beads`: a native issue graph.** Dependency-aware issues, atomic claims (`update` with `claim: true`), and persistent project memories in `.beads/oms-beads.sqlite`, with deterministic JSONL snapshots that `sync` through an isolated `oms-beads` Git branch so your working branch is never touched. Ops: `init`, `ready`, `blocked`, `list`, `show`, `create`, `update`, `close`, `dep_add`, `dep_tree`, `prime`, `memory`, `remember`, `stats`, `index`, `sync`. No `bd` CLI required. The system prompt separates durable Beads work from the current-turn `todo` checklist; `beads.eager` controls the startup/post-compaction reminder. On by default (`beads.enabled`), mounted as `xd://beads`. Reference: [beads](docs/tools/beads.md).
-
-**`notes`: exact reference state that survives compaction.** `set`/`list`/`delete`/`clear` keyed notes in three scopes: `session` (private notebook, 32 notes / 16,000 characters, restored after compaction, resume, and handoff), `project`, and `issue` (shared through Beads). `/notes` shows, searches (`/notes search`, semantic via the `smol` role), edits in `$EDITOR`, or re-injects them; parents read a child's notebook at `agent://<id>?view=notes`. Reinjection cadence lives under `notes.*` (`injectAfterCompaction`, `injectCadence`, token and window thresholds). Top-level tool, on by default (`notes.enabled`). Reference: [notes](docs/tools/notes.md).
-
-**`/refine`: audited self-improvement.** `/refine [focus]` runs one model pass over the recent trajectory and applies structured additions, updates, or removals to the project's prompt notes (the managed block in `.oms/AGENTS.md`), learned memories, managed skills, and stored subagent specs. Every pass is logged to `~/.oms/agent/refinement/<project>/refinements.jsonl` with before/after state; `/refine log` lists passes and `/refine rollback <id>` restores one. The base system prompt is off-limits to the refiner.
-
-### Scheduling and subagents
-
-**`/heartbeat`: scheduled prompts.** `/heartbeat <schedule> <prompt> [--steer|--follow-up]` queues a one-shot or recurring prompt in the owning session: `in 10m`, `every 5m`, `at <ISO time>`, `@hourly`/`@daily`/`@weekly`/`@monthly`, or a five-field cron expression. Idle sessions start a turn; busy ones get the prompt as a steer or follow-up. Jobs persist in `scheduled-prompts.json` next to the session, and after a restart an overdue job fires once instead of replaying every missed slot. `/heartbeats list|pause|resume|cancel <id|all>` manages them; `scheduledPrompts.maxJobs` caps a session at 8.
-
-**Per-spawn model and tool grants.** `task` items take `model` (`provider/model-id`, a bare model id, or a role like `smol`) and `toolNames` (an explicit subset of the parent's enabled tools, including mounted devices, custom tools, and MCP tools; `[]` grants only the completion transport). The grant is recorded in the child's journal, so parked or restarted subagents come back with the same ceiling. In eval, `agent(prompt, { toolNames })` / `agent(prompt, tool_names=[...])` do the same.
-
-**`agent.fork()`.** `await agent.fork(prompt, options)` in JavaScript or `agent.fork(prompt, **options)` in Python starts a subagent from a snapshot of the parent's active conversation branch, captured at the call, with its own history, billing, and kernels. The child inherits the context without later parent turns or sibling branches. Reference: [eval](docs/tools/eval.md).
-
-### Models and prompts
-
-**Per-model prompt files.** `/sprompt set <file>` binds an external prompt file to the active provider/model and substitutes it for that model's system prompt; `/sprompt toggle` suspends the binding, `/sprompt clear` removes it, bare `/sprompt` lists bindings (`systemPromptFiles` in config). `systemPromptPlacement` (`auto` | `system` | `first-turn`) decides whether the prompt travels on the native instruction channel or as a synthetic first user turn; `auto` relocates it for models the catalog marks as having no system channel.
-
-**`/rotateaccount <provider>`.** Pins the next stored OAuth account for a provider to the current session (wrapping around), without changing the global default. Subagents inherit the pin.
-
-**`think` on by default.** The hidden `think` scratchpad tool is available in every session as an optional side channel next to native provider reasoning (`thinkingTool.enabled`), instead of only in external-thinking mode.
-
-### Web search
-
-Browser-backed search engines (Google, Yandex, Startpage, DuckDuckGo, Ecosia, Mojeek) run in a session-owned headless [Camoufox](https://camoufox.com) (a stealth Firefox build) over WebDriver BiDi, downloaded on first use into `~/.oms/camoufox`; fingerprint resistance lives in the engine rather than in injected JavaScript. Google gets consent-interstitial handling and rejects challenge or empty pages instead of returning them as results. Yandex is a new adapter and joins the Public Web fan-out. `web_search` takes a `provider` argument to pin one backend for a single call, and each candidate gets up to three attempts before the chain moves on. The `browser` tool itself still drives Chromium, CDP-attached apps, and the Chrome relay.
-
-### Edit engine
-
-`pi-edit` refuses ambiguous or unprovable patch placements before writing anything: repeated context, overlapping fuzzy matches, hunks whose order cannot decide placement, and insertions that would move statements to another construct all come back as a refusal listing candidate lines with suggested `@@` anchors, and the file is untouched. A cargo-fuzz workspace (`hashline_semantic`, `hashline_stream`) under `crates/pi-edit/fuzz` checks the hashline parser, streamed previews, and apply atomicity; see [Development](#development).
-
-### Distribution
-
-- **Standalone binaries only.** Releases ship nine executables (`oms-darwin-{arm64,x64}`, `oms-linux-{arm64,x64}`, `oms-linux-musl-{arm64,x64}`, `oms-windows-{arm64,x64}.exe`, plus `oms-windows-x64-modern.exe` built for AVX2) with `SHA256SUMS.txt` and the browser relay extension. Nothing is published to npm; the installers, `oms update`, Homebrew, and mise all resolve GitHub releases. `oms update --canary` tracks prereleases and `update.auto` installs discovered updates in the background on compiled builds.
-- **Install verification in CI.** `verify-install.yml` runs every documented install method against the published release on Linux x64/arm64, Alpine, macOS arm64/Intel, and Windows; the main pipeline runs on hosted runners with Bazel disk caches and updates the `pickpocket/homebrew-tap` formula after the macOS binary is verified.
-- **Branding.** The `soup` theme, the noodle-bowl pixel logo, and a Discord invite at startup.
-
 ## Contents
 
+- [How OMS differs from Oh My Pi](#how-oms-differs-from-oh-my-pi)
 - [Install](#install)
 - [Quick start](#quick-start)
+- [Highlights](#highlights)
 - [Features](#features)
 - [Tools](#tools)
 - [Models and providers](#models-and-providers)
+- [Search backends](#search-backends)
 - [Interfaces](#interfaces)
 - [Slow first launch on Windows](#slow-first-launch-on-windows)
 - [Project inputs and trust](#project-inputs-and-trust)
@@ -208,6 +175,81 @@ eval "$(oms completions bash)"   # bash, add to ~/.bashrc
 oms completions fish > ~/.config/fish/completions/oms.fish
 ```
 
+## Highlights
+
+These are the commands, tools and settings behind common OMS workflows. See [Features](#features) for the core agent capabilities shared with Oh My Pi.
+
+### Reverse engineering and binaries
+
+**Native IDA Pro integration.** When OMS finds an IDA Pro installation with IDALib, it exposes [`xd://ida`](docs/tools/ida.md) and IDA views in `read`. Agents in the same project can work on the same open database. Use the dedicated tool for renames, comments, type declarations and IDAPython, or `disasm` for queries across different backends.
+
+**`disasm`: IDA, Ghidra and Binary Ninja through one tool.** Select a backend per request, open a binary or an existing database, and query functions, cross-references, symbols and types with backend-specific SQL. `xd://disasm` also supports IDAPython, Ghidra Java and Binary Ninja Python.
+
+- **IDA:** IDA Pro with IDALib and Python 3.12+. `disasm.ida.installDir` overrides discovery. OMS provisions a pinned [ida-bridge](https://github.com/cellebrite-labs/ida-bridge) runtime in a private environment.
+- **Ghidra:** Ghidra and JDK 21+. Set `disasm.ghidra.installDir` and `disasm.ghidra.javaHome` or `GHIDRA_INSTALL_DIR` and `JAVA_HOME`.
+- **Binary Ninja:** a headless-capable Python API. Set `disasm.binaryNinja.installDir` or `BINARYNINJA_INSTALL_DIR`.
+
+```json
+{ "action": "open",  "backend": "ghidra", "file": "./sample.exe" }
+{ "action": "query", "target": "ghidra-1", "sql": "SELECT name, entry FROM functions WHERE name LIKE 'main%'" }
+```
+
+Reference: [disasm](docs/tools/disasm.md), [Binary Ninja backend](docs/tools/disasm-binaryninja.md).
+
+**`frida`: live instrumentation.** Attach to or spawn a process on `local`, `usb`, or `remote` devices, `load` a JavaScript agent, `call` its RPC exports, `hook` native functions with argument and backtrace capture, enumerate `modules`/`exports`/`symbols`/`threads`, and `read`/`write`/`scan` memory. Sessions persist in one process-wide Python worker that OMS provisions itself (`frida.python` picks the interpreter; the pinned `frida` package installs into a private venv). On by default (`frida.enabled`), mounted as `xd://frida`. Reference: [frida](docs/tools/frida.md).
+
+**`objdump`: read-only object inspection.** `headers`, `sections`, `symbols`, `disassemble`, `relocations`, `contents`, and `info` over local executables, objects, and libraries through LLVM `llvm-objdump`, plus `raw: true` to disassemble bare bytes (via `llvm-objcopy`). The release installers provision the LLVM bundle; otherwise run `oms setup objdump`. Available whenever `llvm-objdump` resolves. Reference: [objdump](docs/tools/objdump.md).
+
+### Remote hosts and sessions that outlive the terminal
+
+**`ssh` device and SSH-targeted tools.** `xd://ssh` opens, lists, and closes named sessions (`connect` with `[user@]host[:port]`, agent/default-key auth, a key file, or a password). Every session or `ssh.json` host is then a target for the rest of the toolset: `bash` takes `target: "<session-or-host>"` (or a TRAMP-style cwd `/ssh:user@host#port:/path`) and keeps one POSIX shell per destination so variables, functions, and cwd survive between commands; `read`, `write`, and search accept `ssh://<name>/<path>` and TRAMP paths. `/ssh add --password` and `oms ssh add --password` store password hosts. Needs an OpenSSH client on `PATH`. Reference: [ssh](docs/tools/ssh.md), [bash](docs/tools/bash.md).
+
+**`oms service`: a persistent session host.** `oms service install` registers a per-user, per-profile terminal host (a [WinSW](https://github.com/winsw/winsw)-wrapped Windows service, or a systemd user unit on Linux with lingering enabled when permitted); `start`/`stop`/`status`/`uninstall` manage it; `run` hosts it in the foreground on any platform. While it runs, a plain `oms` in a TTY attaches to the persistent session for the current directory, several terminals can attach to the same session at once, `Ctrl+]` detaches one handle, and an SSH drop no longer ends the turn. `/resume` and `oms --resume` list service-owned sessions as **in progress** and attach to their live runtime; `oms --standalone` keeps the old one-process behavior. Reference: [`oms service`](docs/cli-reference.md#oms-service).
+
+### Durable work: Beads, notes, refinement
+
+**`beads`: a native issue graph.** Dependency-aware issues, atomic claims (`update` with `claim: true`), and persistent project memories in `.beads/oms-beads.sqlite`, with deterministic JSONL snapshots that `sync` through an isolated `oms-beads` Git branch so your working branch is never touched. Ops: `init`, `ready`, `blocked`, `list`, `show`, `create`, `update`, `close`, `dep_add`, `dep_tree`, `prime`, `memory`, `remember`, `stats`, `index`, `sync`. No `bd` CLI required. The system prompt separates durable Beads work from the current-turn `todo` checklist; `beads.eager` controls the startup/post-compaction reminder. On by default (`beads.enabled`), mounted as `xd://beads`. Reference: [beads](docs/tools/beads.md).
+
+**`notes`: exact reference state that survives compaction.** `set`/`list`/`delete`/`clear` keyed notes in three scopes: `session` (private notebook, 32 notes / 16,000 characters, restored after compaction, resume, and handoff), `project`, and `issue` (shared through Beads). `/notes` shows, searches (`/notes search`, semantic via the `smol` role), edits in `$EDITOR`, or re-injects them; parents read a child's notebook at `agent://<id>?view=notes`. Reinjection cadence lives under `notes.*` (`injectAfterCompaction`, `injectCadence`, token and window thresholds). Top-level tool, on by default (`notes.enabled`). Reference: [notes](docs/tools/notes.md).
+
+**[`board`](docs/tools/board.md): coordination across worktrees.** Post findings, mark files you’re working on and request review. The Board records who is working where; Beads tracks which issues are ready or blocked.
+
+**`/refine`: audited self-improvement.** `/refine [focus]` runs one model pass over the recent trajectory and applies structured additions, updates, or removals to the project's prompt notes (the managed block in `.oms/AGENTS.md`), learned memories, managed skills, and stored subagent specs. Every pass is logged to `~/.oms/agent/refinement/<project>/refinements.jsonl` with before/after state; `/refine log` lists passes and `/refine rollback <id>` restores one. The base system prompt is off-limits to the refiner.
+
+### Scheduling and subagents
+
+**`/heartbeat`: scheduled prompts.** `/heartbeat <schedule> <prompt> [--steer|--follow-up]` queues a one-shot or recurring prompt in the owning session: `in 10m`, `every 5m`, `at <ISO time>`, `@hourly`/`@daily`/`@weekly`/`@monthly`, or a five-field cron expression. Idle sessions start a turn; busy ones get the prompt as a steer or follow-up. Jobs persist in `scheduled-prompts.json` next to the session, and after a restart an overdue job fires once instead of replaying every missed slot. `/heartbeats list|pause|resume|cancel <id|all>` manages them; `scheduledPrompts.maxJobs` caps a session at 8.
+
+**Per-spawn model and tool grants.** `task` items take `model` (`provider/model-id`, a bare model id, or a role like `smol`) and `toolNames` (an explicit subset of the parent's enabled tools, including mounted devices, custom tools, and MCP tools; `[]` grants only the completion transport). The grant is recorded in the child's journal, so parked or restarted subagents come back with the same ceiling. In eval, `agent(prompt, { toolNames })` / `agent(prompt, tool_names=[...])` do the same.
+
+**`agent.fork()`.** `await agent.fork(prompt, options)` in JavaScript or `agent.fork(prompt, **options)` in Python starts a subagent from a snapshot of the parent's active conversation branch, captured at the call, with its own history, billing, and kernels. The child inherits the context without later parent turns or sibling branches. Reference: [eval](docs/tools/eval.md).
+
+**[`/seance`](docs/tools/task.md#seance).** Ask a question of an earlier session by ID or path. The consult reads the saved transcript and its artifacts without appending to the original session.
+
+### Models and prompts
+
+**Per-model prompt files.** `/sprompt set <file>` binds an external prompt file to the active provider/model and substitutes it for that model's system prompt; `/sprompt toggle` suspends the binding, `/sprompt clear` removes it, bare `/sprompt` lists bindings (`systemPromptFiles` in config). `systemPromptPlacement` (`auto` | `system` | `first-turn`) decides whether the prompt travels on the native instruction channel or as a synthetic first user turn; `auto` relocates it for models the catalog marks as having no system channel.
+
+**`/rotateaccount <provider>`.** Pins the next stored OAuth account for a provider to the current session (wrapping around), without changing the global default. Subagents inherit the pin.
+
+**`think` on by default.** The hidden `think` scratchpad tool is available in every session as an optional side channel next to native provider reasoning (`thinkingTool.enabled`), instead of only in external-thinking mode.
+
+### Browser and web search
+
+**[Camoufox](https://camoufox.com) is the default managed [browser](docs/tools/browser.md).** OMS installs it under `~/.oms/camoufox` on first use and controls it over WebDriver BiDi. Each named tab has a separate profile. Choose `app: "chromium"` for managed downloads, tracing or other CDP-only features.
+
+**[Web search](docs/tools/web_search.md)** uses a separate Camoufox session for Google and Yandex. Ecosia and Mojeek try HTTP first and fall back to Camoufox. `web_search` accepts a `provider` for a single call and makes up to three attempts per candidate, skipping retries on empty results.
+
+### Edit engine
+
+`pi-edit` refuses ambiguous or unprovable patch placements before writing anything: repeated context, overlapping fuzzy matches, hunks whose order cannot decide placement, and insertions that would move statements to another construct all come back as a refusal listing candidate lines with suggested `@@` anchors, and the file is untouched. A cargo-fuzz workspace (`hashline_semantic`, `hashline_stream`) under `crates/pi-edit/fuzz` checks the hashline parser, streamed previews, and apply atomicity; see [Development](#development).
+
+### Distribution
+
+- **Standalone binaries only.** Releases ship nine executables (`oms-darwin-{arm64,x64}`, `oms-linux-{arm64,x64}`, `oms-linux-musl-{arm64,x64}`, `oms-windows-{arm64,x64}.exe`, plus `oms-windows-x64-modern.exe` built for AVX2) with `SHA256SUMS.txt` and the browser relay extension. Nothing is published to npm; the installers, `oms update`, Homebrew, and mise all resolve GitHub releases. `oms update --canary` tracks prereleases and `update.auto` installs discovered updates in the background on compiled builds.
+- **Install verification in CI.** `verify-install.yml` runs every documented install method against the published release on Linux x64/arm64, Alpine, macOS arm64/Intel, and Windows; the main pipeline runs on hosted runners with Bazel disk caches and updates the `pickpocket/homebrew-tap` formula after the macOS binary is verified.
+- **Branding.** The `soup` theme, the noodle-bowl pixel logo, and a Discord invite at startup.
+
 ## Features
 
 - **In-process tools.** ripgrep, glob, find, and the bash 5.3 engine with in-process command-line utilities (coreutils, findutils, sed, jq, ripgrep-backed grep, fd, diff, moreutils, process control) are linked into the binary. No fork/exec per call, no missing binaries on Windows.
@@ -231,15 +273,15 @@ oms completions fish > ~/.config/fish/completions/oms.fish
 
 ## Tools
 
-36 built-in tools share one namespace. Pin the active set with `--tools read,edit,bash,...`. With `tools.xdev` on (the default), rarely used tools mount as `xd://` devices: `read xd://` lists them, `read xd://<tool>` shows docs and schema, `write xd://<tool>` runs one.
+Pin the active tool set with `--tools read,edit,bash,...`. With `tools.xdev` on (the default), rarely used tools mount as `xd://` devices: `read xd://` lists them, `read xd://<tool>` shows docs and schema, `write xd://<tool>` runs one.
 
 | Group | Tools |
 | --- | --- |
 | Files and search | `read` (files, dirs, archives, SQLite, PDFs, notebooks, URLs, `ssh://`, internal schemes), `write`, `edit`, `ast_edit`, `ast_grep`, `grep`, `glob`, `find` |
 | Runtime | `bash` (persistent sessions, PTY, background jobs, SSH targets), `eval` (persistent Python + JS kernels with tool re-entry), `ssh` |
-| Code intelligence | `lsp`, `debug`, `security_scan`, `ida` |
-| Binaries | `disasm`, `frida`, `objdump` |
-| Coordination | `task`, `wait`, `todo`, `ask`, `new_context`, `context_notes` |
+| Code intelligence | `lsp`, `debug`, `security_scan` |
+| Binaries | `ida`, `disasm`, `frida`, `objdump` |
+| Coordination | `task`, `wait`, `todo`, `ask`, `new_context`, `context_notes`, `board` |
 | Durable state | `beads`, `notes` |
 | Memory and skills | `checkpoint`, `rewind`, `retain`, `recall`, `reflect`, `memory_edit`, `learn`, `manage_skill` |
 | Web and media | `web_search`, `github` |
@@ -255,8 +297,6 @@ Full reference: [tool guides](docs/tools).
 ## Models and providers
 
 Sixty-plus providers, one `/model` picker. Ten chat roles route work by intent: `default` for normal turns, `smol` for cheap fan-out, `slow` for deep reasoning, `plan`, `commit`, `vision`, `task`, `advisor`, `tiny`, and `memory`; the kind roles `image`, `web`, `speech`, `dictation`, and `judge` pick non-chat models. Override at launch with `--smol`, `--slow`, or `--plan`; cycle the configured models for the active role with `Ctrl+P`.
-
-Direct APIs and gateways include Anthropic `oauth` · OpenAI · OpenAI Codex `oauth` · Google Gemini · Google Vertex · Google Antigravity `oauth` · xAI · SuperGrok `oauth` · DeepSeek · Mistral · Groq · Cerebras · SambaNova · Fireworks · Together · Modular · Baseten · Chutes · DeepInfra · Hugging Face · NVIDIA · Meta · Inception · Amazon Bedrock · Azure OpenAI · SiliconFlow · GMI Cloud · CoreWeave · Sakana AI · Command Code · Charm Hyper · Zerobounds · StepFun · Helmcode · OpenRouter · Synthetic · Vercel AI Gateway · Cloudflare AI Gateway · Wafer Serverless · Scaleway · Otari.
 
 Auth tags: `oauth` signs in with your provider account, `plan` routes through a coding-plan subscription, `local` runs against a local server with the key optional, `cookie` reuses a browser session.
 
@@ -302,9 +342,9 @@ modelRoles:
 - **Path-scoped models** — Scope `enabledModels` and `disabledProviders` entries to a `path:` prefix to pin a different model set on one repo without touching the global config. Scoped entries cover the path and everything under it.
 - **Round-robin credentials** — Stack API keys per provider and the runtime rotates with session affinity and per-credential backoff. Useful when one key would burn its quota by lunch.
 
-Full provider & routing reference at [omp.sh/docs/providers](https://omp.sh/docs/providers).
+See [providers](docs/providers.md) and [models](docs/models.md) for the full configuration reference.
 
-## Search backends. _One tool the agent already knows_.
+## Search backends
 
 `web_search` is built in, not bolted on. `auto` walks the available provider chain; pin one by name if you already pay for it. Behind every hit, site-aware extraction turns GitHub, registries, arXiv, Stack Overflow, and docs into structured markdown — anchors and link targets survive.
 
@@ -335,6 +375,7 @@ Representative backends are listed below. Pin one, or let `auto` walk the chain 
 | `synthetic`  | `SYNTHETIC_API_KEY`                       |
 | `searxng`    | self-hosted                               |
 | `duckduckgo` | no key                                    |
+| `celestial`  | no key (Brave + DuckDuckGo, native addon) |
 | `startpage`  | no key                                    |
 | `google`     | no key (browser)                          |
 | `yandex`     | no key (browser)                          |
@@ -356,11 +397,7 @@ The agent gets structured content, not stripped HTML.
 
 Pages convert to markdown with link structure intact. The agent can cite, follow, and quote without losing anchors.
 
-Routing extras: per-role fallback chains under `retry.fallbackChains` for 429s and quota walls, `path:`-scoped `enabledModels`/`disabledProviders` to pin a different model set per repo, and round-robin credential stacks with per-key backoff (`/rotateaccount` pins one by hand). Reference: [providers](docs/providers.md), [models](docs/models.md).
-
 ## Interfaces
-
-Same engine, four wrappers.
 
 - **Interactive.** `oms` runs the TUI. Tool calls render as cards, edits preview before they land, and ambiguity routes through the `ask` tool: HTML form follow-ups with radios, checkboxes, selects, and text, with the agent's recommendation preselected. With `oms service` running, the TUI attaches to a persistent session instead of owning the process.
 - **One-shot.** `oms -p "<prompt>"` answers and exits; `--mode json` streams structured output.
@@ -427,14 +464,16 @@ bun dev       # run the CLI from source
 | `bun dev -- --version` | Non-interactive smoke check |
 | `bun check` | Typecheck (never use `tsc` directly) |
 | `bun run build:native` | Rebuild the Rust/N-API addon after crate changes |
-| `bun run build:aot` | Build `packages/coding-agent/dist/oms-aot` (`.exe` on Windows) with Bun's experimental [ahead-of-time compiler](https://bun.com/docs/compiler/aot), production minification and [unused runtime API trimming](https://bun.com/docs/compiler/size) |
+| `bun --cwd=packages/coding-agent run build` | Build the host executable at `packages/coding-agent/dist/oms` (`oms.exe` on Windows) with Bun's [ahead-of-time compiler](https://bun.com/docs/compiler/aot), production minification and [unused runtime API trimming](https://bun.com/docs/compiler/size) |
 | `bun run test:rs` | Rust tests (`cargo nextest` plus a doctest pass) |
 | `bun run gen:compat` | Recompile the KDL model-policy tree into `rules.json` |
 | `bash crates/pi-edit/fuzz/run.sh smoke 50` | Regenerate fixture-based edit seeds, sample staging success, and run both coverage-guided fuzz targets |
 
-After `bun setup`, `bun run build:aot` requires a Bun release with `bun compile` support. Windows builds use Visual Studio C++ Build Tools with the Windows SDK, CMake, Ninja, LLVM and (on x64) NASM. No WSL is required. AOT builds for the host only: leave `CROSS_TARGET` and `BUN_COMPILE_EXECUTABLE_PATH` unset. Run `packages/coding-agent/dist/oms-aot --smoke-test` to check the embedded assets and workers.
+After `bun setup`, the default binary build requires Bun with `--aot` and `--trim` support. Use Bun canary if your version lacks those flags. Windows builds use Visual Studio C++ Build Tools with the Windows SDK, CMake, Ninja, LLVM and (on x64) NASM. No WSL is required. Run `packages/coding-agent/dist/oms --smoke-test` to check the embedded assets and workers.
 
-For a hosted build, select **Actions → Build experimental AOT binary → Run workflow** and choose a native runner. The workflow uses Bun canary, builds the native addon and transport, and uploads the smoke-tested executable as a seven-day artifact (`.exe` on Windows, `.tar.gz` on Linux and macOS). It does not publish a release.
+Bun AOT only builds for the host. Leave `CROSS_TARGET` and `BUN_COMPILE_EXECUTABLE_PATH` unset for AOT. Explicit cross-target builds (including the release matrix) and Nix's custom runtime template still use the deprecated JIT build.
+
+For a hosted build, select **Actions → Build native OMS binary → Run workflow** and choose a native runner. The workflow uses Bun canary, builds the native addon and transport, and uploads the smoke-tested executable as a seven-day artifact (`.exe` on Windows, `.tar.gz` on Linux and macOS). It does not publish a release.
 
 Nix users get the pinned toolchains and native build dependencies with `nix develop`; `bun run gen:nix` regenerates `nix/bun.nix` after dependency changes.
 
