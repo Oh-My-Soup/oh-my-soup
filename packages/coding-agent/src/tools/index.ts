@@ -66,6 +66,12 @@ import { GithubTool } from "./gh";
 import { GlobTool } from "./glob";
 import { GrepTool } from "./grep";
 import { IdaTool } from "./ida";
+import { ContractTool } from "./insight/contract";
+import { ImpactTool } from "./insight/impact";
+import { ContextTool } from "./insight/incremental";
+import { ProbeTool } from "./insight/probe";
+import { SliceTool } from "./insight/slice";
+import { VerifyTool } from "./insight/verify";
 import { isIrcEnabled } from "../irc/messaging";
 import { FindTool, isFindEnabled } from "./jfind";
 import { LearnTool } from "./learn";
@@ -152,6 +158,12 @@ export * from "./grep";
 export * from "./jfind";
 export type { AgentActivitySnapshot, CoordinationDetails, JobSnapshot } from "@oh-my-soup/pi-tui/tools/wait";
 export * from "./image-gen";
+export * from "./insight/contract";
+export * from "./insight/impact";
+export * from "./insight/incremental";
+export * from "./insight/probe";
+export * from "./insight/slice";
+export * from "./insight/verify";
 export * from "./learn";
 export * from "./manage-skill";
 export * from "./memory-edit";
@@ -672,6 +684,12 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	glob: s => new GlobTool(s, { rootPathAlias: true }),
 	grep: s => new GrepTool(s),
 	find: s => new FindTool(s),
+	slice: s => new SliceTool(s),
+	impact: s => new ImpactTool(s),
+	verify: s => new VerifyTool(s),
+	context: s => new ContextTool(s),
+	contract: s => new ContractTool(s),
+	probe: s => new ProbeTool(s),
 	lsp: LspTool.createIf,
 	checkpoint: CheckpointTool.createIf,
 	rewind: RewindTool.createIf,

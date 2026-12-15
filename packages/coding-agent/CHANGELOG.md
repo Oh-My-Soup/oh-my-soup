@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Explore changes with `xd://slice` (`inspect:true` for types and consumers), `xd://impact` for downstream dependencies and tests, and `xd://context` for changed or unseen lines.
+- Plan or run affected checks with `xd://verify` (`gate:true` for formatting, lint, types and focused tests), check shared TypeScript APIs with `xd://contract`, and replay reads and plans on disposable files with `xd://probe`.
+
 ## [19.1.0] - 2026-12-15
 
 ### Added

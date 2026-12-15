@@ -288,7 +288,8 @@ export class StructuredSubagentError extends Error {
 	}
 }
 
-const PLAN_MODE_TOOLS = ["read", "grep", "glob", "web_search"] as const;
+const PLAN_MODE_TOOLS: readonly string[] = ["read", "grep", "glob", "web_search"];
+const OPTIONAL_PLAN_MODE_TOOLS: readonly string[] = ["ast_grep", "slice", "impact", "context"];
 
 function parentToolNames(session: ToolSession): string[] {
 	const names =
@@ -320,7 +321,7 @@ function resolveChildToolNames(
 	const available = new Set(enabled);
 	const readOnly = isReadOnlyAgent(agent);
 	const allowed = (name: string): boolean =>
-		(!planMode || PLAN_MODE_TOOLS.includes(name as (typeof PLAN_MODE_TOOLS)[number]) || name === "ast_grep") &&
+		(!planMode || PLAN_MODE_TOOLS.includes(name) || OPTIONAL_PLAN_MODE_TOOLS.includes(name)) &&
 		(!readOnly || readOnlyTool(name, request.session, toolSources?.[name]));
 	if (readOnly && request.customTools?.length) {
 		throw new StructuredSubagentError("preflight", "Eval-defined tools are unavailable for a read-only agent.");
@@ -383,7 +384,7 @@ function resolveSchema(
 }
 
 function createPlanModeAgent(agent: AgentDefinition): AgentDefinition {
-	const tools = [...PLAN_MODE_TOOLS, ...(agent.tools ?? []).filter(tool => tool === "ast_grep")];
+	const tools = [...PLAN_MODE_TOOLS, ...(agent.tools ?? []).filter(tool => OPTIONAL_PLAN_MODE_TOOLS.includes(tool))];
 	return {
 		...agent,
 		systemPrompt: `${planModeSubagentPrompt}\n\n${agent.systemPrompt}`,

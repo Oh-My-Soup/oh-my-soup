@@ -280,6 +280,8 @@ Pin the active tool set with `--tools read,edit,bash,...`. With `tools.xdev` on 
 | Files and search | `read` (files, dirs, archives, SQLite, PDFs, notebooks, URLs, `ssh://`, internal schemes), `write`, `edit`, `ast_edit`, `ast_grep`, `grep`, `glob`, `find` |
 | Runtime | `bash` (persistent sessions, PTY, background jobs, SSH targets), `eval` (persistent Python + JS kernels with tool re-entry), `ssh` |
 | Code intelligence | `lsp`, `debug`, `security_scan` |
+| Change analysis | [`slice`](docs/tools/slice.md) (read a symbol; `inspect:true` adds type evidence and selected consumers), [`impact`](docs/tools/impact.md) (trace downstream consumers and tests), [`context`](docs/tools/context.md) (refresh changed or unseen lines) |
+| Verification | [`verify`](docs/tools/verify.md) (plan or run affected checks; `gate:true` covers formatting, lint, types and focused tests), [`contract`](docs/tools/contract.md) (share and check TypeScript APIs), [`probe`](docs/tools/probe.md) (replay reads and verification plans on disposable files) |
 | Binaries | `ida`, `disasm`, `frida`, `objdump` |
 | Coordination | `task`, `wait`, `todo`, `ask`, `new_context`, `context_notes`, `board` |
 | Durable state | `beads`, `notes` |
