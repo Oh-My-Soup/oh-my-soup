@@ -407,7 +407,7 @@ fn long_line_window_shows_an_empty_match_at_the_end_of_input() {
 fn scan_both<M: grep_matcher::Matcher>(
 	matcher: &M,
 	doc: &[u8],
-	params: &scan::ScanParams,
+	params: &scan::ScanParams<'_>,
 ) -> [(scan::ScanOutcome, Vec<Match>); 2] {
 	let (mut ours, mut theirs) = (Vec::new(), Vec::new());
 	let a = scan::Scanner::default()
@@ -443,6 +443,7 @@ fn scanner_matches_grep_searcher_in_line_mode() {
 			let params = scan::ScanParams {
 				text:        false,
 				content:     next(4) != 0,
+				ranges:      None,
 				before:      next(3),
 				after:       next(3),
 				max_columns: [None, Some(4)][next(2)],
@@ -460,6 +461,120 @@ fn scanner_matches_grep_searcher_in_line_mode() {
 }
 
 // ----- file roots -----------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn line_ranges_apply_before_dense_file_budgets_and_offsets() {
+	let dir = TempDir::new();
+	let file = dir.write("dense.txt", "needle\n".repeat(100_000));
+	let mut opts = options(&needle());
+	opts
+		.line_ranges
+		.insert(file.clone(), vec![99_981..=u64::MAX]);
+	opts.max_count_per_file = Some(20);
+	let res = run(&file, &opts).await;
+	assert_eq!((res.total_matches, res.matches.len()), (20, 20));
+	assert_eq!((res.matches[0].line, res.matches[19].line), (99_981, 100_000));
+
+	opts.offset = 2;
+	opts.max_count = Some(1);
+	let res = run(&file, &opts).await;
+	assert_eq!(res.matches.len(), 1);
+	assert_eq!(res.matches[0].line, 99_983);
+	assert_eq!(res.total_matches, 4, "two skipped, one returned and one probe");
+}
+
+#[test]
+fn excluded_hit_keeps_ownership_of_overlapping_after_context() {
+	let engine = compile("needle");
+	let Engine::Rust(matcher) = &engine else {
+		panic!("expected Rust matcher");
+	};
+	let doc = b"needle ignored\noutside\nbefore\nneedle one\nafter\n";
+	let params =
+		scan::ScanParams { text: true, content: true, before: 2, after: 2, ..Default::default() };
+	// Filtering the full results drops line 3 with its owner, not into hit 4.
+	for (_, hits) in scan_both(matcher, doc, &params) {
+		assert_eq!(hits.len(), 2);
+		assert_eq!(hits[0].after[1], ContextLine { line: 3, text: "before".into() });
+		assert!(hits[1].before.is_empty());
+	}
+	let ranges = [3..=5];
+	let params = scan::ScanParams { ranges: Some(&ranges), ..params };
+	for (outcome, hits) in scan_both(matcher, doc, &params) {
+		assert_eq!((outcome.count, hits.len()), (1, 1));
+		assert_eq!(hits[0].line, 4);
+		assert!(hits[0].before.is_empty());
+		assert_eq!(hits[0].after, [ContextLine { line: 5, text: "after".into() }]);
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn line_ranges_clip_context_and_ignore_out_of_range_probes_in_both_readers() {
+	let dir = TempDir::new();
+	let head = "needle ignored\ngap\n";
+	let filler = "012345678901234567890123456789012345678901234567890123456789012\n";
+	let tail = "outside\nbefore\nneedle one\nafter\noutside\nneedle \
+	            hidden\nleak\noutside\nbefore\nneedle two\nafter\noutside\nneedle hidden\n";
+	for padding in [0, 65_536] {
+		let mut content = String::with_capacity(head.len() + filler.len() * padding + tail.len());
+		content.push_str(head);
+		for _ in 0..padding {
+			content.push_str(filler);
+		}
+		content.push_str(tail);
+		let file = dir.write("hits.txt", content);
+		let first = padding as u64 + 5;
+		let mut opts = options(&needle());
+		opts.before = 2;
+		opts.after = 2;
+		opts.max_count = Some(2);
+		opts.line_ranges.insert(file.clone(), vec![
+			first - 1..=first + 1,
+			first + 4..=first + 4,
+			first + 6..=first + 8,
+		]);
+		let res = run(&file, &opts).await;
+		assert_eq!((res.total_matches, res.matches.len()), (2, 2));
+		for (hit, line) in res.matches.iter().zip([first, first + 7]) {
+			assert_eq!(hit.line, line);
+			assert_eq!(hit.before, [ContextLine { line: line - 1, text: "before".into() }]);
+			assert_eq!(hit.after, [ContextLine { line: line + 1, text: "after".into() }]);
+		}
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn line_ranges_select_multiline_blocks_by_start_without_splitting() {
+	let dir = TempDir::new();
+	let file = dir.write("blocks.txt", "needle\nend\nneedle\nend\ngap\nneedle\nend\noutside\n");
+	let mut opts = GrepOptions::compile(r"needle\nend".into(), false, true).expect("compile");
+	opts.line_ranges.insert(file.clone(), vec![3..=4, 6..=6]);
+	opts.before = 1;
+	opts.after = 1;
+	let res = run(&file, &opts).await;
+	assert_eq!(res.total_matches, 1);
+	let hit = &res.matches[0];
+	assert_eq!((hit.line, hit.text.as_str()), (6, "needle\nend"));
+	assert!(hit.before.is_empty() && hit.after.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn line_ranges_leave_unlisted_peers_unrestricted_in_both_walks() {
+	let dir = TempDir::new();
+	let a = dir.write("a.txt", "needle\nneedle\nneedle\n");
+	let b = dir.write("b.txt", "needle\n");
+	dir.write("sub/c.txt", "needle\nneedle\n");
+	let mut opts = options(&needle());
+	opts.line_ranges.insert(a, vec![2..=2]);
+	opts.line_ranges.insert(b, Vec::new());
+	for cap in [None, Some(3)] {
+		opts.max_count = cap;
+		let res = run(dir.path(), &opts).await;
+		assert_eq!((res.total_matches, res.files_with_matches), (3, 2));
+		assert_eq!(paths(&res), ["a.txt", "sub/c.txt", "sub/c.txt"]);
+		assert_eq!(res.matches.iter().map(|m| m.line).collect::<Vec<_>>(), [2, 1, 2]);
+	}
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn named_nul_file_finds_text_before_and_after_nul() {
@@ -1193,6 +1308,20 @@ async fn provider_url_trees_report_raw_relative_paths() {
 	assert_eq!(res.files_searched, 1);
 	assert_eq!(paths(&res), ["mem://root/dir/sub/b%20c.txt"]);
 	assert_eq!(res.matches[0].text, "needle two");
+
+	for root in [file, Path::new("mem://root/dir")] {
+		for max_count in [None, Some(10)] {
+			let mut opts = options(&engine);
+			opts.max_count = max_count;
+			opts.line_ranges.insert(file.to_owned(), vec![2..=u64::MAX]);
+			let res = grep(&fs, root, opts).await.expect("ranged URL search");
+			if root == file {
+				assert!(res.matches.is_empty());
+			} else {
+				assert_eq!(paths(&res), ["a.txt"]);
+			}
+		}
+	}
 }
 
 /// A provider whose directories cannot be listed.

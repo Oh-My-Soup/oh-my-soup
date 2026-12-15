@@ -3053,15 +3053,12 @@ pub fn shift(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			},
 		},
 	};
-	let mut params = ctx.positional()?;
-	if n > params.len() {
+	if !state::shift_positional(&mut ctx.k.root, ctx.cx.store, ctx.vp, n)? {
 		if ctx.option(OptId::ShiftVerbose)? {
 			ctx.err(Diag::Usage { msg: format!("{n}: shift count out of range").into() });
 		}
 		return done(1);
 	}
-	params.drain(..n);
-	state::set_positional(&mut ctx.k.root, ctx.cx.store, ctx.vp, params);
 	done(0)
 }
 

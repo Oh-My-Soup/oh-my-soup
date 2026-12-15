@@ -162,6 +162,20 @@ pub struct AstMatchOptions<'env> {
 	pub timeout_ms:   Option<u32>,
 }
 
+/// Options for `astMatchGroups`: test groups of alternatives against one
+/// source.
+#[napi(object, object_to_js = false)]
+pub struct AstMatchGroupsOptions<'env> {
+	pub source:     String,
+	pub lang:       String,
+	/// Each group matches if any of its nonblank, compilable patterns matches.
+	pub groups:     Vec<Vec<String>>,
+	/// Defaults to smart matching.
+	pub strictness: Option<AstMatchStrictness>,
+	pub signal:     Option<Unknown<'env>>,
+	pub timeout_ms: Option<u32>,
+}
+
 /// Result of an in-memory `astMatch` run.
 #[napi(object)]
 pub struct AstMatchResult {
@@ -553,6 +567,30 @@ pub fn ast_match(options: AstMatchOptions<'_>) -> task::Promise<AstMatchResult> 
 			limit_reached: found.limit_reached,
 			parse_errors:  non_empty(found.warnings),
 		})
+	})
+}
+
+/// Return one boolean per pattern group, in input order, without collecting
+/// matches.
+#[napi]
+pub fn ast_match_groups(options: AstMatchGroupsOptions<'_>) -> task::Promise<Vec<bool>> {
+	let AstMatchGroupsOptions { source, lang, groups, strictness, signal, timeout_ms } = options;
+	let ct = task::CancelToken::new(timeout_ms, signal);
+	task::blocking("ast_match_groups", ct, move |ct| {
+		let Some(lang) = explicit_lang(Some(&lang)) else {
+			return Err(Error::from_reason("`lang` is required for ast_match_groups".to_string()));
+		};
+		let language =
+			ops::resolve_supported_lang(lang).map_err(|err| Error::from_reason(err.to_string()))?;
+		let stop = ct.cancellation();
+		search::match_groups(
+			&source,
+			language,
+			&groups,
+			&resolve_strictness(strictness),
+			stop.token(),
+		)
+		.map_err(|err| failure(&ct, err))
 	})
 }
 

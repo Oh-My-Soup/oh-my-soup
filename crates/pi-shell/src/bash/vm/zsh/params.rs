@@ -663,7 +663,7 @@ fn dense(items: &[(i64, BString)]) -> (Vec<BString>, bool) {
 /// [`Stop::Store`] when the store fails.
 pub fn set_tie_sep(ex: &mut Expander<'_, '_>, scalar: &[u8], sep: u8) -> X<bool> {
 	let mut words = match state::record(ex.cx.store, ex.vp, Key::Misc(MiscKey::ZshTies))? {
-		Some(Record::Words(w)) => w.clone(),
+		Some(Record::Words(w)) => w.to_vec(),
 		_ => return Ok(false),
 	};
 	let Some(t) = words
@@ -683,7 +683,7 @@ pub fn set_tie_sep(ex: &mut Expander<'_, '_>, scalar: &[u8], sep: u8) -> X<bool>
 		ex.cx.store,
 		ex.vp,
 		KeyBuf::Misc(MiscKey::ZshTies),
-		Some(Record::Words(words)),
+		Some(Record::Words(words.into())),
 	);
 	Ok(true)
 }
@@ -2160,9 +2160,9 @@ fn drop_attrs(ex: &mut Expander<'_, '_>, name: &[u8], attrs: Attrs) -> X<()> {
 
 /// Remove the tie record naming `name`.
 fn drop_tie(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
-	let words = match state::record(ex.cx.store, ex.vp, Key::Misc(MiscKey::ZshTies))? {
-		Some(Record::Words(w)) => w.clone(),
-		_ => return Ok(()),
+	let Some(Record::Words(words)) = state::record(ex.cx.store, ex.vp, Key::Misc(MiscKey::ZshTies))?
+	else {
+		return Ok(());
 	};
 	let kept: Vec<BString> = words
 		.as_chunks::<3>()
@@ -2175,7 +2175,7 @@ fn drop_tie(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
 	let rec = if kept.is_empty() {
 		None
 	} else {
-		Some(Record::Words(kept))
+		Some(Record::Words(kept.into()))
 	};
 	state::store_record(&mut ex.k.root, ex.cx.store, ex.vp, KeyBuf::Misc(MiscKey::ZshTies), rec);
 	Ok(())
@@ -3882,7 +3882,7 @@ pub fn tie(
 		}
 	}
 	let mut words = match state::record(ex.cx.store, ex.vp, Key::Misc(MiscKey::ZshTies))? {
-		Some(Record::Words(w)) => w.clone(),
+		Some(Record::Words(w)) => w.to_vec(),
 		_ => Vec::new(),
 	};
 	words.extend([BString::from(scalar), BString::from(array), BString::from(vec![sep])]);
@@ -3891,7 +3891,7 @@ pub fn tie(
 		ex.cx.store,
 		ex.vp,
 		KeyBuf::Misc(MiscKey::ZshTies),
-		Some(Record::Words(words)),
+		Some(Record::Words(words.into())),
 	);
 	Ok(())
 }

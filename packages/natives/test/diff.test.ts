@@ -5,6 +5,7 @@ import * as path from "node:path";
 import {
 	DiffSide,
 	DiffStream,
+	diffBatch,
 	diffLineRuns,
 	diffLines,
 	diffWords,
@@ -138,6 +139,52 @@ function mutate(rng: () => number, text: string, density: number) {
 }
 
 describe("native diff correctness", () => {
+	test("diffBatch preserves pair order and diffLines alignment, including line endings", async () => {
+		const pairs = [
+			{ oldText: "a\nb\na\n", newText: "b\na\nb\n" },
+			{ oldText: "same\r\nlast", newText: "same\r\nlast\n" },
+			{ oldText: "", newText: "\n\n" },
+			{ oldText: "a\r\nb\n", newText: "a\nb\n" },
+		];
+		const results = await diffBatch(pairs);
+		expect(results.map(result => result.runs)).toEqual(
+			pairs.map(({ oldText, newText }) =>
+				diffLines(oldText, newText).map(({ count, added, removed }) => ({ count, added, removed })),
+			),
+		);
+		for (const result of results) expect(typeof result.usedVulkan).toBe("boolean");
+	});
+
+	test("similarity-only counts shared UTF-16 line lengths with multiplicity, not alignment", async () => {
+		const results = await diffBatch(
+			[
+				{ oldText: "a\na\nx\u{10000}y\n", newText: "x\u{10000}y\na\nx\u{10000}y\n" },
+				{ oldText: "a\nb\n", newText: "b\na\n" },
+				{ oldText: "", newText: "" },
+				{ oldText: "", newText: "a\n" },
+				{ oldText: "last", newText: "last\n" },
+			],
+			true,
+		);
+		// The first pair shares one 2-unit and one 5-unit line across 9 + 12 units.
+		expect(results.map(result => result.similarity)).toEqual([14 / 21, 1, 1, 0, 0]);
+		for (const result of results) expect(result.runs).toEqual([]);
+	});
+
+	test("diffBatch distinguishes lone surrogates after embedded NULs in both runs and similarity", async () => {
+		const results = await diffBatch([{ oldText: "\0\ud800\n\udc00", newText: "\0\ud801\n\udc00" }]);
+		expect(results).toMatchObject([
+			{
+				runs: [
+					{ count: 1, added: false, removed: true },
+					{ count: 1, added: true, removed: false },
+					{ count: 1, added: false, removed: false },
+				],
+				similarity: 1 / 4,
+			},
+		]);
+	});
+
 	test("streamed chunks produce the exact complete-file hunks", async () => {
 		const oldText = "same\nold 🚀\ntail\n";
 		const newText = "same\nnew 🚀\ntail\n";

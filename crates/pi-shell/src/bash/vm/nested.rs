@@ -361,7 +361,7 @@ fn fresh_shell(
 	] {
 		image.put(Key::Misc(key), Record::Misc(value));
 	}
-	image.put(Key::Misc(MiscKey::Positional), Record::Words(args.args.clone()));
+	image.put(Key::Misc(MiscKey::Positional), Record::Words(args.args.clone().into()));
 	// The environment, as `Shell::create` imports it.
 	let mut foreign = Vec::new();
 	for (name, value) in env {
@@ -387,7 +387,7 @@ fn fresh_shell(
 		}
 	}
 	if !foreign.is_empty() {
-		image.put(Key::Misc(MiscKey::ForeignEnv), Record::Words(foreign));
+		image.put(Key::Misc(MiscKey::ForeignEnv), Record::Words(foreign.into()));
 	}
 	if image.var(b"PWD").is_none() {
 		image.set_var(b"PWD", Some(Var::scalar(vp.cwd.clone(), Attrs::EXPORT)));

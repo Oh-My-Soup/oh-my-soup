@@ -16,6 +16,7 @@ import type { LoadContext } from "@oh-my-soup/pi-coding-agent/capability/types";
 // Register all discovery providers as a side effect.
 import "@oh-my-soup/pi-coding-agent/discovery";
 import { TtsrManager, type TtsrMatchContext } from "@oh-my-soup/pi-coding-agent/export/ttsr";
+import { astMatch, astMatchGroups } from "@oh-my-soup/pi-natives";
 
 function ruleProvider() {
 	const cap = getCapability(ruleCapability.id);
@@ -121,6 +122,38 @@ describe("builtin-defaults rule provider", () => {
 				filePaths: ["packages/x/src/foo.ts"],
 			}),
 		).toEqual([]);
+	});
+
+	it("keeps grouped AST hits in rule order and isolates invalid alternatives", async () => {
+		const rule = (await loadBuiltinRules()).find(r => r.name === "ts-no-inline-cast-access");
+		if (!rule) throw new Error("ts-no-inline-cast-access rule missing");
+		const manager = new TtsrManager();
+		const misses = Array.from({ length: 30 }, (_, i) => `missing${i}($A)`);
+		const invalid = "first(); second();";
+		const groups = [["later($A)"], [invalid], misses, [invalid, "early($A)", "early($A)"]];
+		for (const [index, astCondition] of groups.entries()) {
+			expect(manager.addRule({ ...rule, name: `group-${index}`, astCondition })).toBe(true);
+		}
+		const ctx: TtsrMatchContext = { source: "tool", toolName: "edit", filePaths: ["src/foo.ts"] };
+		const snapshot = "early(1); early(2); later(3);";
+		expect((await manager.checkAstSnapshot(snapshot, ctx)).map(r => r.name)).toEqual(["group-0", "group-3"]);
+		expect(await manager.checkAstSnapshot(snapshot, ctx)).toEqual([]);
+		expect(await manager.checkAstSnapshot("unrelated(4);", ctx)).toEqual([]);
+	});
+
+	it("agrees with exact AST search on recovered syntax, unrestricted patterns and misses", async () => {
+		const lang = "ts";
+		const groups = [["foo($A)"], ["$NODE"], ["123+"], ["bar($A)"], ["const $X = $Y"]];
+		for (const source of ["const value = foo(1); foo(2);", "foo(1); const unfinished = "]) {
+			const expected = await Promise.all(
+				groups.map(async patterns => (await astMatch({ source, lang, patterns, limit: 1 })).totalMatches > 0),
+			);
+			expect(await astMatchGroups({ source, lang, groups: [...groups, [], [" "]] })).toEqual([
+				...expected,
+				false,
+				false,
+			]);
+		}
 	});
 
 	it("fires ts-no-inline-cast-access on inline cast-and-access but not named-type casts", async () => {

@@ -12,7 +12,7 @@ use std::{
 use gix::bstr::{BString, ByteSlice};
 
 use super::{
-	GitRepo,
+	GitRepo, PathSelection,
 	filter::WorktreeFilter,
 	normalize_path,
 	open::{
@@ -108,7 +108,6 @@ impl GitRepo {
 		let staging_started = std::time::SystemTime::now()
 			.duration_since(std::time::UNIX_EPOCH)
 			.map_or(0, |elapsed| elapsed.as_secs());
-		let all = files.is_empty();
 		let mut requested: BTreeSet<String> = files
 			.iter()
 			.map(|path| normalize_stage_path(path))
@@ -116,25 +115,24 @@ impl GitRepo {
 		if precompose_unicode_enabled(&repo) {
 			requested = remap_composed_index_paths(self.root(), &index, requested);
 		}
-		let mut selected = collect_stage_paths(self, &requested, all)?;
+		// Unlike other filters, staging treats a normalized "." as the root.
+		let (selection, untracked) = if requested.is_empty() || requested.contains("") {
+			(PathSelection::All, self.ls_files(true, true)?)
+		} else {
+			(PathSelection::Normalized(&requested), self.ls_files_at_paths(true, true, &requested)?)
+		};
+		let mut selected: BTreeSet<_> = untracked.into_iter().collect();
 		for entry in index.entries() {
-			let path = entry.path(&index).to_str_lossy().into_owned();
-			if (all
-				|| requested
-					.iter()
-					.any(|wanted| stage_path_matches(&path, wanted)))
-				&& fs::symlink_metadata(self.root().join(&path)).is_ok()
+			let path = entry.path(&index).to_str_lossy();
+			if selection.matches(&path)
+				&& fs::symlink_metadata(self.root().join(path.as_ref())).is_ok()
 			{
-				selected.insert(path);
+				selected.insert(path.into_owned());
 			}
 		}
 		index.remove_entries(|_, path, _| {
 			let path = path.to_str_lossy();
-			(all
-				|| requested
-					.iter()
-					.any(|wanted| stage_path_matches(&path, wanted)))
-				&& !selected.contains(path.as_ref())
+			selection.matches(&path) && !selected.contains(path.as_ref())
 		});
 		let (mut filter, filter_index) = repo
 			.filter_pipeline(None)
@@ -187,7 +185,7 @@ impl GitRepo {
 		let head = head_tree(&repo)?;
 		let head_index = index_for_tree(&repo, head.as_ref())?;
 		let mut current = load_index_or_head(&repo, "git reset")?;
-		copy_index_paths(&mut current, &head_index, files);
+		copy_index_paths(&mut current, &head_index, &PathSelection::new(files.iter()));
 		current
 			.write(INDEX_WRITE)
 			.map_err(|err| Error::backend("git reset", err))
@@ -260,7 +258,7 @@ impl GitRepo {
 					.as_ref(),
 			)?;
 			let mut partial = base;
-			copy_index_paths(&mut partial, &index, &options.files);
+			copy_index_paths(&mut partial, &index, &PathSelection::new(options.files.iter()));
 			write_index_tree(&repo, &partial)?
 		};
 		let (parents, inherited_author) = if options.amend {
@@ -481,10 +479,11 @@ impl GitRepo {
 		let repo = self.gix()?;
 		let restore_worktree = options.worktree || !options.staged;
 		let mut index = load_index_or_head(&repo, "git restore")?;
+		let selection = PathSelection::new(options.files.iter());
 		if options.staged {
 			let source = resolve_tree(&repo, options.source.as_deref().unwrap_or("HEAD"))?;
 			let source_index = index_for_tree(&repo, Some(&source))?;
-			copy_index_paths(&mut index, &source_index, &options.files);
+			copy_index_paths(&mut index, &source_index, &selection);
 			index
 				.write(INDEX_WRITE)
 				.map_err(|e| Error::backend("git restore", e))?;
@@ -495,7 +494,7 @@ impl GitRepo {
 			} else {
 				index
 			};
-			restore_index_paths(self.root(), &repo, &source_index, &options.files)?;
+			restore_index_paths(self.root(), &repo, &source_index, &selection)?;
 		}
 		Ok(())
 	}
@@ -1372,19 +1371,6 @@ fn index_for_tree(
 	}
 }
 
-fn collect_stage_paths(
-	repo: &GitRepo,
-	requested: &BTreeSet<String>,
-	all: bool,
-) -> Result<BTreeSet<String>> {
-	let untracked = if all || requested.contains("") {
-		repo.ls_files(true, true)?
-	} else {
-		repo.ls_files_at_paths(true, true, requested)?
-	};
-	Ok(untracked.into_iter().collect())
-}
-
 fn normalize_stage_path(path: &str) -> String {
 	let normalized = path.replace('\\', "/");
 	let mut relative = normalized.as_str();
@@ -1396,10 +1382,6 @@ fn normalize_stage_path(path: &str) -> String {
 	} else {
 		relative.trim_end_matches('/').to_owned()
 	}
-}
-
-fn stage_path_matches(path: &str, wanted: &str) -> bool {
-	wanted.is_empty() || path_matches(path, wanted)
 }
 
 fn remap_composed_index_paths(
@@ -1545,20 +1527,18 @@ fn stage_one(
 	Ok(Staged::Entry(StagedEntry { path: rela_path.to_owned(), stat, id, mode }))
 }
 
-fn copy_index_paths(dest: &mut gix::index::File, source: &gix::index::File, files: &[String]) {
-	let all = files.is_empty();
-	dest.remove_entries(|_, path, _| {
-		all || files
-			.iter()
-			.any(|wanted| path_matches(&path.to_str_lossy(), wanted))
-	});
+fn copy_index_paths(
+	dest: &mut gix::index::File,
+	source: &gix::index::File,
+	selection: &PathSelection<'_>,
+) {
+	let selected = |path: &gix::bstr::BStr| {
+		matches!(selection, PathSelection::All) || selection.matches(&path.to_str_lossy())
+	};
+	dest.remove_entries(|_, path, _| selected(path));
 	for entry in source.entries() {
 		let path = entry.path(source);
-		if all
-			|| files
-				.iter()
-				.any(|wanted| path_matches(&path.to_str_lossy(), wanted))
-		{
+		if selected(path) {
 			dest.dangerously_push_entry(entry.stat, entry.id, entry.flags, entry.mode, path);
 		}
 	}
@@ -1803,12 +1783,12 @@ fn restore_index_paths(
 	root: &Path,
 	repo: &gix::Repository,
 	index: &gix::index::File,
-	files: &[String],
+	selection: &PathSelection<'_>,
 ) -> Result<()> {
 	let mut filter = WorktreeFilter::staging(repo, "git restore")?;
 	for entry in index.entries() {
 		let path = entry.path(index).to_str_lossy();
-		if files.is_empty() || files.iter().any(|wanted| path_matches(&path, wanted)) {
+		if selection.matches(&path) {
 			let object = repo
 				.find_object(entry.id)
 				.map_err(|e| Error::backend("git restore", e))?;
@@ -1823,14 +1803,6 @@ fn restore_index_paths(
 		}
 	}
 	Ok(())
-}
-
-fn path_matches(path: &str, wanted: &str) -> bool {
-	let wanted = wanted.trim_end_matches('/');
-	path == wanted
-		|| path
-			.strip_prefix(wanted)
-			.is_some_and(|r| r.starts_with('/'))
 }
 
 fn set_config_file(path: &Path, key: &str, value: &str) -> Result<()> {

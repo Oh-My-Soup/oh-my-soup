@@ -137,7 +137,7 @@ impl Prof {
 			let arc = e.arc.map_or_else(|| BString::from("-"), s);
 			w.extend([s(e.f), s(e.beg), s(e.prev), arc, s(e.depth)]);
 		}
-		Record::Words(w)
+		Record::Words(w.into())
 	}
 
 	/// Forget the calls whose frames are gone (`depth` frames remain).

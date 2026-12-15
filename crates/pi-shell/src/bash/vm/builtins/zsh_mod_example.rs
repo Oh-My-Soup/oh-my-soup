@@ -110,7 +110,7 @@ impl Example {
 			BString::from(calls.join(",")),
 		];
 		w.extend(self.arr.iter().cloned());
-		Record::Words(w)
+		Record::Words(w.into())
 	}
 
 	fn is_set(&self, p: ExParam) -> bool {

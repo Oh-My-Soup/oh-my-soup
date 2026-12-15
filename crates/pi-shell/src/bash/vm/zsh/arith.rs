@@ -406,7 +406,7 @@ pub fn user_math_record(fs: &[UserMathFunc]) -> Option<Record> {
 		w.push(BString::from(f.max.to_string()));
 		w.push(f.func.clone());
 	}
-	Some(Record::Words(w))
+	Some(Record::Words(w.into()))
 }
 
 /// zsh's `lastmathval` as a vproc keeps it.

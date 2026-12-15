@@ -3527,7 +3527,8 @@ fn push_call(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, callee: Callee, ca
 	{
 		k.fail(err);
 	}
-	let scope = Scope { vars, positional: Some(args), func: Some(argzero.unwrap_or(name)), zsh };
+	let scope =
+		Scope { vars, positional: Some(args.into()), func: Some(argzero.unwrap_or(name)), zsh };
 	state::push_scope(&mut k.root, cx.store, vp, scope);
 	// `$?` at the function's entry is the caller's (bash's
 	// `execute_function` leaves `last_command_exit_value` alone).
@@ -4360,11 +4361,12 @@ fn keep_sourced_positional(k: &mut Kernel, store: &mut dyn StateStore, vp: &mut 
 			return;
 		},
 	};
-	if positional.as_deref() == Some(operands) {
+	if positional == Some(operands) {
 		return;
 	}
 	// The parameters go one level down; the top scope keeps none.
 	if let Some(params) = positional {
+		let params = params.to_vec();
 		state::set_scope_positional(&mut k.root, store, vp, top, None);
 		state::set_positional(&mut k.root, store, vp, params);
 	}
@@ -5245,7 +5247,7 @@ fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreEr
 	if let Some(Record::Words(foreign)) =
 		state::record(cx.store, vp, Key::Misc(MiscKey::ForeignEnv))?
 	{
-		for entry in foreign {
+		for entry in foreign.iter() {
 			let eq = entry.iter().position(|&c| c == b'=').unwrap_or(entry.len());
 			pairs.push((
 				BString::from(&entry[..eq]),

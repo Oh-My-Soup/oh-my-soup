@@ -112,7 +112,7 @@ fn zsh_alias_table(
 	use crate::bash::store::{Key, MiscKey};
 	fn words(cx: &mut Cx<'_>, vp: &Vproc, key: MiscKey) -> Result<Vec<BString>, StoreError> {
 		Ok(match state::record(cx.store, vp, Key::Misc(key))? {
-			Some(Record::Words(w)) => w.clone(),
+			Some(Record::Words(w)) => w.to_vec(),
 			_ => Vec::new(),
 		})
 	}

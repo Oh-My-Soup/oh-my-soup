@@ -21,7 +21,7 @@ use pi_ast::{
 	},
 };
 use pi_walker::glob::Selector;
-use pi_diff::{HunkLine, diff_line_tokens, line_tokens_str, structured_patch_hunk_rows};
+use pi_diff::{HunkLine, diff_text_tokens, line_tokens_str, structured_patch_hunk_rows};
 use tokio_util::sync::CancellationToken;
 
 use crate::host::{AsyncUtility, Host};
@@ -389,7 +389,7 @@ fn print_diff(out: &mut Vec<u8>, path: &str, old: &str, new: &str, context: usiz
 	let _ = writeln!(out, "{path}");
 	let old_tokens = line_tokens_str(old);
 	let new_tokens = line_tokens_str(new);
-	let runs = diff_line_tokens(&old_tokens, &new_tokens);
+	let runs = diff_text_tokens(&old_tokens, &new_tokens);
 	let column = |index: Option<usize>, width: usize| match index {
 		Some(index) => format!("{:<width$}", index + 1),
 		None => format!("{:width$}", ""),

@@ -286,7 +286,11 @@ pub fn utf16_append(value: JsString<'_>, out: &mut Vec<u16>) -> Result<Range<usi
 		unsafe { sys::napi_get_value_string_utf16(raw.env, raw.value, ptr::null_mut(), 0, &mut len) };
 	napi::check_status!(status, "Failed to measure JavaScript string")?;
 
-	out.resize(start + len + 1, 0);
+	let capacity = len
+		.checked_add(1)
+		.ok_or_else(|| Error::from_reason("UTF-16 string too long"))?;
+	out.try_reserve(capacity)
+		.map_err(|_| Error::from_reason("Cannot allocate UTF-16 string buffer"))?;
 	let mut written = 0;
 	// SAFETY: same string, and the tail from `start` holds the measured length
 	// plus the NUL slot Node-API writes.
@@ -294,13 +298,14 @@ pub fn utf16_append(value: JsString<'_>, out: &mut Vec<u16>) -> Result<Range<usi
 		sys::napi_get_value_string_utf16(
 			raw.env,
 			raw.value,
-			out[start..].as_mut_ptr(),
-			len + 1,
+			out.spare_capacity_mut().as_mut_ptr().cast(),
+			capacity,
 			&mut written,
 		)
 	};
 	napi::check_status!(status, "Failed to read JavaScript string")?;
-	out.truncate(start + written);
+	// SAFETY: Node-API initialized `written` units in the reserved tail.
+	unsafe { out.set_len(start + written) };
 	Ok(start..out.len())
 }
 

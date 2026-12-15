@@ -161,6 +161,7 @@ enum Logits {
 }
 
 impl Logits {
+	#[inline]
 	fn scores(&self) -> &[f32] {
 		match self {
 			Self::Single(values) => values,
@@ -173,6 +174,8 @@ impl Logits {
 /// multi-token forwards share it across all their memoized paths.
 pub struct Row {
 	logits: Logits,
+	/// Depends only on these logits, the index partition and the requested
+	/// width, not the search path. Still valid when promoted to the root.
 	free:   Option<FreeSummary>,
 }
 
@@ -190,6 +193,11 @@ impl Row {
 
 	pub const fn shared(values: Arc<Vec<f32>>, range: Range<usize>) -> Self {
 		Self { logits: Logits::Batch(values, range), free: None }
+	}
+
+	/// Whether this row came from a forward that returned multiple rows.
+	pub const fn is_batched(&self) -> bool {
+		matches!(self.logits, Logits::Batch(..))
 	}
 
 	pub fn scores(&self) -> &[f32] {

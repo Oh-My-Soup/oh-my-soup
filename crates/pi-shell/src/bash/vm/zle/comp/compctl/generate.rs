@@ -944,7 +944,7 @@ impl<'r, 'a, 'c> Gen<'r, 'a, 'c> {
 	fn nodes(&mut self, ht: Ht) -> G<Vec<(BString, Hn)>> {
 		let words = |ctx: &mut Ctx<'_, '_>, key: MiscKey| -> Result<Vec<BString>, Need> {
 			Ok(match ctx.record(Key::Misc(key))? {
-				Some(Record::Words(w)) => w,
+				Some(Record::Words(w)) => w.into(),
 				_ => Vec::new(),
 			})
 		};

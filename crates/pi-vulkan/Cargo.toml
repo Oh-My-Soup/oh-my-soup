@@ -1,0 +1,15 @@
+[package]
+name = "pi-vulkan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+anyhow.workspace = true
+ash = { version = "0.38", default-features = false, features = ["loaded"] }

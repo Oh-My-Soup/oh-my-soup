@@ -57,7 +57,7 @@ impl List {
 	fn load(store: &mut dyn StateStore, vp: &Vproc) -> Result<Self, StoreError> {
 		let words = |store: &mut dyn StateStore, key| -> Result<Vec<BString>, StoreError> {
 			Ok(match state::record(store, vp, Key::Misc(key))? {
-				Some(Record::Words(w)) => w.clone(),
+				Some(Record::Words(w)) => w.to_vec(),
 				_ => Vec::new(),
 			})
 		};
@@ -91,7 +91,7 @@ impl List {
 			)
 		});
 		state::store_record(root, store, vp, KeyBuf::Misc(MiscKey::HistoryTimes), times);
-		let entries = (!self.entries.is_empty()).then_some(Record::Words(self.entries));
+		let entries = (!self.entries.is_empty()).then_some(Record::Words(self.entries.into()));
 		state::store_record(root, store, vp, KeyBuf::Misc(MiscKey::History), entries);
 		let counts = vec![
 			BString::from(self.base.to_string()),
@@ -104,7 +104,7 @@ impl List {
 			store,
 			vp,
 			KeyBuf::Misc(MiscKey::HistoryCounts),
-			Some(Record::Words(counts)),
+			Some(Record::Words(counts.into())),
 		);
 	}
 

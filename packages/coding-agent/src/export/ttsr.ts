@@ -11,7 +11,7 @@
  */
 import * as path from "node:path";
 import type { Judge, JudgeOptions, NoulQuestion } from "@oh-my-soup/pi-ai";
-import { AstMatchStrictness, astMatch, countTokens, Encoding } from "@oh-my-soup/pi-natives";
+import { AstMatchStrictness, astMatchGroups, countTokens, Encoding } from "@oh-my-soup/pi-natives";
 import { logger } from "@oh-my-soup/pi-utils";
 import { compileRuleCondition, type Rule } from "../capability/rule";
 import { ensureGrammar } from "../utils/grammars";
@@ -911,7 +911,7 @@ export class TtsrManager {
 	 *
 	 * Only edit/write tool streams reach here (AST conditions need a language, which
 	 * we infer from the file extension on the tool's path argument). The snapshot is
-	 * matched in memory by the native engine (`astMatch`), so this is async and
+	 * matched in memory by the native engine (`astMatchGroups`), so this is async and
 	 * intentionally throttled: identical consecutive snapshots (the common case when
 	 * only non-source arguments change between deltas) are skipped.
 	 */
@@ -950,9 +950,14 @@ export class TtsrManager {
 		}
 		this.#lastAstSnapshots.set(bufferKey, snapshot);
 
+		const hits = await this.#matchAstGroups(
+			candidates.map(entry => entry.astConditions),
+			snapshot,
+			lang,
+		);
 		const matches: Rule[] = [];
-		for (const entry of candidates) {
-			if (await this.#astConditionsMatch(entry.astConditions, snapshot, lang)) {
+		for (const [index, entry] of candidates.entries()) {
+			if (hits[index]) {
 				matches.push(entry.rule);
 				logger.debug("TTSR ast condition matched", {
 					ruleName: entry.rule.name,
@@ -965,24 +970,22 @@ export class TtsrManager {
 		return matches;
 	}
 
-	async #astConditionsMatch(patterns: string[], source: string, lang: string): Promise<boolean> {
+	async #matchAstGroups(groups: string[][], source: string, lang: string): Promise<boolean[]> {
 		try {
 			await ensureGrammar({ lang });
-			const result = await astMatch({
-				patterns,
+			return await astMatchGroups({
+				groups,
 				source,
 				lang,
 				strictness: AstMatchStrictness.Smart,
-				limit: 1,
 			});
-			return result.totalMatches > 0;
 		} catch (error) {
 			logger.warn("TTSR ast match failed, treating as no match", {
-				patterns,
+				groups,
 				lang,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			return false;
+			return [];
 		}
 	}
 
@@ -1038,7 +1041,7 @@ export class TtsrManager {
 		}
 		const lang = context.source === "tool" ? this.#deriveLang(context.filePaths) : undefined;
 		return lang !== undefined && entry.astConditions.length > 0
-			? this.#astConditionsMatch(entry.astConditions, content, lang)
+			? (await this.#matchAstGroups([entry.astConditions], content, lang))[0] === true
 			: false;
 	}
 

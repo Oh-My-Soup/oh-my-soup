@@ -7,6 +7,8 @@ use std::{
 	sync::Arc,
 };
 
+use pi_ast::block::BlockIndex;
+
 use super::{
 	apply::{ApplyOptions, EmptyPaste, apply_edits, replacement_group},
 	clipboard::has_clipboard_edit,
@@ -14,7 +16,6 @@ use super::{
 		RECOVERY_EXTERNAL_WARNING, RECOVERY_LINE_REMAP_WARNING, RECOVERY_SESSION_CHAIN_WARNING,
 		edit_broke_parse_warning,
 	},
-	syntax::node_chain,
 	types::{Anchor, Cursor, Edit, ParsedRange, PasteTarget},
 };
 use crate::{
@@ -48,22 +49,20 @@ pub struct RecoveryResult {
 	pub warnings:           Vec<String>,
 }
 
-fn edit_anchors(edit: &Edit) -> Vec<Anchor> {
-	match edit {
-		Edit::Delete { anchor, .. } | Edit::Block { anchor, .. } => vec![*anchor],
-		Edit::Cut { range, .. } => (range.start.line..=range.end.line)
-			.map(|line| Anchor { line })
-			.collect(),
-		Edit::Paste { at: PasteTarget::Span { range }, .. } => (range.start.line..=range.end.line)
-			.map(|line| Anchor { line })
-			.collect(),
+const fn edit_anchor_lines(edit: &Edit) -> Option<RangeInclusive<u32>> {
+	let anchor = match edit {
+		Edit::Delete { anchor, .. } | Edit::Block { anchor, .. } => anchor,
+		Edit::Cut { range, .. } | Edit::Paste { at: PasteTarget::Span { range }, .. } => {
+			return Some(range.start.line..=range.end.line);
+		},
 		Edit::Paste { at: PasteTarget::Gap { cursor }, .. } | Edit::Insert { cursor, .. } => {
 			match cursor {
-				Cursor::BeforeAnchor(anchor) | Cursor::AfterAnchor(anchor) => vec![*anchor],
-				Cursor::Bof | Cursor::Eof => Vec::new(),
+				Cursor::BeforeAnchor(anchor) | Cursor::AfterAnchor(anchor) => anchor,
+				Cursor::Bof | Cursor::Eof => return None,
 			}
 		},
-	}
+	};
+	Some(anchor.line..=anchor.line)
 }
 
 fn build_line_map(previous: &str, current: &str) -> HashMap<u32, u32> {
@@ -129,18 +128,13 @@ fn validate_context(
 	previous: &str,
 	current: &str,
 	line_map: &HashMap<u32, u32>,
-	edits: &[Edit],
+	anchors: &HashSet<u32>,
 ) -> bool {
 	let previous_lines: Vec<_> = previous.split('\n').collect();
 	let current_lines: Vec<_> = current.split('\n').collect();
-	let anchors: HashSet<_> = edits
-		.iter()
-		.flat_map(edit_anchors)
-		.map(|anchor| anchor.line)
-		.collect();
 	let previous_duplicates = duplicated_values(&previous_lines);
 	let current_duplicates = duplicated_values(&current_lines);
-	for (line, neighbors) in anchor_neighbors(&anchors, previous_lines.len()) {
+	for (line, neighbors) in anchor_neighbors(anchors, previous_lines.len()) {
 		let Some(&mapped) = line_map.get(&line) else {
 			return false;
 		};
@@ -197,9 +191,21 @@ fn map_line(line_map: &HashMap<u32, u32>, line: u32, offsets: &mut Vec<i64>) -> 
 	Some(mapped)
 }
 
-fn remap_edits(previous: &str, current: &str, edits: &[Edit]) -> Option<(Vec<Edit>, i64)> {
+fn remap_edits(
+	previous: &str,
+	current: &str,
+	path: &Path,
+	edits: &[Edit],
+) -> Option<(Vec<Edit>, i64)> {
 	let line_map = build_line_map(previous, current);
-	if !validate_context(previous, current, &line_map, edits) {
+	// CUTs also emit a delete per row. Check each distinct anchor once,
+	// including the interior of spans whose endpoints alone may carry no syntax.
+	let anchors = edits
+		.iter()
+		.filter_map(edit_anchor_lines)
+		.flatten()
+		.collect();
+	if !validate_context(previous, current, &line_map, &anchors) {
 		return None;
 	}
 	let mut offsets = Vec::new();
@@ -299,26 +305,12 @@ fn remap_edits(previous: &str, current: &str, edits: &[Edit]) -> Option<(Vec<Edi
 		remapped.push(mapped);
 	}
 	let (&first, rest) = offsets.split_first()?;
-	if rest.iter().any(|offset| *offset != first) {
+	if rest.iter().any(|offset| *offset != first)
+		|| !context_preserved(previous, current, path, &line_map, &anchors)
+	{
 		return None;
 	}
 	Some((remapped, first))
-}
-
-/// Identity of the constructs enclosing `line`: each node's kind paired with
-/// the trimmed text of the row it opens, innermost first.
-///
-/// Positions are useless here — the point is to tell "the list under key `a`"
-/// apart from an identically shaped list under key `b`, so the opening row's
-/// content carries the identity.
-fn enclosing_context(lines: &[&str], path: &str, line: u32) -> Vec<(String, String)> {
-	node_chain(lines, path, line)
-		.into_iter()
-		.filter_map(|span| {
-			let opener = lines.get((span.start_line - 1) as usize)?;
-			Some((span.kind, opener.trim().to_owned()))
-		})
-		.collect()
 }
 
 /// Whether every remapped anchor still sits in the construct it was authored
@@ -335,36 +327,31 @@ fn context_preserved(
 	previous: &str,
 	current: &str,
 	path: &Path,
-	authored: &[Edit],
-	remapped: &[Edit],
+	line_map: &HashMap<u32, u32>,
+	anchors: &HashSet<u32>,
 ) -> bool {
 	let Some(path) = path.to_str() else {
 		return true;
 	};
-	let previous_lines = previous.split('\n').collect::<Vec<_>>();
-	let current_lines = current.split('\n').collect::<Vec<_>>();
-	let mut checked = HashSet::new();
-	for (authored, remapped) in authored.iter().zip(remapped) {
-		// The offset is uniform across a remapped patch, so the endpoints of a
-		// span pin the interior: parsing every line of a wide CUT would not.
-		let authored = edit_anchors(authored);
-		let remapped = edit_anchors(remapped);
-		let edges = [(authored.first(), remapped.first()), (authored.last(), remapped.last())];
-		for (authored, remapped) in edges {
-			let (Some(authored), Some(remapped)) = (authored, remapped) else {
-				continue;
-			};
-			if !checked.insert((authored.line, remapped.line)) {
-				continue;
-			}
-			if enclosing_context(&previous_lines, path, authored.line)
-				!= enclosing_context(&current_lines, path, remapped.line)
-			{
-				return false;
-			}
-		}
+	if anchors.is_empty() {
+		return true;
 	}
-	true
+	let previous = BlockIndex::new(previous, path).ok().flatten();
+	let current = BlockIndex::new(current, path).ok().flatten();
+	if previous.is_none() && current.is_none() {
+		return true;
+	}
+	anchors.iter().all(|&line| {
+		let mapped = line_map[&line];
+		previous
+			.iter()
+			.flat_map(|index| index.enclosing_context(line))
+			.eq(
+				current
+					.iter()
+					.flat_map(|index| index.enclosing_context(mapped)),
+			)
+	})
 }
 
 /// Share of the current lines at its authored numbers a replacement body must
@@ -515,12 +502,11 @@ pub fn try_recover(
 	} else {
 		RECOVERY_SESSION_CHAIN_WARNING
 	};
-	let Some((edits, offset)) = remap_edits(&snapshot.text, args.current_text, args.edits) else {
+	let Some((edits, offset)) =
+		remap_edits(&snapshot.text, args.current_text, args.path, args.edits)
+	else {
 		return Ok(None);
 	};
-	if !context_preserved(&snapshot.text, args.current_text, args.path, args.edits, &edits) {
-		return Ok(None);
-	}
 	if offset != 0 && aimed_at_authored_lines(args.current_text, args.edits, offset) {
 		return Ok(None);
 	}

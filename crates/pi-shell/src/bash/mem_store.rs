@@ -23,7 +23,8 @@ use crate::bash::{
 	cow_map::CowMap,
 	image::Image,
 	store::{
-		Attrs, BlobSlot, Change, Elem, Key, KeyBuf, Record, StateStore, StoreError, Table, VarValue,
+		Attrs, BlobSlot, Change, Elem, Key, KeyBuf, MiscKey, Record, StateStore, StoreError, Table,
+		VarValue,
 	},
 };
 
@@ -77,6 +78,7 @@ impl PartialEq for MemStore {
 impl Eq for MemStore {}
 
 /// The shape error of `key`'s table.
+#[cold]
 const fn shape(key: Key<'_>) -> StoreError {
 	StoreError::Shape { table: key.table() }
 }
@@ -370,6 +372,19 @@ impl StateStore for MemStore {
 		match change {
 			Change::Put(key, record) => self.put(key, record)?,
 			Change::Del(key) => self.del(key),
+			Change::Shift(key, n) => {
+				let params = match key {
+					Key::Misc(MiscKey::Positional) => self.image.positional_mut(),
+					Key::Scope(depth) => match self.scopes.get_mut(depth as usize) {
+						Some((Record::Scope { positional, .. }, _)) => positional.as_mut(),
+						_ => None,
+					},
+					_ => None,
+				};
+				if !params.is_some_and(|p| p.shift(n)) {
+					return Err(shape(key));
+				}
+			},
 			Change::SetScalar(key, value) => match self.var_mut(key) {
 				Some(VarValue::Str(s)) => assign(s, value),
 				_ => return Err(shape(key)),

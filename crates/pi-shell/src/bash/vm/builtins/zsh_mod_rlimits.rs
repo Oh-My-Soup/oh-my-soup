@@ -213,7 +213,7 @@ impl State {
 					(self.host[i] != Ok(l)).then(|| encode(r.res, l))
 				})
 				.collect();
-			let rec = (!words.is_empty()).then_some(Record::Words(words));
+			let rec = (!words.is_empty()).then_some(Record::Words(words.into()));
 			ctx.store_record(KeyBuf::Misc(MiscKey::ZshRlimits), rec);
 		}
 	}

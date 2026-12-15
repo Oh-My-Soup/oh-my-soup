@@ -891,9 +891,28 @@ where
 	let mut out_w = 0usize;
 	let mut wrote = false;
 	let mut current_col = 0usize;
-	let mut i = 0usize;
+	for_each_payload_grapheme(data, tab_width, |units, width| {
+		if current_col >= start_col && (!strict || current_col + width <= end_col) {
+			if !wrote {
+				before_first_write(out);
+				wrote = true;
+			}
+			out.extend_from_slice(units);
+			out_w += width;
+		}
+		current_col += width;
+		current_col < end_col
+	});
+	(out_w, wrote)
+}
 
-	while i < data.len() && current_col < end_col {
+fn for_each_payload_grapheme(
+	data: &[u16],
+	tab_width: usize,
+	mut visit: impl FnMut(&[u16], usize) -> bool,
+) {
+	let mut i = 0usize;
+	while i < data.len() {
 		let start = i;
 		let mut is_ascii = data[i] <= 0x7f;
 		i += 1;
@@ -919,45 +938,15 @@ where
 		let seg = &data[start..i];
 
 		if is_ascii {
-			for &u in seg {
-				if current_col >= end_col {
-					break;
+			for unit in seg {
+				if !visit(std::slice::from_ref(unit), ascii_cell_width_u16(*unit, tab_width)) {
+					return;
 				}
-				let gw = ascii_cell_width_u16(u, tab_width);
-				let in_range = current_col >= start_col;
-				let fits = !strict || current_col + gw <= end_col;
-				if in_range && fits {
-					if !wrote {
-						before_first_write(out);
-						wrote = true;
-					}
-					out.push(u);
-					out_w += gw;
-				}
-				current_col += gw;
 			}
-		} else {
-			let _ = for_each_grapheme_u16_slow(seg, tab_width, |gu16, gw| {
-				if current_col >= end_col {
-					return false;
-				}
-				let in_range = current_col >= start_col;
-				let fits = !strict || current_col + gw <= end_col;
-				if in_range && fits {
-					if !wrote {
-						before_first_write(out);
-						wrote = true;
-					}
-					out.extend_from_slice(gu16);
-					out_w += gw;
-				}
-				current_col += gw;
-				current_col < end_col
-			});
+		} else if !for_each_grapheme_u16_slow(seg, tab_width, &mut visit) {
+			return;
 		}
 	}
-
-	(out_w, wrote)
 }
 
 fn flush_pending_ansi(
@@ -1790,6 +1779,296 @@ pub fn slice_with_width(
 	let (out, width) =
 		slice_with_width_impl(&line, start_col as usize, length as usize, strict, tab_width);
 	Ok(SliceResult { text: build_utf16_string(out), width: crate::utils::clamp_u32(width as u64) })
+}
+
+// Literal rows retain all whitespace. A strict slice stops before a straddling
+// grapheme; if nothing fit, the non-strict slice takes that grapheme intact.
+fn wrap_plain_literal(
+	line: &[u16],
+	width: usize,
+	tab_width: usize,
+	line_width: usize,
+	rows: &mut Vec<Utf16String>,
+) -> usize {
+	let mut start = 0;
+	let mut last_visible_end = 0;
+	let mut offset = 0;
+	let mut column = 0;
+	let mut used = 0;
+	let mut visit = |units: &[u16], cells: usize| {
+		if used != 0 && used + cells > width {
+			rows.push(build_utf16_string(line[start..offset].to_vec()));
+			column += used;
+			if column >= line_width {
+				return false;
+			}
+			used = 0;
+			// Zero-cell graphemes preceding the rejected one also belong
+			// to the next slice, which starts at that same column.
+			start = last_visible_end;
+		}
+		offset += units.len();
+		if cells != 0 {
+			last_visible_end = offset;
+			used += cells;
+		}
+		if used >= width {
+			rows.push(build_utf16_string(line[start..offset].to_vec()));
+			column += used;
+			used = 0;
+			start = offset;
+		}
+		column < line_width
+	};
+	if line.iter().all(|&u| u <= 0x7f) {
+		for unit in line {
+			if !visit(std::slice::from_ref(unit), ascii_cell_width_u16(*unit, tab_width)) {
+				break;
+			}
+		}
+	} else {
+		for_each_grapheme_u16_slow(line, tab_width, visit);
+	}
+	if column < line_width && used != 0 {
+		rows.push(build_utf16_string(line[start..].to_vec()));
+		column += used;
+	}
+	column
+}
+
+// ANSI slices can overlap: a partial OSC 66 span advances by the unscaled
+// payload width, not by the visual overlap. Index grapheme boundaries once
+// for such random access. Printable ASCII is already indexed by column.
+struct LiteralText<'a> {
+	text:   &'a [u16],
+	bounds: Vec<(usize, usize)>,
+}
+
+impl<'a> LiteralText<'a> {
+	fn new(text: &'a [u16], tab_width: usize, payload: bool) -> Self {
+		let mut bounds = Vec::new();
+		if !text.iter().all(|u| (0x20..=0x7e).contains(u)) {
+			let mut column = 0;
+			let mut offset = 0;
+			let mut record = |units: &[u16], cells| {
+				bounds.push((column, offset));
+				column += cells;
+				offset += units.len();
+				true
+			};
+			if payload {
+				for_each_payload_grapheme(text, tab_width, record);
+			} else if text.iter().all(|&u| u <= 0x7f) {
+				for unit in text {
+					record(std::slice::from_ref(unit), ascii_cell_width_u16(*unit, tab_width));
+				}
+			} else {
+				for_each_grapheme_u16_slow(text, tab_width, record);
+			}
+			bounds.push((column, offset));
+		}
+		Self { text, bounds }
+	}
+
+	#[inline]
+	fn width(&self) -> usize {
+		self.bounds.last().map_or(self.text.len(), |b| b.0)
+	}
+
+	fn slice(&self, start: usize, length: usize, strict: bool) -> (&'a [u16], usize) {
+		let end = start.saturating_add(length);
+		if self.bounds.is_empty() {
+			let part = &self.text[start.min(self.text.len())..end.min(self.text.len())];
+			return (part, part.len());
+		}
+		let first = self.bounds.partition_point(|&(col, _)| col < start);
+		let mut last = self
+			.bounds
+			.partition_point(|&(col, _)| col < end)
+			.min(self.bounds.len() - 1);
+		if strict && last > 0 && self.bounds[last].0 > end {
+			last -= 1;
+		}
+		if first >= last {
+			return (&[], 0);
+		}
+		let (left, from) = self.bounds[first];
+		let (right, to) = self.bounds[last];
+		(&self.text[from..to], right - left)
+	}
+}
+
+enum LiteralKind<'a> {
+	Plain(LiteralText<'a>),
+	Sized { payload: LiteralText<'a>, scale: usize },
+	Ansi,
+	BareEscape,
+}
+
+struct LiteralRun<'a> {
+	start: usize,
+	end:   usize,
+	raw:   &'a [u16],
+	kind:  LiteralKind<'a>,
+}
+
+fn literal_runs(line: &[u16], tab_width: usize) -> Vec<LiteralRun<'_>> {
+	let mut runs = Vec::new();
+	let mut column = 0usize;
+	let mut i = 0;
+	while i < line.len() {
+		let from = i;
+		let (kind, cells) = if line[i] != ESC {
+			while i < line.len() && line[i] != ESC {
+				i += 1;
+			}
+			let text = LiteralText::new(&line[from..i], tab_width, false);
+			let cells = text.width();
+			(LiteralKind::Plain(text), cells)
+		} else if let Some(len) = ansi_seq_len_u16(line, i) {
+			i += len;
+			if let Some(info) = osc66_info_u16(&line[from..i], tab_width) {
+				let payload = LiteralText::new(info.payload, tab_width, true);
+				(LiteralKind::Sized { payload, scale: info.scale }, info.width)
+			} else {
+				(LiteralKind::Ansi, 0)
+			}
+		} else {
+			i += 1;
+			(LiteralKind::BareEscape, 0)
+		};
+		let end = column.saturating_add(cells);
+		runs.push(LiteralRun { start: column, end, raw: &line[from..i], kind });
+		column = end;
+	}
+	runs
+}
+
+fn literal_slice(
+	runs: &[LiteralRun<'_>],
+	start: usize,
+	end: usize,
+	strict: bool,
+	mut pending: &[u16],
+	out: &mut Vec<u16>,
+) -> usize {
+	let mut used = 0;
+	for run in runs {
+		// sliceWithWidth consumes the entire plain segment even when it
+		// stops mid-segment, then copies immediately following ANSI codes.
+		if run.start >= end {
+			match run.kind {
+				LiteralKind::Ansi => out.extend_from_slice(run.raw),
+				LiteralKind::Sized { .. } => {},
+				_ => break,
+			}
+			continue;
+		}
+		let offset = start.saturating_sub(run.start);
+		let (part, cells) = match &run.kind {
+			LiteralKind::Ansi | LiteralKind::BareEscape => {
+				out.extend_from_slice(run.raw);
+				continue;
+			},
+			LiteralKind::Plain(text) => text.slice(offset, end - run.start - offset, strict),
+			LiteralKind::Sized { .. } if offset == 0 && run.end <= end => {
+				(run.raw, run.end - run.start)
+			},
+			LiteralKind::Sized { payload, scale } => {
+				let overlap = run.end.min(end) - run.start - offset;
+				let (from, len) = osc66_payload_range(offset, overlap, *scale, strict);
+				payload.slice(from, len, strict)
+			},
+		};
+		if !part.is_empty() {
+			out.extend_from_slice(pending);
+			pending = &[];
+			out.extend_from_slice(part);
+			used += cells;
+		}
+	}
+	used
+}
+
+/// Hard-wrap a literal terminal line, using the caller's terminal width
+/// measurement as the stopping column.
+#[napi]
+pub fn wrap_literal_line(
+	line: JsString,
+	width: u32,
+	tab_width: u32,
+	line_width: u32,
+) -> Result<Vec<Utf16String>> {
+	if line_width == 0 {
+		return Ok(vec![build_utf16_string(Vec::new())]);
+	}
+	let line = js::utf16(line)?;
+	let tab_width = clamp_tab_width_for_ops(tab_width);
+	let width = width as usize;
+	let line_width = line_width as usize;
+	let mut rows = Vec::new();
+	// An explicit OSC 66 width can describe billions of empty columns in a
+	// few bytes. Refuse a result whose row handles alone exceed 32-bit size.
+	let max_rows = u32::MAX as usize / std::mem::size_of::<Utf16String>();
+	let mut column;
+	if width == 0 {
+		let count = line_width.min(visible_width_u16(&line, tab_width).saturating_add(line.len()));
+		if count > max_rows {
+			return Err(Error::from_reason("Literal row array too large"));
+		}
+		return Ok((0..count).map(|_| build_utf16_string(Vec::new())).collect());
+	} else if !line.contains(&ESC) {
+		column = wrap_plain_literal(&line, width, tab_width, line_width, &mut rows);
+	} else {
+		let runs = literal_runs(&line, tab_width);
+		for run in &runs {
+			if let LiteralKind::Sized { ref payload, scale } = run.kind {
+				let payload_end = run
+					.start
+					.saturating_add(payload.width().saturating_mul(scale));
+				if run.end.min(line_width).saturating_sub(payload_end) > max_rows
+					&& run.end - run.start > width
+				{
+					return Err(Error::from_reason("Literal row array too large"));
+				}
+			}
+		}
+		column = 0;
+		let mut pending = Vec::new();
+		let mut remaining = runs.as_slice();
+		while column < line_width {
+			while let Some((run, tail)) = remaining.split_first() {
+				if run.start >= column
+					|| run.end > column
+					|| (run.end == column && matches!(run.kind, LiteralKind::Plain(_)))
+				{
+					break;
+				}
+				if matches!(run.kind, LiteralKind::Ansi) {
+					pending.extend_from_slice(run.raw);
+				}
+				remaining = tail;
+			}
+			if remaining.is_empty() {
+				break;
+			}
+			let mut out = Vec::new();
+			let end = column.saturating_add(width);
+			let mut used = literal_slice(remaining, column, end, true, &pending, &mut out);
+			if used == 0 {
+				out.clear();
+				used = literal_slice(remaining, column, end, false, &pending, &mut out);
+			}
+			rows.push(build_utf16_string(out));
+			column += used.max(1);
+		}
+	}
+	// Bun may measure more cells than the native grapheme iterator. Each
+	// exhausted slice in that tail advances one column.
+	for _ in 0..line_width.saturating_sub(column).min(line.len()) {
+		rows.push(build_utf16_string(Vec::new()));
+	}
+	Ok(rows)
 }
 
 // ============================================================================

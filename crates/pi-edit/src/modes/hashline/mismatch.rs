@@ -72,6 +72,7 @@ pub fn validate_line_ref(line: u32, file_lines: &[String]) -> Result<(), EditErr
 }
 
 /// Format the complete model-facing snapshot mismatch diagnostic.
+#[cold]
 pub fn format_mismatch_message(details: &MismatchDetails) -> String {
 	let path = details
 		.path

@@ -60,6 +60,7 @@ pub fn store_conformance<S: StateStore>(
 	append_changes_keep_attributes_and_order(&mut make());
 	del_elem_removes_one_element(&mut make());
 	insert_elem_places_a_new_key(&mut make());
+	shift_keeps_only_the_live_parameters(&mut make());
 	fine_grained_changes_reject_the_wrong_shape(&mut make());
 	deleting_a_scope_drops_its_locals(&mut make());
 	scan_visits_each_table_alone(&mut make());
@@ -311,12 +312,12 @@ fn samples() -> Vec<(KeyBuf, Record)> {
 		(KeyBuf::CmdHash(bytes(b"ls")), Record::CmdHash { path: bytes(b"/bin/ls"), hits: 3 }),
 		(
 			KeyBuf::Misc(MiscKey::Positional),
-			Record::Words(vec![bytes(b""), bytes(b"x y"), bytes(b"\xff")]),
+			Record::Words(vec![bytes(b""), bytes(b"x y"), bytes(b"\xff")].into()),
 		),
 		(KeyBuf::Misc(MiscKey::Cwd), Record::Misc(bytes(b"/t\xffmp"))),
 		(KeyBuf::Scope(0), Record::Scope {
 			func:       Some(bytes(b"f\xff")),
-			positional: Some(vec![bytes(b"a"), bytes(b"")]),
+			positional: Some(vec![bytes(b"a"), bytes(b"")].into()),
 			zsh:        Some(Box::new(zsh_scope_sample())),
 		}),
 		(KeyBuf::Scope(1), Record::Scope { func: None, positional: None, zsh: None }),
@@ -325,17 +326,17 @@ fn samples() -> Vec<(KeyBuf, Record)> {
 		// string and shares a repeated one).
 		(KeyBuf::Scope(2), Record::Scope {
 			func:       Some(bytes(b"one")),
-			positional: Some(vec![bytes(b"\xffonly")]),
+			positional: Some(vec![bytes(b"\xffonly")].into()),
 			zsh:        None,
 		}),
 		(KeyBuf::Scope(3), Record::Scope {
 			func:       Some(bytes(b"again")),
-			positional: Some(vec![bytes(b"\xffonly")]),
+			positional: Some(vec![bytes(b"\xffonly")].into()),
 			zsh:        Some(Box::new(zsh_scope_sample())),
 		}),
 		(KeyBuf::Scope(4), Record::Scope {
 			func:       Some(bytes(b"none")),
-			positional: Some(vec![]),
+			positional: Some(Default::default()),
 			zsh:        None,
 		}),
 		(KeyBuf::Local { depth: 0, name: bytes(b"y") }, str_var(b"1", Attrs::NONE)),
@@ -587,6 +588,32 @@ fn insert_elem_places_a_new_key(store: &mut dyn StateStore) {
 	);
 }
 
+/// An empty list still belongs to its scope. Reject overflow without
+/// losing any words, including empty and non-UTF-8 ones.
+fn shift_keeps_only_the_live_parameters(store: &mut dyn StateStore) {
+	let global = Key::Misc(MiscKey::Positional);
+	let scope = Key::Scope(0);
+	let call = |args: Vec<BString>| Record::Scope {
+		func:       Some(bytes(b"f")),
+		positional: Some(args.into()),
+		zsh:        Some(Box::new(zsh_scope_sample())),
+	};
+	apply(store, Change::Put(global, Record::Words(vec![bytes(b"a"), bytes(b"\xff")].into())));
+	apply(store, Change::Put(scope, call(vec![bytes(b"b"), bytes(b"c"), bytes(b"")])));
+	apply(store, Change::Shift(global, 1));
+	apply(store, Change::Shift(scope, 2));
+	for key in [global, scope] {
+		apply(store, Change::Shift(key, 0));
+		assert!(
+			matches!(store.apply(Change::Shift(key, 2)), Err(StoreError::Shape { table }) if table == key.table())
+		);
+	}
+	assert_eq!(read(store, global), Some(Record::Words(vec![bytes(b"\xff")].into())));
+	assert_eq!(read(store, scope), Some(call(vec![bytes(b"")])));
+	apply(store, Change::Shift(scope, 1));
+	assert_eq!(read(store, scope), Some(call(vec![])));
+}
+
 /// Set, append and delete deltas on an absent record, a non-variable, a
 /// value of the other kind or an element of the other kind fail with
 /// [`StoreError::Shape`] of the key's table and change nothing.
@@ -602,6 +629,9 @@ fn fine_grained_changes_reject_the_wrong_shape(store: &mut dyn StateStore) {
 	let value = BStr::new("v");
 	let assoc_key = Elem::Key(BStr::new("k"));
 	let cases = [
+		Change::Shift(Key::Misc(MiscKey::Positional), 1),
+		Change::Shift(Key::Scope(0), 1),
+		Change::Shift(var(b"s"), 1),
 		Change::SetScalar(var(b"absent"), value),
 		Change::SetScalar(var(b"a"), value),
 		Change::SetScalar(var(b"m"), value),
@@ -630,6 +660,7 @@ fn fine_grained_changes_reject_the_wrong_shape(store: &mut dyn StateStore) {
 		let table = match change {
 			Change::Put(key, _)
 			| Change::Del(key)
+			| Change::Shift(key, _)
 			| Change::SetScalar(key, _)
 			| Change::AppendScalar(key, _)
 			| Change::SetElem(key, ..)

@@ -17,14 +17,14 @@ use crate::bash::{
 /// A list-valued misc record (`Record::Words`).
 fn words(store: &mut dyn StateStore, vp: &Vproc, key: MiscKey) -> Result<Vec<BString>, StoreError> {
 	Ok(match state::record(store, vp, Key::Misc(key))? {
-		Some(Record::Words(w)) => w.clone(),
+		Some(Record::Words(w)) => w.to_vec(),
 		_ => Vec::new(),
 	})
 }
 
 /// Store a list-valued misc record (removed when empty).
 fn store_words(ctx: &mut Ctx<'_, '_>, key: MiscKey, list: Vec<BString>) {
-	let rec = (!list.is_empty()).then_some(Record::Words(list));
+	let rec = (!list.is_empty()).then_some(Record::Words(list.into()));
 	ctx.store_record(KeyBuf::Misc(key), rec);
 }
 

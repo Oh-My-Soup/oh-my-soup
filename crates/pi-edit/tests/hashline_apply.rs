@@ -1263,6 +1263,44 @@ fn recovery_refuses_a_remap_into_a_sibling_construct() {
 }
 
 #[test]
+fn recovery_checks_the_interior_of_shifted_cut_and_paste_spans() {
+	// Both endpoints are blank; only the interior rows identify the list.
+	// CUT also emits deletes for those rows, but a span paste does not.
+	let store = EditStore::new();
+	let path = Path::new("/tmp/recovery-span.py");
+	let previous = "a = [\n    0,\n\n    1,\n    2,\n\n    3,\n]\n";
+	let tag = store.record(path, previous, None);
+	let shifted = format!("# shifted\n{previous}");
+	let other = shifted.replace("a = [", "b = [");
+	let range = ParsedRange { start: Anchor { line: 3 }, end: Anchor { line: 6 } };
+	let mut cut = vec![Edit::Cut { range, register: None, line_num: 1, index: 0 }];
+	cut.extend((range.start.line..=range.end.line).map(|line| delete(line, 1)));
+	let paste = [Edit::Paste {
+		at:          PasteTarget::Span { range },
+		register:    None,
+		line_num:    1,
+		index:       0,
+		block_start: None,
+	}];
+	for edits in [cut.as_slice(), paste.as_slice()] {
+		let recover = |current_text: &str| {
+			let mut clipboard =
+				Clipboard { lines: Some(vec!["    9,".into()]), ..Clipboard::default() };
+			try_recover(&store, RecoveryArgs {
+				path,
+				current_text,
+				file_hash: &tag,
+				edits,
+				clipboard: Some(&mut clipboard),
+			})
+			.unwrap()
+		};
+		assert!(recover(&shifted).is_some());
+		assert!(recover(&other).is_none());
+	}
+}
+
+#[test]
 fn recovery_remaps_a_shift_inside_the_same_construct() {
 	let store = EditStore::new();
 	let path = Path::new("/tmp/recovery-same-construct.py");

@@ -2854,6 +2854,20 @@ impl<'a> BlockIndex<'a> {
 		self.node(line).map(range_of)
 	}
 
+	/// Named constructs enclosing 1-indexed `line`, innermost first as in
+	/// [`node_chain_at`]. Pair the kind with its trimmed opening row so callers
+	/// can compare shifted constructs without allocating spans or copying text.
+	pub fn enclosing_context(&self, line: u32) -> impl Iterator<Item = (&str, &str)> + '_ {
+		let chain = (line as usize).checked_sub(1).and_then(|row| {
+			let col = content_column(self.row_text(row)?)?;
+			named_chain_at(self.tree.root_node(), row, col)
+		});
+		chain.into_iter().flatten().filter_map(move |node| {
+			let opener = self.row_text(node.start_position().row)?;
+			Some((node.kind(), opener.trim()))
+		})
+	}
+
 	/// Whether this byte begins a real grammar separator, not literal data
 	/// or comment text.
 	pub fn separator_at(&self, row: usize, column: usize) -> bool {
@@ -10146,6 +10160,22 @@ pub fn warm_parse(code: &str, lang: Option<&str>, path: Option<&str>) -> Result<
 	Ok(())
 }
 
+fn named_chain_at(
+	root: Node<'_>,
+	row: usize,
+	col: usize,
+) -> Option<impl Iterator<Item = Node<'_>>> {
+	// A one-column range avoids zero-width nodes, as in `block_range_at`.
+	let leaf =
+		root.named_descendant_for_point_range(Point::new(row, col), Point::new(row, col + 1))?;
+	let root_id = root.id();
+	Some(
+		std::iter::successors(Some(leaf), |node| node.parent())
+			.take_while(move |node| node.id() != root_id)
+			.filter(|node| node.is_named() && !node.is_error() && !node.is_missing()),
+	)
+}
+
 /// Named-node chain containing `options.line`, innermost-first, excluding the
 /// whole-file root.
 ///
@@ -10176,30 +10206,15 @@ pub fn node_chain_at(options: BlockRangeOptions) -> Result<Option<Vec<NodeSpan>>
 	let Some(tree) = parse_cached(&code, language, path.as_deref())? else {
 		return Ok(None);
 	};
-	let root = tree.root_node();
-	// One-column-wide range for the same zero-width-node reason as
-	// `block_range_at` above.
-	let point = Point::new(row, col);
-	let point_end = Point::new(row, col + 1);
-	let Some(leaf) = root.named_descendant_for_point_range(point, point_end) else {
-		return Ok(None);
-	};
-	let mut chain = Vec::new();
-	let mut node = Some(leaf);
-	while let Some(current) = node {
-		if current.id() == root.id() {
-			break;
-		}
-		if current.is_named() && !current.is_error() && !current.is_missing() {
-			chain.push(NodeSpan {
-				start_line: node_start_line(current),
-				end_line:   node_content_end_line(current),
-				kind:       current.kind().to_string(),
-			});
-		}
-		node = current.parent();
-	}
-	Ok(Some(chain))
+	Ok(named_chain_at(tree.root_node(), row, col).map(|chain| {
+		chain
+			.map(|node| NodeSpan {
+				start_line: node_start_line(node),
+				end_line:   node_content_end_line(node),
+				kind:       node.kind().to_string(),
+			})
+			.collect()
+	}))
 }
 
 #[cfg(test)]

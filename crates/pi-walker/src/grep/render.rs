@@ -8,14 +8,20 @@ use grep_matcher::Matcher;
 
 /// `bytes` as text without trailing Unicode whitespace, invalid UTF-8
 /// replaced per maximal subpart. Borrowed when `bytes` is valid UTF-8.
+#[inline]
 pub fn trimmed(bytes: &[u8]) -> Cow<'_, str> {
 	if let Ok(text) = std::str::from_utf8(bytes) {
 		Cow::Borrowed(text.trim_end())
 	} else {
-		let mut text = String::from_utf8_lossy(bytes).into_owned();
-		text.truncate(text.trim_end().len());
-		Cow::Owned(text)
+		Cow::Owned(trimmed_lossy(bytes))
 	}
+}
+
+#[cold]
+fn trimmed_lossy(bytes: &[u8]) -> String {
+	let mut text = String::from_utf8_lossy(bytes).into_owned();
+	text.truncate(text.trim_end().len());
+	text
 }
 
 /// A context line: longer than `max` bytes, it is cut to `max - 3` bytes at

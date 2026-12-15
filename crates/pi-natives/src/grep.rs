@@ -7,7 +7,7 @@
 //! `pi_walker::grep` owns compilation, scanning, walking, and result selection;
 //! this module decodes options and converts results.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use grep_matcher::Matcher;
 use napi::{
@@ -71,6 +71,16 @@ pub struct SearchOptions {
 	pub mode:           Option<GrepOutputMode>,
 }
 
+/// One inclusive, 1-based range of match starting lines for a file.
+#[napi(object, object_to_js = false)]
+pub struct GrepLineRange {
+	/// Absolute host path or `scheme://` URL, as searched.
+	pub path:       String,
+	pub start_line: f64,
+	/// Omit to search through the end of the file.
+	pub end_line:   Option<f64>,
+}
+
 /// Options for searching files on disk.
 #[napi(object, object_to_js = false)]
 pub struct GrepOptions<'env> {
@@ -78,6 +88,9 @@ pub struct GrepOptions<'env> {
 	pub pattern:            String,
 	/// Directory or file to search: a host path or an absolute `scheme://` URL.
 	pub path:               String,
+	/// Restrict matches and context before applying limits. Ranges for the
+	/// same file form a union; files not listed are unrestricted.
+	pub line_ranges:        Option<Vec<GrepLineRange>>,
 	/// Glob filter for file paths (e.g., "*.ts"); a matched directory selects
 	/// every file under it.
 	pub glob:               Option<String>,
@@ -319,6 +332,7 @@ fn search_sync(content: &[u8], options: SearchOptions) -> SearchResult {
 struct GrepRequest {
 	pattern:            String,
 	path:               String,
+	line_ranges:        Vec<GrepLineRange>,
 	ignore_case:        bool,
 	multiline:          bool,
 	glob:               Option<String>,
@@ -362,14 +376,51 @@ async fn forward_matches(
 	Ok(())
 }
 
+fn absolute(path: &str) -> Result<PathBuf> {
+	pi_walker::fs::absolute(Path::new(path))
+		.map_err(|err| Error::from_reason(format!("Failed to resolve cwd: {err}")))
+}
+
+fn add_line_ranges(
+	opts: &mut pi_walker::grep::GrepOptions,
+	ranges: Vec<GrepLineRange>,
+) -> Result<()> {
+	for range in ranges {
+		// Decode JS numbers as doubles, not N-API uint32s: large selectors
+		// must saturate beyond EOF rather than wrap back to an earlier line.
+		let start = range.start_line as u64;
+		let end = range.end_line.map_or(u64::MAX, |line| line as u64);
+		if start == 0 || end < start {
+			return Err(Error::from_reason("Invalid 1-based grep line range"));
+		}
+		opts
+			.line_ranges
+			.entry(absolute(&range.path)?)
+			.or_default()
+			.push(start..=end);
+	}
+	for spans in opts.line_ranges.values_mut() {
+		spans.sort_unstable_by_key(|span| *span.start());
+		spans.dedup_by(|next, prev| {
+			if *next.start() > prev.end().saturating_add(1) {
+				return false;
+			}
+			if next.end() > prev.end() {
+				*prev = *prev.start()..=*next.end();
+			}
+			true
+		});
+	}
+	Ok(())
+}
+
 async fn grep_async(
 	filesystem: Fs,
 	request: GrepRequest,
 	stream: Option<GrepStreamCallback>,
 	on_match: Option<ThreadsafeFunction<GrepMatch>>,
 ) -> Result<GrepResult> {
-	let root = pi_walker::fs::absolute(Path::new(&request.path))
-		.map_err(|err| Error::from_reason(format!("Failed to resolve cwd: {err}")))?;
+	let root = absolute(&request.path)?;
 	let fs = pi_walker::Fs::new(&filesystem, &root);
 	let (sink, batches) = match stream {
 		Some(callback) => {
@@ -378,7 +429,7 @@ async fn grep_async(
 		},
 		None => (None, None),
 	};
-	let opts = pi_walker::grep::GrepOptions {
+	let mut opts = pi_walker::grep::GrepOptions {
 		glob: request.glob,
 		recursive: request.recursive,
 		exclude: request.exclude,
@@ -403,6 +454,9 @@ async fn grep_async(
 		)
 		.map_err(Error::from_reason)?
 	};
+	if !request.line_ranges.is_empty() {
+		add_line_ranges(&mut opts, request.line_ranges)?;
+	}
 	let search = pi_walker::grep::grep(&fs, &root, opts);
 	let result = match batches {
 		Some((callback, receiver)) => {
@@ -530,6 +584,7 @@ pub fn grep<'env>(
 	let GrepOptions {
 		pattern,
 		path,
+		line_ranges,
 		glob,
 		exclude,
 		recursive,
@@ -561,6 +616,7 @@ pub fn grep<'env>(
 	let request = GrepRequest {
 		pattern,
 		path,
+		line_ranges: line_ranges.unwrap_or_default(),
 		ignore_case: ignore_case.unwrap_or(false),
 		multiline: multiline.unwrap_or(false),
 		glob: glob

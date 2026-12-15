@@ -95,6 +95,35 @@ describe("grep file pagination", () => {
 		expect(ranged).not.toContain("More than");
 	});
 
+	it("counts only in-range matches toward the cap on a late open-ended selection", async () => {
+		const prefix = "needle excluded\n".repeat(2100);
+		const hits = Array.from({ length: SINGLE_FILE_MATCHES + 1 }, (_, i) => `needle kept-${i}`).join("\n");
+		await Bun.write(path.join(cwd, "late.txt"), prefix + hits);
+		const tool = newTool({ context: 1 });
+		const result = await tool.execute("open", { pattern: "needle", path: "late.txt:2101-" });
+		expect(result.details?.matchCount).toBe(SINGLE_FILE_MATCHES);
+		expect(result.details?.perFileLimitReached).toBe(SINGLE_FILE_MATCHES);
+		expect(textOf(result)).toContain(`needle kept-${SINGLE_FILE_MATCHES - 1}`);
+		expect(textOf(result)).not.toContain("excluded");
+
+		const bounded = await tool.execute("bounded", {
+			pattern: "needle",
+			path: `late.txt:2101+${SINGLE_FILE_MATCHES}`,
+		});
+		expect(bounded.details?.matchCount).toBe(SINGLE_FILE_MATCHES);
+		expect(bounded.details?.truncated).toBe(false);
+		expect(textOf(bounded)).not.toContain(`needle kept-${SINGLE_FILE_MATCHES}`);
+	});
+
+	it("does not wrap selectors above the native uint32 boundary", async () => {
+		await Bun.write(path.join(cwd, "large-line.txt"), "needle first\nneedle second\n");
+		const tool = newTool();
+		const past = await tool.execute("large-start", { pattern: "needle", path: "large-line.txt:4294967297-" });
+		expect(past.details?.matchCount).toBe(0);
+		const all = await tool.execute("large-end", { pattern: "needle", path: "large-line.txt:1-4294967297" });
+		expect(all.details?.matchCount).toBe(2);
+	});
+
 	// Each match is preceded by two wide filler lines shown as context, so a capped page overflows the byte cap and a
 	// file's section ends on its last match line.
 	const wideMatches = (prefix: string, count: number, filler: string) =>

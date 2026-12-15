@@ -616,9 +616,9 @@ pub(super) fn trap(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	let hard_ignored = match ctx.vp.image {
 		Some(_) => match ctx.record(Key::Misc(MiscKey::HardIgnored))? {
 			Some(Record::Words(names)) => names,
-			_ => Vec::new(),
+			_ => Default::default(),
 		},
-		None => Vec::new(),
+		None => Default::default(),
 	};
 	// bash `free_trap_strings`: a subshell that changes a trap stops
 	// listing the caught-signal traps it inherited.
@@ -725,7 +725,7 @@ pub fn hard_ignore(
 			store,
 			child,
 			KeyBuf::Misc(MiscKey::HardIgnored),
-			Some(Record::Words(names)),
+			Some(Record::Words(names.into())),
 		);
 	}
 	Ok(())

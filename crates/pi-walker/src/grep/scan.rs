@@ -9,7 +9,7 @@
 //! confirming a match that crosses a line end against its first line alone.
 //! Multiline mode merges matches on the same or adjacent lines into one block.
 
-use std::io;
+use std::{io, ops::RangeInclusive};
 
 use grep_matcher::{LineMatchKind, Matcher};
 use grep_searcher::{
@@ -32,12 +32,14 @@ pub const STREAM_LINE_LIMIT: usize = 64 * 1024 * 1024;
 
 /// What one scan reports.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ScanParams {
+pub struct ScanParams<'a> {
 	/// Search NUL-containing buffered input as text instead of skipping it as
 	/// binary.
 	pub text:        bool,
 	/// Render [`Match`] entries (line numbers, text, context).
 	pub content:     bool,
+	/// Allowed starting and context lines, in ascending disjoint ranges.
+	pub ranges:      Option<&'a [RangeInclusive<u64>]>,
 	/// Context lines before each match (content only).
 	pub before:      usize,
 	/// Context lines after each match (content only).
@@ -52,6 +54,16 @@ pub struct ScanParams {
 	/// Once capped, look for one more match and count it (pi's collector
 	/// stops at the match after the cap); otherwise stop at the cap.
 	pub probe:       bool,
+}
+
+impl ScanParams<'_> {
+	#[inline]
+	fn includes(&self, line: u64) -> bool {
+		self.ranges.is_none_or(|ranges| {
+			let i = ranges.partition_point(|r| *r.end() < line);
+			ranges.get(i).is_some_and(|r| *r.start() <= line)
+		})
+	}
 }
 
 /// Outcome of one scan.
@@ -239,7 +251,7 @@ impl Scanner {
 		multiline: bool,
 		spans_lines: bool,
 		buf: &[u8],
-		p: &ScanParams,
+		p: &ScanParams<'_>,
 		out: &mut Vec<Match>,
 	) -> Result<ScanOutcome, M::Error> {
 		let mut res = ScanOutcome::default();
@@ -286,7 +298,9 @@ impl Scanner {
 					if nul(pending.pos, e) {
 						return false;
 					}
-					if let Some(owner) = pending.owner {
+					if let Some(owner) = pending.owner
+						&& p.includes(pending.line)
+					{
 						let text = truncate_line(trimmed(&buf[pending.pos..e]), p.max_columns);
 						out[owner]
 							.after
@@ -301,6 +315,12 @@ impl Scanner {
 			};
 
 		while let Some((bs, be)) = blocks.next()? {
+			// Keep the original blocks and context boundaries (including NUL
+			// detection), but only count or render eligible starts.
+			if p.content {
+				cur_line += newlines(&buf[cur..bs]);
+			}
+			let selected = p.includes(cur_line);
 			// Up to `before` unreported line starts preceding `bs`, nearest
 			// first.
 			self.starts.clear();
@@ -309,13 +329,15 @@ impl Scanner {
 					res.binary_match = true;
 					return Ok(res);
 				}
-				let mut pos = bs;
-				while self.starts.len() < before && pos > floor {
-					pos = line_start(buf, pos - 1);
-					self.starts.push(pos);
+				if selected || (!p.text && bs > BINARY_WINDOW) {
+					let mut pos = bs;
+					while self.starts.len() < before && pos > floor {
+						pos = line_start(buf, pos - 1);
+						self.starts.push(pos);
+					}
 				}
 			}
-			if res.limit_reached {
+			if selected && res.limit_reached {
 				// The probe: grep-searcher reports a match's context before
 				// the match, so a NUL in either keeps it from counting.
 				if self.starts.iter().any(|&s| nul(s, line_end(buf, s))) || nul(bs, be) {
@@ -345,8 +367,6 @@ impl Scanner {
 				continue;
 			}
 
-			cur_line += newlines(&buf[cur..bs]);
-			cur = bs;
 			let n = self.starts.len() as u64;
 			let mut context = Vec::new();
 			for (i, &s) in self.starts.iter().rev().enumerate() {
@@ -355,19 +375,26 @@ impl Scanner {
 					res.binary_match = true;
 					return Ok(res);
 				}
-				if skipped >= p.offset {
+				let line = cur_line - n + i as u64;
+				if selected && skipped >= p.offset && p.includes(line) {
 					let text = truncate_line(trimmed(&buf[s..e]), p.max_columns);
-					context.push(ContextLine { line: cur_line - n + i as u64, text });
+					context.push(ContextLine { line, text });
 				}
 			}
 			if nul(bs, be) {
 				res.binary_match = true;
 				return Ok(res);
 			}
-			res.count += 1;
 			let after_line = cur_line + 1 + if multi { newlines(&buf[bs..be]) } else { 0 };
 			pending = After { pos: be + 1, line: after_line, left: after, owner: None };
 			floor = be + 1;
+			cur = floor;
+			let line = cur_line;
+			cur_line = after_line;
+			if !selected {
+				continue;
+			}
+			res.count += 1;
 			if skipped < p.offset {
 				skipped += 1;
 				continue;
@@ -378,10 +405,10 @@ impl Scanner {
 			pending.owner = Some(out.len());
 			out.push(Match {
 				path: String::new(),
-				line: cur_line,
+				line,
 				text,
 				before: context,
-				after: if after > 0 {
+				after: if after > 0 && p.ranges.is_none() {
 					Vec::with_capacity(after)
 				} else {
 					Vec::new()
@@ -409,18 +436,26 @@ impl Scanner {
 /// pi's `MatchCollector` over grep-searcher: the streamed search of a file
 /// root too large to hold in memory.
 struct StreamCollector<'a, M> {
-	matcher: &'a M,
-	params:  &'a ScanParams,
-	out:     &'a mut Vec<Match>,
-	res:     ScanOutcome,
-	skipped: u64,
-	before:  Vec<ContextLine>,
+	matcher:    &'a M,
+	params:     &'a ScanParams<'a>,
+	out:        &'a mut Vec<Match>,
+	res:        ScanOutcome,
+	skipped:    u64,
+	before:     Vec<ContextLine>,
+	/// Only attach after-context when the preceding match was collected.
+	keep_after: bool,
 }
 
 impl<M: Matcher> Sink for StreamCollector<'_, M> {
 	type Error = io::Error;
 
 	fn matched(&mut self, _: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
+		let line = mat.line_number().unwrap_or(0);
+		if !self.params.includes(line) {
+			self.before.clear();
+			self.keep_after = false;
+			return Ok(true);
+		}
 		self.res.count += 1;
 		if self.res.limit_reached {
 			return Ok(false);
@@ -431,6 +466,7 @@ impl<M: Matcher> Sink for StreamCollector<'_, M> {
 			return Ok(true);
 		}
 		if self.params.content {
+			self.keep_after = true;
 			let range = mat.bytes_range_in_buffer();
 			let (text, truncated, column) = matched_text(
 				self.matcher,
@@ -441,7 +477,7 @@ impl<M: Matcher> Sink for StreamCollector<'_, M> {
 			);
 			self.out.push(Match {
 				path: String::new(),
-				line: mat.line_number().unwrap_or(0),
+				line,
 				text,
 				before: std::mem::take(&mut self.before),
 				after: Vec::new(),
@@ -461,11 +497,17 @@ impl<M: Matcher> Sink for StreamCollector<'_, M> {
 	}
 
 	fn context(&mut self, _: &Searcher, ctx: &SinkContext<'_>) -> Result<bool, io::Error> {
-		if !self.params.content {
+		let number = ctx.line_number().unwrap_or(0);
+		if !self.params.content
+			|| !self.params.includes(number)
+			|| (matches!(ctx.kind(), SinkContextKind::Before)
+				&& (self.skipped < self.params.offset || self.res.limit_reached))
+			|| (matches!(ctx.kind(), SinkContextKind::After) && !self.keep_after)
+		{
 			return Ok(true);
 		}
 		let line = ContextLine {
-			line: ctx.line_number().unwrap_or(0),
+			line: number,
 			text: truncate_line(trimmed(ctx.bytes()), self.params.max_columns),
 		};
 		match ctx.kind() {
@@ -488,7 +530,7 @@ impl<M: Matcher> Sink for StreamCollector<'_, M> {
 pub fn scan_reader<M: Matcher>(
 	matcher: &M,
 	reader: impl io::Read,
-	p: &ScanParams,
+	p: &ScanParams<'_>,
 	out: &mut Vec<Match>,
 ) -> io::Result<ScanOutcome> {
 	let (before, after) = if p.content {
@@ -510,6 +552,7 @@ pub fn scan_reader<M: Matcher>(
 		res: ScanOutcome::default(),
 		skipped: 0,
 		before: Vec::new(),
+		keep_after: false,
 	};
 	searcher.search_reader(matcher, reader, &mut sink)?;
 	Ok(sink.res)

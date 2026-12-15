@@ -57,6 +57,52 @@ without applying alpha twice. Fully transparent pixels remain transparent;
 unscaled images retain their existing blending path. Re-encode when the terminal
 background RGB changes.
 
+### Search and reflow
+
+In content mode, `grep` accepts `lineRanges: [{ path, startLine, endLine }]`.
+Use absolute paths or the searched `scheme://` URLs. Bounds are inclusive and
+one-based; omit `endLine` for EOF. Ranges for a file form a union. Other files
+are unrestricted. Only eligible matches count toward limits. Context lines
+are clipped, but a multiline match is selected by its start and kept intact.
+
+`astMatchGroups({ source, lang, groups })` returns one boolean per group of
+alternative patterns, in order. Use `astMatch` instead for exact counts,
+locations or diagnostics.
+
+For hard wrapping, `wrapLiteralLine(line, width, tabWidth, lineWidth)` takes
+the terminal's measured total `lineWidth` in cells. The TUI wrapper supplies
+both width settings and retains whitespace and oversized graphemes.
+
+### Hybrid line diffs
+
+`await diffBatch([{ oldText, newText }, ...])` returns `{ runs, similarity,
+usedVulkan }` per pair, in input order. Runs use `diffLines` semantics. Pass
+`true` as the second argument to compute only similarity and return empty
+runs. Similarity counts each exact line up to its lower frequency on the two
+sides, including line endings. Twice that shared UTF-16 length divided by the
+combined length gives a score from 0 to 1 (two empty inputs score 1). Moving
+lines can change the diff without changing this score. It is not a Git rename
+score.
+
+On Windows and Linux, `PI_DIFF_DEVICE=auto` (default) keeps ordinary edits
+on CPU. The first eligible request starts Vulkan initialization in the
+background and uses CPU. Warm requests can batch line hashes, exact matching
+and overlap counting on the GPU. Rust verifies the matches and computes
+ordered runs on CPU. Missing hardware, oversized inputs, a busy auto queue,
+or a failed dispatch fall back to CPU.
+
+Set `PI_DIFF_DEVICE=cpu` to disable GPU use, or `vulkan` to request synchronous
+initialization and bypass the automatic size thresholds. Check `usedVulkan`
+to see which pairs ran there. Set the variable before starting the process.
+
+After editing the diff kernels, regenerate the embedded shader from the repo root:
+
+```bash
+dir=crates/pi-diff/src
+slangc "$dir/diff.slang" -target spirv -profile spirv_1_3 -fvk-use-entrypoint-name -O3 -o "$dir/diff.spv"
+PI_DIFF_DEVICE=vulkan bun run test:rs -- -p pi-diff -E 'test(batch::)'
+```
+
 ### Word prediction
 
 `spelling.autocomplete: smollm` enables local SmolLM2 completions alongside the

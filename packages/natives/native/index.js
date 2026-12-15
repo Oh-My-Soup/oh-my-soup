@@ -63,6 +63,7 @@ export const applyBinaryPatch = nativeBindings.applyBinaryPatch ?? missingNative
 export const astEdit = nativeBindings.astEdit ?? missingNativeExport("astEdit");
 export const astGrep = nativeBindings.astGrep ?? missingNativeExport("astGrep");
 export const astMatch = nativeBindings.astMatch ?? missingNativeExport("astMatch");
+export const astMatchGroups = nativeBindings.astMatchGroups ?? missingNativeExport("astMatchGroups");
 export const blockRangeAt = nativeBindings.blockRangeAt ?? missingNativeExport("blockRangeAt");
 export const celestialEvalDuckDuckGoScript = nativeBindings.celestialEvalDuckDuckGoScript ?? missingNativeExport("celestialEvalDuckDuckGoScript");
 export const celestialExtractDuckDuckGoUrl = nativeBindings.celestialExtractDuckDuckGoUrl ?? missingNativeExport("celestialExtractDuckDuckGoUrl");
@@ -79,6 +80,7 @@ export const decodeSixelToPngAsync = nativeBindings.decodeSixelToPngAsync ?? mis
 export const desktopEscapeStops = nativeBindings.desktopEscapeStops ?? missingNativeExport("desktopEscapeStops");
 export const detectMacOSAppearance = nativeBindings.detectMacOSAppearance ?? missingNativeExport("detectMacOSAppearance");
 export const deviceCheckGenerateToken = nativeBindings.deviceCheckGenerateToken ?? missingNativeExport("deviceCheckGenerateToken");
+export const diffBatch = nativeBindings.diffBatch ?? missingNativeExport("diffBatch");
 export const diffLineRuns = nativeBindings.diffLineRuns ?? missingNativeExport("diffLineRuns");
 export const diffLines = nativeBindings.diffLines ?? missingNativeExport("diffLines");
 export const diffWords = nativeBindings.diffWords ?? missingNativeExport("diffWords");
@@ -170,6 +172,7 @@ export const visibleWidth = nativeBindings.visibleWidth ?? missingNativeExport("
 export const warmBlockParse = nativeBindings.warmBlockParse ?? missingNativeExport("warmBlockParse");
 export const warmHighlighter = nativeBindings.warmHighlighter ?? missingNativeExport("warmHighlighter");
 export const wasmGrammarFor = nativeBindings.wasmGrammarFor ?? missingNativeExport("wasmGrammarFor");
+export const wrapLiteralLine = nativeBindings.wrapLiteralLine ?? missingNativeExport("wrapLiteralLine");
 export const wrapTextWithAnsi = nativeBindings.wrapTextWithAnsi ?? missingNativeExport("wrapTextWithAnsi");
 
 // string/numeric enums (napi-rs string_enum produces TS-only const enum)

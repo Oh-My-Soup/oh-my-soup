@@ -256,7 +256,7 @@ impl<'a> LineDiff<'a> {
 	pub fn new(old: &'a str, new: &'a str) -> Self {
 		let old_tokens = pi_diff::line_tokens_str(old);
 		let new_tokens = pi_diff::line_tokens_str(new);
-		let runs = pi_diff::diff_line_tokens(&old_tokens, &new_tokens);
+		let runs = pi_diff::diff_text_tokens(&old_tokens, &new_tokens);
 		Self { old, new, old_tokens, new_tokens, runs }
 	}
 

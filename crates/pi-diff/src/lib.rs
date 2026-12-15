@@ -5,7 +5,47 @@
 //! operate on JavaScript code units, while UTF-8 line helpers serve native Rust
 //! callers with the same token and run semantics.
 
-use std::{collections::HashMap, hash::Hash};
+use std::{collections::HashMap, hash::Hash, sync::LazyLock};
+
+mod batch;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_endian = "little"))]
+mod gpu;
+
+pub use batch::{BatchMode, BatchResult, LinePair, TextToken, diff_batch, diff_text_tokens};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Device {
+	Cpu,
+	Auto,
+	Vulkan,
+}
+
+fn device() -> Device {
+	static DEVICE: LazyLock<Device> =
+		LazyLock::new(|| match std::env::var("PI_DIFF_DEVICE").as_deref() {
+			Ok("cpu") => Device::Cpu,
+			Ok("vulkan") => Device::Vulkan,
+			_ => Device::Auto,
+		});
+	if cfg!(all(any(target_os = "windows", target_os = "linux"), target_endian = "little")) {
+		*DEVICE
+	} else {
+		Device::Cpu
+	}
+}
+
+// Dispatch capacities, in unpadded input units. A pair is never split.
+const MAX_TOKENS: usize = 1 << 20;
+const MAX_BYTES: usize = 32 << 20;
+const MAX_PAIRS: usize = 1024;
+
+/// Per-pair dense ids in first-occurrence order, visiting the old side first.
+pub(crate) struct Matched {
+	pub old:          Vec<u32>,
+	pub new:          Vec<u32>,
+	pub old_id_count: usize,
+	pub shared_bytes: usize,
+}
 
 /// UTF-16 code unit for `\n`.
 const LF: u16 = 0x000a;
@@ -97,6 +137,7 @@ struct PathState {
 
 /// Extend `path` along its diagonal while tokens match, recording the common
 /// run. Returns the new-token position (mirrors jsdiff `extractCommon`).
+#[inline]
 fn extract_common(
 	arena: &mut ComponentArena,
 	path: &mut PathState,
@@ -127,6 +168,7 @@ fn extract_common(
 /// Branch from `path` with one added or removed token (mirrors jsdiff
 /// `addToPath`, which merges into the previous component when the edit kind
 /// repeats). Consumes ownership of `path`'s component reference.
+#[inline]
 fn add_to_path(
 	arena: &mut ComponentArena,
 	path: PathState,
@@ -189,10 +231,18 @@ pub fn myers_diff(old: &[u32], new: &[u32]) -> Vec<Run> {
 /// Bounds time by `O((N + M) · max_edits)`. The frontier grows with the
 /// edit distance explored, not the input lengths or the requested limit.
 pub fn myers_diff_within(old: &[u32], new: &[u32], max_edits: usize) -> Option<Vec<Run>> {
-	myers_with_prefix(old, new, max_edits, 0)
+	myers_with_prefix(old, new, max_edits, 0, None)
 }
 
-fn myers_with_prefix(old: &[u32], new: &[u32], max_edits: usize, prefix: u32) -> Option<Vec<Run>> {
+const INITIAL_RADIUS: isize = 32;
+
+fn myers_with_prefix(
+	old: &[u32],
+	new: &[u32],
+	max_edits: usize,
+	prefix: u32,
+	old_id_count: Option<usize>,
+) -> Option<Vec<Run>> {
 	let old_len = old.len() as isize;
 	let new_len = new.len() as isize;
 	let max_edit = max_edits.min(old.len() + new.len()) as isize;
@@ -209,7 +259,7 @@ fn myers_with_prefix(old: &[u32], new: &[u32], max_edits: usize, prefix: u32) ->
 	}
 
 	// Center diagonal zero with a guard on each side for the neighbor reads.
-	let mut radius = max_edit.min(32);
+	let mut radius = max_edit.min(INITIAL_RADIUS);
 	let mut best = vec![None; (2 * radius + 3) as usize];
 	best[(radius + 1) as usize] = Some(seed);
 
@@ -218,6 +268,15 @@ fn myers_with_prefix(old: &[u32], new: &[u32], max_edits: usize, prefix: u32) ->
 	let mut edit_length: isize = 1;
 	while edit_length <= max_edit {
 		if edit_length > radius {
+			// Only the unbounded interned path supplies a dense id range. Wait
+			// for the first frontier growth so small edits never need a side
+			// table or another scan. On ambiguity resume this exact frontier.
+			if radius == INITIAL_RADIUS
+				&& let Some(count) = old_id_count
+				&& let Some(runs) = aligned_runs(old, new, count, prefix)
+			{
+				return Some(runs);
+			}
 			let next_radius = (2 * radius).min(max_edit);
 			let len = (2 * next_radius + 3) as usize;
 			let mut grown = Vec::with_capacity(len);
@@ -292,21 +351,74 @@ fn myers_with_prefix(old: &[u32], new: &[u32], max_edits: usize, prefix: u32) ->
 	None
 }
 
+/// After stripping the common prefix, a shortest script must match every
+/// shared occurrence if the two shared subsequences agree. Only the order of
+/// edits between matches is then free; jsdiff emits deletions first.
+fn aligned_runs(
+	mut old: &[u32],
+	mut new: &[u32],
+	old_id_count: usize,
+	prefix: u32,
+) -> Option<Vec<Run>> {
+	// Interning visits old first. Higher ids are new-only; for the rest
+	// we only need to record whether they also occur in new.
+	let mut shared = vec![false; old_id_count];
+	for &id in new {
+		if let Some(seen) = shared.get_mut(id as usize) {
+			*seen = true;
+		}
+	}
+
+	let mut runs = Vec::new();
+	if prefix != 0 {
+		runs.push(Run { count: prefix, added: false, removed: false });
+	}
+	while !old.is_empty() || !new.is_empty() {
+		let removed = old.iter().take_while(|&&id| !shared[id as usize]).count();
+		if removed != 0 {
+			runs.push(Run { count: removed as u32, added: false, removed: true });
+			old = &old[removed..];
+		}
+		let added = new
+			.iter()
+			.take_while(|&&id| id as usize >= old_id_count)
+			.count();
+		if added != 0 {
+			runs.push(Run { count: added as u32, added: true, removed: false });
+			new = &new[added..];
+		}
+		if old.is_empty() && new.is_empty() {
+			break;
+		}
+
+		let common = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+		if common == 0 {
+			// Moved or unmatched shared token, including an extra duplicate.
+			return None;
+		}
+		runs.push(Run { count: common as u32, added: false, removed: false });
+		old = &old[common..];
+		new = &new[common..];
+	}
+	Some(runs)
+}
+
 /// Intern tokens as dense ids under exact equality.
 pub fn intern<T: Eq + Hash>(old: &[T], new: &[T]) -> (Vec<u32>, Vec<u32>) {
-	intern_by(old, new, std::convert::identity)
+	let (old_ids, new_ids, _) = intern_by(old, new, std::convert::identity);
+	(old_ids, new_ids)
 }
 
 fn intern_by<'a, T, K: ?Sized + Eq + Hash + 'a>(
 	old: &'a [T],
 	new: &'a [T],
 	key: impl Fn(&'a T) -> &'a K,
-) -> (Vec<u32>, Vec<u32>) {
+) -> (Vec<u32>, Vec<u32>, usize) {
 	// Bound the initial table for repetitive inputs. If the first batch on
 	// either side is all new keys, reserve the rest of that side in one go.
 	const BATCH: usize = 256;
 	let mut ids = HashMap::with_capacity((old.len() + new.len()).min(BATCH));
-	let mut encode = |tokens: &'a [T]| {
+	let encode = |tokens: &'a [T], ids: &mut HashMap<&'a K, u32>| {
 		let before = ids.len();
 		tokens
 			.iter()
@@ -320,7 +432,9 @@ fn intern_by<'a, T, K: ?Sized + Eq + Hash + 'a>(
 			})
 			.collect()
 	};
-	(encode(old), encode(new))
+	let old_ids = encode(old, &mut ids);
+	let old_id_count = ids.len();
+	(old_ids, encode(new, &mut ids), old_id_count)
 }
 
 /// A joined change value and its edit classification.
@@ -378,6 +492,7 @@ pub fn line_tokens_str(text: &str) -> Vec<&str> {
 
 /// Myers runs over pre-split line tokens, so callers that also need the token
 /// slices for rendering split each text only once.
+/// This generic path is CPU-only. Use [`diff_text_tokens`] for borrowed text.
 pub fn diff_line_tokens<T: Eq + Hash>(old_tokens: &[T], new_tokens: &[T]) -> Vec<Run> {
 	diff_tokens_by(old_tokens, new_tokens, std::convert::identity)
 }
@@ -387,29 +502,44 @@ fn diff_tokens_by<'a, T, K: ?Sized + Eq + Hash + 'a>(
 	new_tokens: &'a [T],
 	key: impl Fn(&'a T) -> &'a K,
 ) -> Vec<Run> {
-	// Myers consumes the whole matching prefix at edit distance zero. Leave the
-	// suffix in play: trimming it can change which duplicate token wins a tie.
-	let prefix = old_tokens
-		.iter()
-		.zip(new_tokens)
-		.take_while(|&(a, b)| key(a) == key(b))
-		.count();
+	let prefix = common_prefix_by(old_tokens, new_tokens, &key);
 	let old = &old_tokens[prefix..];
 	let new = &new_tokens[prefix..];
 	if old.is_empty() || new.is_empty() {
-		let edits = old.len() + new.len();
-		let mut runs = Vec::with_capacity(usize::from(prefix != 0) + usize::from(edits != 0));
-		if prefix != 0 {
-			runs.push(Run { count: prefix as u32, added: false, removed: false });
-		}
-		if edits != 0 {
-			runs.push(Run { count: edits as u32, added: old.is_empty(), removed: new.is_empty() });
-		}
-		return runs;
+		return one_sided_runs(old.len(), new.len(), prefix);
 	}
 
-	let (old_ids, new_ids) = intern_by(old, new, key);
-	myers_with_prefix(&old_ids, &new_ids, old.len() + new.len(), prefix as u32)
+	let (old_ids, new_ids, old_id_count) = intern_by(old, new, key);
+	dense_runs(&old_ids, &new_ids, old_id_count, prefix)
+}
+
+fn common_prefix_by<'a, T, K: ?Sized + Eq + 'a>(
+	old: &'a [T],
+	new: &'a [T],
+	key: impl Fn(&'a T) -> &'a K,
+) -> usize {
+	// Myers consumes the whole matching prefix at edit distance zero. Leave the
+	// suffix in play: trimming it can change which duplicate token wins a tie.
+	old.iter()
+		.zip(new)
+		.take_while(|&(a, b)| key(a) == key(b))
+		.count()
+}
+
+fn one_sided_runs(old: usize, new: usize, prefix: usize) -> Vec<Run> {
+	let edits = old + new;
+	let mut runs = Vec::with_capacity(usize::from(prefix != 0) + usize::from(edits != 0));
+	if prefix != 0 {
+		runs.push(Run { count: prefix as u32, added: false, removed: false });
+	}
+	if edits != 0 {
+		runs.push(Run { count: edits as u32, added: old == 0, removed: new == 0 });
+	}
+	runs
+}
+
+fn dense_runs(old: &[u32], new: &[u32], old_id_count: usize, prefix: usize) -> Vec<Run> {
+	myers_with_prefix(old, new, old.len() + new.len(), prefix as u32, Some(old_id_count))
 		.expect("Myers diff terminates within oldLen + newLen edits")
 }
 
@@ -417,14 +547,14 @@ fn diff_tokens_by<'a, T, K: ?Sized + Eq + Hash + 'a>(
 pub fn line_runs_u16(old: &[u16], new: &[u16]) -> Vec<Run> {
 	let old_tokens = line_tokens_u16(old);
 	let new_tokens = line_tokens_u16(new);
-	diff_line_tokens(&old_tokens, &new_tokens)
+	diff_text_tokens(&old_tokens, &new_tokens)
 }
 
 /// Myers runs for jsdiff line tokens over UTF-8 text.
 pub fn line_runs_str(old: &str, new: &str) -> Vec<Run> {
 	let old_tokens = line_tokens_str(old);
 	let new_tokens = line_tokens_str(new);
-	diff_line_tokens(&old_tokens, &new_tokens)
+	diff_text_tokens(&old_tokens, &new_tokens)
 }
 
 /// Concatenate UTF-16 token slices.
@@ -440,7 +570,7 @@ pub fn concat_tokens_u16(tokens: &[&[u16]]) -> Vec<u16> {
 pub fn diff_lines_u16(old: &[u16], new: &[u16]) -> Vec<Change<Vec<u16>>> {
 	let old_tokens = line_tokens_u16(old);
 	let new_tokens = line_tokens_u16(new);
-	let runs = diff_line_tokens(&old_tokens, &new_tokens);
+	let runs = diff_text_tokens(&old_tokens, &new_tokens);
 	build_changes(&runs, &old_tokens, &new_tokens, concat_tokens_u16)
 }
 
@@ -519,7 +649,7 @@ pub fn structured_patch_hunks_u16(
 ) -> Vec<Hunk> {
 	let old_tokens = line_tokens_u16(old_text);
 	let new_tokens = line_tokens_u16(new_text);
-	let runs = diff_line_tokens(&old_tokens, &new_tokens);
+	let runs = diff_text_tokens(&old_tokens, &new_tokens);
 	structured_patch_hunks_from_runs_u16(context, &old_tokens, &new_tokens, &runs)
 }
 
@@ -1035,6 +1165,42 @@ mod tests {
 
 	fn u16s(text: &str) -> Vec<u16> {
 		text.encode_utf16().collect()
+	}
+
+	#[test]
+	fn rewrite_runs_match_myers_across_frontier_growth() {
+		let cutoff = INITIAL_RADIUS as usize;
+		for edits in [cutoff, cutoff + 1] {
+			let removed = vec![u32::MAX; edits / 2];
+			let added = vec![u32::MAX - 1; edits - removed.len()];
+			for (left, right, aligned) in [
+				(&[][..], &[][..], true),
+				(&[1, 1, 8, 2, 1], &[1, 9, 1, 2, 1, 9], true),
+				(&[1, 2, 1, 2], &[2, 1, 2, 1], false),
+				(&[1, 2, 1], &[1, 1, 2], false),
+				(&[1, 1], &[1], false),
+				(&[1], &[1, 1], false),
+			] {
+				let old = [&[0][..], &removed, left].concat();
+				let new = [&[0][..], &added, right].concat();
+				let expected = myers_diff(&old, &new);
+				assert_eq!(diff_line_tokens(&old, &new), expected);
+				let (a, b, count) = intern_by(&old[1..], &new[1..], std::convert::identity);
+				assert_eq!(aligned_runs(&a, &b, count, 1), aligned.then_some(expected));
+			}
+		}
+	}
+
+	#[test]
+	fn rewrite_word_diff_uses_trimmed_keys_and_new_whitespace() {
+		let old = u16s(&"same  old\tend ".repeat(20));
+		let new = u16s(&"same\tnew  end\t".repeat(20));
+		let a = word_tokens(&old);
+		let b = word_tokens(&new);
+		let (old_ids, new_ids, _) = intern_by(&a, &b, |token| js_trim(token));
+		let mut expected = build_changes(&myers_diff(&old_ids, &new_ids), &a, &b, word_join);
+		word_post_process(&mut expected);
+		assert_eq!(diff_words_u16(&old, &new), expected);
 	}
 
 	fn lines(old: &str, new: &str) -> Vec<(String, bool, bool)> {

@@ -96,7 +96,7 @@ impl NamedDirs {
 			w.push(k.clone());
 			w.push(v.clone());
 		}
-		Some(Record::Words(w))
+		Some(Record::Words(w.into()))
 	}
 
 	/// The entry `name`.

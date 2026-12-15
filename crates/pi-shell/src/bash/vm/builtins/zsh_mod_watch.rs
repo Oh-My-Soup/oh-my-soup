@@ -104,7 +104,7 @@ impl Watch {
 			w.push(e.host.clone());
 			w.push(BString::from(e.time.to_string()));
 		}
-		Record::Words(w)
+		Record::Words(w.into())
 	}
 }
 

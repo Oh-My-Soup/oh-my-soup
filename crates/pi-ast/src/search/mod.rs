@@ -29,7 +29,7 @@ use std::{
 
 pub use ast_grep_core::MatchStrictness;
 use ast_grep_core::{
-	AstGrep, Node, NodeMatch, Pattern,
+	AstGrep, Matcher, Node, NodeMatch, Pattern,
 	meta_var::MetaVariable,
 	source::Edit,
 	tree_sitter::{LanguageExt, StrDoc},
@@ -134,6 +134,7 @@ impl Drop for HaltGuard {
 }
 
 /// [`Error::Stopped`] once `halt` fires.
+#[inline]
 fn check(halt: &impl Cancelled) -> Result<(), Error> {
 	if halt.cancelled() {
 		Err(Error::Stopped)
@@ -691,6 +692,82 @@ pub fn find_source(
 		limit_reached,
 		warnings,
 	})
+}
+
+/// One hit flag per group of alternative patterns, in input order.
+///
+/// As in [`find_source`], invalid alternatives are skipped and recovered
+/// syntax trees remain searchable. This existence-only query discards
+/// diagnostics.
+///
+/// # Errors
+/// [`Error::Invalid`] when the grammar cannot load, [`Error::Stopped`] on
+/// cancellation.
+pub fn match_groups(
+	source: &str,
+	language: SupportLang,
+	groups: &[Vec<String>],
+	strictness: &MatchStrictness,
+	cancel: &CancellationToken,
+) -> Result<Vec<bool>, Error> {
+	check(cancel)?;
+	load_grammar(language)?;
+	let mut hits = vec![false; groups.len()];
+	let mut patterns = Vec::new();
+	let mut by_kind = HashMap::<usize, Vec<usize>>::new();
+	let mut any_kind = Vec::new();
+	let mut remaining = 0;
+	let mut seen = HashSet::new();
+	for (group, alternatives) in groups.iter().enumerate() {
+		seen.clear();
+		let start = patterns.len();
+		for raw in alternatives {
+			check(cancel)?;
+			let text = raw.trim();
+			if text.is_empty() || !seen.insert(text) {
+				continue;
+			}
+			let Ok(pattern) = ops::compile_pattern(text, None, strictness, language) else {
+				continue;
+			};
+			// Mirror Node::find_all's candidate filter, including unrestricted
+			// metavariables, ERROR roots and template matching.
+			if let Some(kinds) = pattern.potential_kinds() {
+				for kind in &kinds {
+					by_kind.entry(kind).or_default().push(patterns.len());
+				}
+			} else {
+				any_kind.push(patterns.len());
+			}
+			patterns.push((group, pattern));
+		}
+		if patterns.len() != start {
+			remaining += 1;
+		}
+	}
+	if remaining == 0 {
+		return Ok(hits);
+	}
+	let ast = language.ast_grep(source);
+	for node in ast.root().dfs() {
+		check(cancel)?;
+		let candidates = by_kind.get(&usize::from(node.kind_id()));
+		for &index in candidates.into_iter().flatten().chain(&any_kind) {
+			let (group, pattern) = &patterns[index];
+			if hits[*group] {
+				continue;
+			}
+			check(cancel)?;
+			if node.matches(pattern) {
+				hits[*group] = true;
+				remaining -= 1;
+				if remaining == 0 {
+					return Ok(hits);
+				}
+			}
+		}
+	}
+	Ok(hits)
 }
 
 /// What [`rewrite`] does with the replacements it computes.

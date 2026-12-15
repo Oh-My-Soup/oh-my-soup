@@ -115,10 +115,9 @@ void project(uint lane : SV_GroupIndex, uint3 gid : SV_GroupID)
 		}
 	}
 	if (localLane != 0 || row >= rows) return;
-	uint index = gid.y * rows + row;
-	if (p.a5 == 2) IO[index] = asuint(sum);
-	else if (p.a5 == 1) S[p.a2 + index] += sum;
-	else S[p.a2 + index] = sum;
+	uint index = p.a2 + gid.y * rows + row;
+	if (p.a5 == 1) S[index] += sum;
+	else S[index] = sum;
 }
 
 // [qkvS, cosW, sinW, hidden, kvWidth, headDim, pos, layerBase, kvStride]
@@ -222,21 +221,22 @@ void activate(uint3 tid : SV_DispatchThreadID)
 	S[p.a1 + tid.y * width + tid.x] = gate / (1.0f + exp(-gate)) * S[src + width];
 }
 
-// [vocab]
+// [logitsS, vocab]
 [shader("compute")]
 [numthreads(128, 1, 1)]
 void logprobs(uint lane : SV_GroupIndex, uint3 gid : SV_GroupID)
 {
-	uint vocab = p.a0;
+	uint vocab = p.a1;
 	uint start = gid.y * vocab;
+	uint logits = p.a0 + start;
 	float peak = -3.402823466e38f;
 	for (uint i = lane; i < vocab; i += 128)
-		peak = max(peak, asfloat(IO[start + i]));
+		peak = max(peak, S[logits + i]);
 	peak = reduceGroup(lane, peak, true);
 	float sum = 0.0f;
 	for (uint i = lane; i < vocab; i += 128)
-		sum += exp(asfloat(IO[start + i]) - peak);
+		sum += exp(S[logits + i] - peak);
 	float logSum = log(reduceGroup(lane, sum, false));
 	for (uint i = lane; i < vocab; i += 128)
-		IO[start + i] = asuint((asfloat(IO[start + i]) - peak) - logSum);
+		IO[start + i] = asuint((S[logits + i] - peak) - logSum);
 }

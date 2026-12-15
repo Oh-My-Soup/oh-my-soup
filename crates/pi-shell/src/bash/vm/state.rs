@@ -26,7 +26,7 @@ use crate::bash::{
 	ids::{JobId, Vpid},
 	store::{
 		Attrs, Change, Elem, Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, Table,
-		VarValue, ZshScope,
+		VarValue, Words, ZshScope,
 	},
 	zshopt::{ZshOpt, ZshOpts},
 };
@@ -260,7 +260,7 @@ pub struct Scope {
 	/// Local variables (`None`: declared local, unset).
 	pub vars:       VarMap,
 	/// Positional parameters of a function call (`None`: inherited).
-	pub positional: Option<Vec<BString>>,
+	pub positional: Option<Words>,
 	/// Function name (`FUNCNAME`); `None` for a temporary environment.
 	pub func:       Option<BString>,
 	/// What a zsh-dialect or mode-switching call restores on return
@@ -699,7 +699,7 @@ impl Root {
 
 	/// Replace the root positional parameters (outside any function).
 	pub fn set_positional(&mut self, store: &mut dyn StateStore, params: Vec<BString>) {
-		self.set_record(store, KeyBuf::Misc(MiscKey::Positional), Some(Record::Words(params)));
+		self.set_record(store, KeyBuf::Misc(MiscKey::Positional), Some(Record::Words(params.into())));
 	}
 
 	/// Set a root option.
@@ -737,13 +737,10 @@ pub fn root_misc(store: &mut dyn StateStore, key: MiscKey) -> Result<Option<&[u8
 	}
 }
 
-/// The root positional parameters (outside any function).
-///
-/// # Errors
-/// [`StoreError`] when the store fails or the record is no list.
-pub fn root_positional(store: &mut dyn StateStore) -> Result<&[BString], StoreError> {
-	match store.get(Key::Misc(MiscKey::Positional))? {
-		Some(Record::Words(w)) => Ok(w.as_slice()),
+/// A list-valued root `Misc` record, empty when absent.
+fn root_words(store: &mut dyn StateStore, key: MiscKey) -> Result<&[BString], StoreError> {
+	match store.get(Key::Misc(key))? {
+		Some(Record::Words(w)) => Ok(w),
 		Some(_) => Err(StoreError::Shape { table: Table::Misc }),
 		None => Ok(&[]),
 	}
@@ -2454,20 +2451,79 @@ pub fn positional_ref<'a>(
 	store: &'a mut dyn StateStore,
 	vp: &'a Vproc,
 ) -> Result<&'a [BString], StoreError> {
+	Ok(positional_at(root, store, vp)?.1)
+}
+
+/// Resolve the list and its owner together: `shift` must update the same
+/// level that `$#` reads, skipping inherited and lazy scopes.
+#[inline]
+fn positional_at<'a>(
+	root: &Root,
+	store: &'a mut dyn StateStore,
+	vp: &'a Vproc,
+) -> Result<(At, &'a [BString]), StoreError> {
 	let Some(image) = &vp.image else {
 		return match root_params_scope(root, store)? {
-			Some(depth) => Ok(root_scope(store, depth)?.1.unwrap_or_default()),
-			None => root_positional(store),
+			Some(depth) => {
+				Ok((At::Scope(In::Store(depth)), root_scope(store, depth)?.1.unwrap_or_default()))
+			},
+			None => Ok((At::Global, root_words(store, MiscKey::Positional)?)),
 		};
 	};
-	if let Some(p) = vp.scopes.iter().rev().find_map(|s| s.positional.as_deref()) {
-		return Ok(p);
+	for (i, scope) in vp.scopes.iter().enumerate().rev() {
+		if let Some(p) = &scope.positional {
+			return Ok((At::Scope(In::Vec(i)), p));
+		}
 	}
 	match image.get(Key::Misc(MiscKey::Positional)) {
-		Some(Record::Words(w)) => Ok(w.as_slice()),
+		Some(Record::Words(w)) => Ok((At::Global, w)),
 		Some(_) => Err(StoreError::Shape { table: Table::Misc }),
-		None => Ok(&[]),
+		None => Ok((At::Global, &[])),
 	}
+}
+
+/// Discard `n` positional parameters. Out-of-range counts return `false`
+/// without writing, so neither they nor `shift 0` unshare a fork's image.
+///
+/// # Errors
+/// [`StoreError`] when the store cannot be read.
+pub fn shift_positional(
+	root: &mut Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	n: usize,
+) -> Result<bool, StoreError> {
+	let (at, params) = positional_at(root, store, vp)?;
+	let len = params.len();
+	if n == 0 || n > len {
+		return Ok(n == 0);
+	}
+	let key = match at {
+		At::Scope(In::Vec(i)) => {
+			return Ok(vp.scopes[i].positional.as_mut().is_some_and(|p| p.shift(n)));
+		},
+		At::Scope(In::Store(depth)) => Key::Scope(depth),
+		At::Global if n == len => {
+			// Replacing a shared record avoids copying all its words just
+			// to drop them.
+			store_record(
+				root,
+				store,
+				vp,
+				KeyBuf::Misc(MiscKey::Positional),
+				Some(Record::Words(Words::default())),
+			);
+			return Ok(true);
+		},
+		At::Global => {
+			if let Some(image) = &mut vp.image {
+				return Ok(image.positional_mut().is_some_and(|p| p.shift(n)));
+			}
+			Key::Misc(MiscKey::Positional)
+		},
+	};
+	root.write(store, Change::Shift(key, n));
+	Ok(true)
 }
 
 /// Replace the positional parameters of `vp`'s current level.
@@ -2486,16 +2542,16 @@ pub fn set_positional(
 		};
 		match found {
 			Ok(Some((depth, func, zsh))) => {
-				let rec = Record::Scope { func, positional: Some(params), zsh };
+				let rec = Record::Scope { func, positional: Some(params.into()), zsh };
 				root.write(store, Change::Put(Key::Scope(depth), rec));
 			},
 			Ok(None) => root.set_positional(store, params),
 			Err(err) => root.fail(err),
 		}
 	} else if let Some(scope) = vp.scopes.iter_mut().rev().find(|s| s.positional.is_some()) {
-		scope.positional = Some(params);
+		scope.positional = Some(params.into());
 	} else if let Some(image) = &mut vp.image {
-		image.put(Key::Misc(MiscKey::Positional), Record::Words(params));
+		image.put(Key::Misc(MiscKey::Positional), Record::Words(params.into()));
 	}
 }
 
@@ -2578,7 +2634,7 @@ pub fn set_scope_zsh(
 				return;
 			}
 			let header = root_scope(store, depth)
-				.map(|(func, positional, _)| (func.cloned(), positional.map(<[BString]>::to_vec)));
+				.map(|(func, positional, _)| (func.cloned(), positional.map(|p| p.to_vec().into())));
 			match header {
 				Ok((func, positional)) => {
 					let rec = Record::Scope { func, positional, zsh };
@@ -2794,14 +2850,14 @@ pub fn scope_clear(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc, 
 ///
 /// # Errors
 /// [`StoreError`] when the store cannot be read.
-pub fn scope_positional(
-	store: &mut dyn StateStore,
-	vp: &Vproc,
+pub fn scope_positional<'a>(
+	store: &'a mut dyn StateStore,
+	vp: &'a Vproc,
 	i: usize,
-) -> Result<Option<Vec<BString>>, StoreError> {
+) -> Result<Option<&'a [BString]>, StoreError> {
 	Ok(match scope_in(vp, i) {
-		In::Vec(i) => vp.scopes.get(i).and_then(|s| s.positional.clone()),
-		In::Store(depth) => root_scope(store, depth)?.1.map(<[BString]>::to_vec),
+		In::Vec(i) => vp.scopes.get(i).and_then(|s| s.positional.as_deref()),
+		In::Store(depth) => root_scope(store, depth)?.1,
 	})
 }
 
@@ -2813,6 +2869,7 @@ pub fn set_scope_positional(
 	i: usize,
 	params: Option<Vec<BString>>,
 ) {
+	let params = params.map(Words::from);
 	match scope_in(vp, i) {
 		In::Vec(i) => {
 			if let Some(s) = vp.scopes.get_mut(i) {
@@ -2910,7 +2967,7 @@ fn read_scope(store: &mut dyn StateStore, vp: &Vproc, i: usize) -> Result<Scope,
 	}
 	Ok(Scope {
 		vars,
-		positional: scope_positional(store, vp, i)?,
+		positional: scope_positional(store, vp, i)?.map(|p| p.to_vec().into()),
 		func: scope_func(store, vp, i)?,
 		zsh: scope_zsh(store, vp, i)?,
 	})
@@ -3117,12 +3174,12 @@ pub fn sync_root(root: &mut Root, store: &mut dyn StateStore, vp: &Vproc) {
 	if vp.getopts != root.synced.getopts {
 		root.synced.getopts.clone_from(&vp.getopts);
 		let rec = (vp.getopts != GetoptsState::default())
-			.then(|| Record::Words(encode_getopts(&vp.getopts)));
+			.then(|| Record::Words(encode_getopts(&vp.getopts).into()));
 		root.set_record(store, KeyBuf::Misc(MiscKey::Getopts), rec);
 	}
 	if vp.rlimits != root.synced.rlimits {
 		root.synced.rlimits.clone_from(&vp.rlimits);
-		let rec = (!vp.rlimits.is_empty()).then(|| Record::Words(encode_rlimits(&vp.rlimits)));
+		let rec = (!vp.rlimits.is_empty()).then(|| Record::Words(encode_rlimits(&vp.rlimits).into()));
 		root.set_record(store, KeyBuf::Misc(MiscKey::Rlimits), rec);
 	}
 }
@@ -3142,17 +3199,10 @@ pub fn load_root(
 	let misc = |store: &mut dyn StateStore, key| -> Result<Option<BString>, StoreError> {
 		Ok(root_misc(store, key)?.map(BString::from))
 	};
-	let words = |store: &mut dyn StateStore, key| -> Result<Vec<BString>, StoreError> {
-		match store.get(Key::Misc(key))? {
-			Some(Record::Words(w)) => Ok(w.clone()),
-			Some(_) => Err(StoreError::Shape { table: Table::Misc }),
-			None => Ok(Vec::new()),
-		}
-	};
 	vp.status = misc(store, MiscKey::Status)?
 		.and_then(|s| parse(&s))
 		.unwrap_or(0);
-	vp.pipestatus = words(store, MiscKey::PipeStatus)?
+	vp.pipestatus = root_words(store, MiscKey::PipeStatus)?
 		.iter()
 		.filter_map(|w| parse(w))
 		.collect();
@@ -3183,8 +3233,8 @@ pub fn load_root(
 			.unwrap_or(0),
 		subshell: false,
 	};
-	vp.getopts = decode_getopts(&words(store, MiscKey::Getopts)?);
-	vp.rlimits = decode_rlimits(&words(store, MiscKey::Rlimits)?);
+	vp.getopts = decode_getopts(root_words(store, MiscKey::Getopts)?);
+	vp.rlimits = decode_rlimits(root_words(store, MiscKey::Rlimits)?);
 	root.synced = Synced {
 		status:     vp.status,
 		pipestatus: vp.pipestatus.clone(),
@@ -3735,13 +3785,13 @@ mod tests {
 		let (mut store, mut root, _) = shell();
 		assert!(!root.builtins_disabled(&mut store).unwrap());
 		let key = KeyBuf::Misc(MiscKey::DisabledBuiltins);
-		root.set_record(&mut store, key.clone(), Some(Record::Words(vec!["echo".into()])));
+		root.set_record(&mut store, key.clone(), Some(Record::Words(vec!["echo".into()].into())));
 		assert!(root.builtins_disabled(&mut store).unwrap());
-		root.set_record(&mut store, key.clone(), Some(Record::Words(Vec::new())));
+		root.set_record(&mut store, key.clone(), Some(Record::Words(Words::default())));
 		assert!(!root.builtins_disabled(&mut store).unwrap());
 		root.set_record(&mut store, key, None);
 		assert!(!root.builtins_disabled(&mut store).unwrap());
-		let cd = Record::Words(vec!["cd".into()]);
+		let cd = Record::Words(vec!["cd".into()].into());
 		store
 			.put_out_of_band(Key::Misc(MiscKey::DisabledBuiltins), cd)
 			.unwrap();
@@ -3837,7 +3887,7 @@ mod tests {
 		both(&mut root, &mut store, &mut vp, &mut sub, &|r, s, v| {
 			push_scope(r, s, v, Scope {
 				func: Some("f".into()),
-				positional: Some(vec!["a".into()]),
+				positional: Some(vec!["a".into()].into()),
 				..Scope::default()
 			});
 			store_var(r, s, v, b"x", Some(Var::scalar("1", Attrs::NONE)), Level::Local);
@@ -3874,7 +3924,7 @@ mod tests {
 		let root_scopes = copy_scopes(&root, &mut store, &vp).unwrap();
 		assert_eq!(root_scopes, copy_scopes(&root, &mut store, &sub).unwrap());
 		assert_eq!(root_scopes.len(), 3);
-		assert_eq!(root_scopes[0].positional, Some(vec![BString::from("b"), BString::from("c")]));
+		assert_eq!(root_scopes[0].positional, Some(vec!["b".into(), "c".into()].into()));
 		assert!(root_scopes[1].vars.is_empty() && root_scopes[1].func.is_none());
 		assert_eq!(root_scopes[2].func, Some(BString::default()));
 		both(&mut root, &mut store, &mut vp, &mut sub, &|r, s, v| {
@@ -3899,7 +3949,7 @@ mod tests {
 		for depth in 0..70_u32 {
 			let scope = Scope {
 				func: Some(format!("f{depth}").into()),
-				positional: (depth % 3 == 0).then(|| vec![depth.to_string().into()]),
+				positional: (depth % 3 == 0).then(|| vec![depth.to_string().into()].into()),
 				..Scope::default()
 			};
 			push_scope(&mut root, &mut store, &mut vp, scope);
@@ -3973,7 +4023,7 @@ mod tests {
 		assert_eq!(misc(&store, MiscKey::LastBg), Some(Record::Misc("1073741824:4242".into())));
 		assert_eq!(
 			misc(&store, MiscKey::PipeStatus),
-			Some(Record::Words(vec!["0".into(), "3".into()]))
+			Some(Record::Words(vec!["0".into(), "3".into()].into()))
 		);
 		assert_eq!(misc(&store, MiscKey::JobCurrent), Some(Record::Misc("1".into())));
 		assert_eq!(misc(&store, MiscKey::ChldOwed), Some(Record::Misc("2".into())));

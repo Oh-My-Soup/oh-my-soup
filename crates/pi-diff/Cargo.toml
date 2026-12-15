@@ -9,3 +9,7 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(all(any(target_os = "windows", target_os = "linux"), target_endian = "little"))'.dependencies]
+anyhow.workspace = true
+pi-vulkan.workspace = true

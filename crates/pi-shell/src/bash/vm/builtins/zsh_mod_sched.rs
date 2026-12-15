@@ -76,7 +76,7 @@ fn encode(events: &[SchedEvent]) -> Option<Record> {
 		w.push(BString::from(e.flags.to_string()));
 		w.push(e.cmd.clone());
 	}
-	Some(Record::Words(w))
+	Some(Record::Words(w.into()))
 }
 
 /// The scheduled events `vp` sees, in order.

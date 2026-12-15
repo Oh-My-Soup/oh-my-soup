@@ -7,9 +7,9 @@
 //!   split the output on `diff --git` headers, and emit one [`FileChange`] per
 //!   file. Binary entries surface as `diff: None`.
 //! - **Plain mode.** No `.git`; we merge two sorted tree walks, short-circuit
-//!   on `(size, mtime-truncated-to-seconds)` equality, and emit a unified diff
-//!   for each surviving pair via `pi-diff`. NUL within the first 8 KiB
-//!   classifies the file as binary → `diff: None`.
+//!   on `(size, mtime-truncated-to-seconds)` equality, and batch modified text
+//!   pairs for `pi-diff` in walk order. NUL within the first 8 KiB classifies
+//!   the file as binary → `diff: None`.
 //!
 //! Per the PAL contract: for binary files we don't materialize the bytes
 //! in the patch — callers that want them read directly from `merged`
@@ -20,6 +20,9 @@ use std::{
 	time::SystemTime,
 };
 
+use pi_diff::{
+	HunkLine, LinePair, Run, diff_text_tokens, line_tokens_str, structured_patch_hunk_rows,
+};
 use tokio::process::Command;
 
 use crate::{IsoError, IsoResult, command_failed};
@@ -262,21 +265,22 @@ async fn walk_diff(lower: &Path, merged: &Path) -> IsoResult<Diff> {
 
 fn walk_diff_blocking(lower: &Path, merged: &Path) -> IsoResult<Diff> {
 	let mut before = index_tree(lower)?.into_iter().peekable();
-	let mut files = Vec::new();
+	let mut diff = PlainDiff::default();
 	for new in index_tree(merged)? {
 		while let Some(old) = before.next_if(|old| old.path < new.path) {
-			files.push(plain_change(lower, old.path, ChangeKind::Removed, None)?);
+			diff.push(lower, merged, old.path, ChangeKind::Removed)?;
 		}
 		match before.next_if(|old| old.path == new.path) {
-			None => files.push(plain_change(merged, new.path, ChangeKind::Added, None)?),
+			None => diff.push(lower, merged, new.path, ChangeKind::Added)?,
 			Some(old) if old.unchanged(&new) => {},
-			Some(_) => files.push(plain_change(merged, new.path, ChangeKind::Modified, Some(lower))?),
+			Some(_) => diff.push(lower, merged, new.path, ChangeKind::Modified)?,
 		}
 	}
 	for old in before {
-		files.push(plain_change(lower, old.path, ChangeKind::Removed, None)?);
+		diff.push(lower, merged, old.path, ChangeKind::Removed)?;
 	}
-	Ok(Diff { files })
+	diff.flush();
+	Ok(Diff { files: diff.files })
 }
 
 struct TreeEntry {
@@ -332,39 +336,91 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<TreeEntry>) -> IsoResult<()> {
 	Ok(())
 }
 
-/// Build a [`FileChange`] for an entry observed by [`walk_diff_blocking`].
-///
-/// `op == Modified` requires `peer_root = Some(lower)` so we can read the
-/// counterpart; `Added`/`Removed` only need the side we already know about.
-fn plain_change(
-	side: &Path,
-	rel: PathBuf,
-	op: ChangeKind,
-	peer_root: Option<&Path>,
-) -> IsoResult<FileChange> {
-	let full = side.join(&rel);
-	let (primary_link, primary) = read_entry(&full)?;
-	let (old_link, new_link, old_bytes, new_bytes) = match op {
-		ChangeKind::Added => (false, primary_link, Vec::new(), primary),
-		ChangeKind::Removed => (primary_link, false, primary, Vec::new()),
-		ChangeKind::Modified => {
-			let peer = peer_root.expect("modified change requires peer root");
-			let peer_full = peer.join(&rel);
-			let (pl, peer_bytes) = read_entry(&peer_full)?;
-			(pl, primary_link, peer_bytes, primary)
-		},
-	};
-	let is_link = old_link || new_link;
-	if !is_link && (looks_binary(&old_bytes) || looks_binary(&new_bytes)) {
-		return Ok(FileChange { path: rel, op, diff: None });
+const BATCH_PAIRS: usize = 256;
+const BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+struct PendingText {
+	index: usize,
+	old:   String,
+	new:   String,
+}
+
+#[derive(Default)]
+struct PlainDiff {
+	files:         Vec<FileChange>,
+	pending:       Vec<PendingText>,
+	pending_bytes: usize,
+}
+
+impl PlainDiff {
+	fn push(&mut self, lower: &Path, merged: &Path, path: PathBuf, op: ChangeKind) -> IsoResult<()> {
+		let (new_link, new_bytes) = if op == ChangeKind::Removed {
+			(false, Vec::new())
+		} else {
+			read_entry(&merged.join(&path))?
+		};
+		let (old_link, old_bytes) = if op == ChangeKind::Added {
+			(false, Vec::new())
+		} else {
+			read_entry(&lower.join(&path))?
+		};
+
+		// Reserve the sorted output position even when immediate changes (e.g.
+		// binaries and removals) are interleaved with deferred text patches.
+		let index = self.files.len();
+		self.files.push(FileChange { path, op, diff: None });
+		let is_link = old_link || new_link;
+		if !is_link && (looks_binary(&old_bytes) || looks_binary(&new_bytes)) {
+			return Ok(());
+		}
+		let (Ok(old), Ok(new)) = (String::from_utf8(old_bytes), String::from_utf8(new_bytes)) else {
+			return Ok(());
+		};
+
+		if !is_link && !old.is_empty() && !new.is_empty() {
+			let bytes = old.capacity() + new.capacity();
+			if bytes > BATCH_BYTES - self.pending_bytes {
+				self.flush();
+			}
+			if bytes <= BATCH_BYTES {
+				self.pending.push(PendingText { index, old, new });
+				self.pending_bytes += bytes;
+				if self.pending.len() == BATCH_PAIRS {
+					self.flush();
+				}
+				return Ok(());
+			}
+		}
+		render_single(&mut self.files[index], &old, &new, old_link, new_link);
+		Ok(())
 	}
-	let (Ok(old_text), Ok(new_text)) =
-		(std::str::from_utf8(&old_bytes), std::str::from_utf8(&new_bytes))
-	else {
-		return Ok(FileChange { path: rel, op, diff: None });
-	};
-	let diff = render_unified(&rel, op, old_text, new_text, old_link, new_link);
-	Ok(FileChange { path: rel, op, diff: Some(diff) })
+
+	fn flush(&mut self) {
+		match self.pending.as_slice() {
+			[] => return,
+			[text] => {
+				render_single(&mut self.files[text.index], &text.old, &text.new, false, false);
+			},
+			pending => {
+				let tokens: Vec<_> = pending
+					.iter()
+					.map(|text| (line_tokens_str(&text.old), line_tokens_str(&text.new)))
+					.collect();
+				let pairs: Vec<_> = tokens
+					.iter()
+					.map(|(old, new)| (old.as_slice(), new.as_slice()))
+					.collect();
+				let results = pi_diff::diff_batch::<str>(&pairs, pi_diff::BatchMode::Runs);
+				for ((text, pair), result) in pending.iter().zip(pairs).zip(results) {
+					let file = &mut self.files[text.index];
+					let out = file.diff.insert(String::new());
+					push_unified(out, &file.path.to_string_lossy(), file.op, false, pair, &result.runs);
+				}
+			},
+		}
+		self.pending.clear();
+		self.pending_bytes = 0;
+	}
 }
 
 /// Read one tree entry without following symlinks: regular files yield their
@@ -384,73 +440,62 @@ fn read_entry(path: &Path) -> IsoResult<(bool, Vec<u8>)> {
 	Ok((false, bytes))
 }
 
-fn render_unified(
-	rel: &Path,
-	op: ChangeKind,
+fn render_single(
+	file: &mut FileChange,
 	old: &str,
 	new: &str,
 	old_is_link: bool,
 	new_is_link: bool,
-) -> String {
-	let rel_str = rel.to_string_lossy();
-	let mode = |link: bool| if link { 120000 } else { 100644 };
-	let (from_label, to_label) = match op {
-		ChangeKind::Added => (String::from("/dev/null"), format!("b/{rel_str}")),
-		ChangeKind::Removed => (format!("a/{rel_str}"), String::from("/dev/null")),
-		ChangeKind::Modified => (format!("a/{rel_str}"), format!("b/{rel_str}")),
+) {
+	let rel = file.path.to_string_lossy();
+	let out = file.diff.insert(String::new());
+	let mut push = |op, link, old: &str, new: &str| {
+		let old = line_tokens_str(old);
+		let new = line_tokens_str(new);
+		let runs = diff_text_tokens(&old, &new);
+		push_unified(out, &rel, op, link, (&old, &new), &runs);
 	};
-	use std::fmt::Write as _;
-	let mut out = String::new();
-	// Git's patch format treats mode lines as extended headers that only make
-	// sense after the per-file `diff --git` header; `git apply` needs the
-	// header to associate them.
-	match op {
-		ChangeKind::Added => {
-			let _ = writeln!(out, "diff --git a/{rel_str} b/{rel_str}");
-			let _ = writeln!(out, "new file mode {}", mode(new_is_link));
-			push_unified_body(&mut out, old, new, &from_label, &to_label);
-		},
-		ChangeKind::Removed => {
-			let _ = writeln!(out, "diff --git a/{rel_str} b/{rel_str}");
-			let _ = writeln!(out, "deleted file mode {}", mode(old_is_link));
-			push_unified_body(&mut out, old, new, &from_label, &to_label);
-		},
-		ChangeKind::Modified if old_is_link != new_is_link => {
-			// `git apply` rejects a single-block old mode/new mode
-			// transition across filesystem types ("new mode of entry does
-			// not match old mode"), in either direction, so type changes
-			// use git's canonical delete + create representation.
-			let _ = writeln!(out, "diff --git a/{rel_str} b/{rel_str}");
-			let _ = writeln!(out, "deleted file mode {}", mode(old_is_link));
-			push_unified_body(&mut out, old, "", &from_label, "/dev/null");
-			let _ = writeln!(out, "diff --git a/{rel_str} b/{rel_str}");
-			let _ = writeln!(out, "new file mode {}", mode(new_is_link));
-			push_unified_body(&mut out, "", new, "/dev/null", &to_label);
-		},
-		ChangeKind::Modified => {
-			let _ = writeln!(out, "diff --git a/{rel_str} b/{rel_str}");
-			push_unified_body(&mut out, old, new, &from_label, &to_label);
-		},
+	if file.op == ChangeKind::Modified && old_is_link != new_is_link {
+		// `git apply` rejects a single-block mode transition across filesystem
+		// types, so use git's canonical delete + create representation.
+		push(ChangeKind::Removed, old_is_link, old, "");
+		push(ChangeKind::Added, new_is_link, "", new);
+	} else {
+		push(file.op, old_is_link || new_is_link, old, new);
 	}
-	if !out.ends_with('\n') {
-		out.push('\n');
-	}
-	out
 }
 
-fn push_unified_body(out: &mut String, old: &str, new: &str, from_label: &str, to_label: &str) {
+fn push_unified(
+	out: &mut String,
+	rel: &str,
+	op: ChangeKind,
+	is_link: bool,
+	(old, new): LinePair<'_, str>,
+	runs: &[Run],
+) {
 	use std::fmt::Write;
 
-	use pi_diff::{HunkLine, diff_line_tokens, line_tokens_str, structured_patch_hunk_rows};
-
-	let old_tokens = line_tokens_str(old);
-	let new_tokens = line_tokens_str(new);
-	let runs = diff_line_tokens(&old_tokens, &new_tokens);
-	let hunks = structured_patch_hunk_rows(Some(3), &old_tokens, &new_tokens, &runs);
+	// `git apply` requires the per-file header before any mode lines.
+	let _ = writeln!(out, "diff --git a/{rel} b/{rel}");
+	let mode = if is_link { 120000 } else { 100644 };
+	match op {
+		ChangeKind::Added => {
+			let _ = writeln!(out, "new file mode {mode}");
+		},
+		ChangeKind::Removed => {
+			let _ = writeln!(out, "deleted file mode {mode}");
+		},
+		ChangeKind::Modified => {},
+	}
+	let hunks = structured_patch_hunk_rows(Some(3), old, new, runs);
 	if hunks.is_empty() {
 		return;
 	}
-	let _ = writeln!(out, "--- {from_label}\n+++ {to_label}");
+	let _ = match op {
+		ChangeKind::Added => writeln!(out, "--- /dev/null\n+++ b/{rel}"),
+		ChangeKind::Removed => writeln!(out, "--- a/{rel}\n+++ /dev/null"),
+		ChangeKind::Modified => writeln!(out, "--- a/{rel}\n+++ b/{rel}"),
+	};
 	for hunk in hunks {
 		let _ = write!(out, "@@ -");
 		push_hunk_range(out, hunk.old_start, hunk.old_lines);
@@ -734,15 +779,75 @@ mod tests {
 	}
 
 	#[test]
+	fn plain_batches_keep_patches_on_sorted_paths_across_binary_and_one_sided_changes() {
+		let lower = TempDirGuard::new();
+		let merged = TempDirGuard::new();
+		write_tree(lower.path(), &[
+			("0002", Entry::File("text")),
+			("0003", Entry::File("removed\n")),
+			("0004", Entry::File("before\n")),
+		]);
+		write_tree(merged.path(), &[
+			("0001", Entry::File("added\n")),
+			("0002", Entry::File("binary\0")),
+			("0004", Entry::File("")),
+		]);
+		// One full batch of modifications and a final singleton. Interleaved
+		// paths must not consume results belonging to deferred text files.
+		let count = BATCH_PAIRS + 5;
+		for i in std::iter::once(0).chain(5..count) {
+			let path = format!("{i:04}");
+			fs::write(lower.path().join(&path), format!("keep\nold {i}\n")).unwrap();
+			fs::write(merged.path().join(&path), format!("keep\nchanged {i}")).unwrap();
+		}
+		let diff = walk_diff_blocking(lower.path(), merged.path()).expect("merge mixed trees");
+		assert_eq!(diff.files.len(), count);
+		for (i, change) in diff.files.iter().enumerate() {
+			let path = format!("{i:04}");
+			assert_eq!(change.path, Path::new(&path));
+			match i {
+				1 => assert_eq!(change.op, ChangeKind::Added),
+				2 => assert!(change.diff.is_none()),
+				3 => assert_eq!(change.op, ChangeKind::Removed),
+				4 => assert!(
+					change
+						.diff
+						.as_deref()
+						.unwrap()
+						.ends_with("@@ -1 +0,0 @@\n-before\n")
+				),
+				_ => {
+					let expected = format!(
+						"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,2 +1,2 @@\n \
+						 keep\n-old {i}\n+changed {i}\n\\ No newline at end of file\n"
+					);
+					assert_eq!(change.op, ChangeKind::Modified);
+					assert_eq!(change.diff.as_deref(), Some(expected.as_str()));
+				},
+			}
+		}
+	}
+
+	#[test]
 	fn empty_sides_use_zero_length_unified_ranges() {
-		let mut out = String::new();
-		super::push_unified_body(&mut out, "", "é\n", "/dev/null", "b/text");
-		assert_eq!(out, "--- /dev/null\n+++ b/text\n@@ -0,0 +1 @@\n+é\n");
-		out.clear();
-		super::push_unified_body(&mut out, "é", "", "a/text", "/dev/null");
+		let mut file =
+			FileChange { path: PathBuf::from("text"), op: ChangeKind::Added, diff: None };
+		render_single(&mut file, "", "é\n", false, false);
 		assert_eq!(
-			out,
-			"--- a/text\n+++ /dev/null\n@@ -1 +0,0 @@\n-é\n\\ No newline at end of file\n"
+			file.diff.as_deref(),
+			Some(
+				"diff --git a/text b/text\nnew file mode 100644\n--- /dev/null\n+++ b/text\n@@ -0,0 \
+				 +1 @@\n+é\n"
+			)
+		);
+		file.op = ChangeKind::Removed;
+		render_single(&mut file, "é", "", false, false);
+		assert_eq!(
+			file.diff.as_deref(),
+			Some(
+				"diff --git a/text b/text\ndeleted file mode 100644\n--- a/text\n+++ /dev/null\n@@ -1 \
+				 +0,0 @@\n-é\n\\ No newline at end of file\n"
+			)
 		);
 	}
 

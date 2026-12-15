@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bash::{
 	cow_map::{CowMap, WeakCowMap},
-	store::{Attrs, Key, KeyBuf, Record, Table, Var, VarValue},
+	store::{Attrs, Key, KeyBuf, MiscKey, Record, Table, Var, VarValue, Words},
 };
 
 /// A host default whose lookup waits until a reader observes it
@@ -145,6 +145,15 @@ impl Image {
 		match slot {
 			Slot::Set(r) => Some(r),
 			Slot::Deferred(_) => None,
+		}
+	}
+
+	/// The global argument list for an in-place `shift`, detached from
+	/// other images only on the first write.
+	pub(crate) fn positional_mut(&mut self) -> Option<&mut Words> {
+		match self.records.get_mut(&Key::Misc(MiscKey::Positional)) {
+			Some(Record::Words(words)) => Some(words),
+			_ => None,
 		}
 	}
 

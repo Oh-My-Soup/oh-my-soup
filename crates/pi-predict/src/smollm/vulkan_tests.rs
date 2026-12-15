@@ -13,8 +13,8 @@ const TOLERANCE: f32 = 1e-3;
 
 /// Hardware is optional on ordinary test hosts. A forced Vulkan run must
 /// exercise the real decoder, never a CPU fallback.
-fn decoder() -> Option<VulkanLlama> {
-	let mut weights = random_weights(&tiny_config(137), 5);
+fn decoder(vocab: usize) -> Option<VulkanLlama> {
+	let mut weights = random_weights(&tiny_config(vocab), 5);
 	let forced = std::env::var("PI_SMOLLM_DEVICE").as_deref() == Ok("vulkan");
 	match VulkanLlama::load(&mut weights) {
 		Ok(model) => Some(model),
@@ -28,15 +28,18 @@ fn decoder() -> Option<VulkanLlama> {
 
 #[test]
 fn kept_rows_match_cpu_across_chunks_and_trims() {
-	let Some(mut gpu) = decoder() else {
+	// A full second chunk exceeds the old 512 words per token at fused.
+	// The last vocabulary row also exercises both projection and reduction
+	// tails.
+	const VOCAB: usize = 1025;
+	let Some(mut gpu) = decoder(VOCAB) else {
 		return;
 	};
-	let mut cpu = random(137, 5);
-	let tokens: Vec<u32> = (0..53).map(|i| i * 31 % 137).collect();
-	// Partial first chunk, then a fully skipped chunk, then a single-token
-	// branch.
+	let mut cpu = random(VOCAB, 5);
+	let tokens: Vec<u32> = (0..64).map(|i| i * 31 % VOCAB as u32).collect();
+	// Partial then full chunk, skipped chunk then tail, single-token branch.
 	for (prefix, input, keep_from) in
-		[(0, tokens.as_slice(), 7), (11, tokens.as_slice(), 35), (33, &[136][..], 0)]
+		[(0, tokens.as_slice(), 7), (11, &tokens[..53], 35), (33, &[1024][..], 0)]
 	{
 		gpu.truncate(prefix);
 		cpu.truncate(prefix);
@@ -51,7 +54,7 @@ fn kept_rows_match_cpu_across_chunks_and_trims() {
 
 #[test]
 fn invalid_ranges_and_cache_bounds_are_rejected() {
-	let Some(mut gpu) = decoder() else {
+	let Some(mut gpu) = decoder(137) else {
 		return;
 	};
 	assert!(gpu.forward(&[], 0).is_err());
@@ -70,7 +73,7 @@ fn invalid_ranges_and_cache_bounds_are_rejected() {
 
 #[test]
 fn session_branches_match_fresh_cpu_scoring() {
-	let Some(gpu) = decoder() else {
+	let Some(gpu) = decoder(137) else {
 		return;
 	};
 	rows_match_fresh_scoring(Box::new(gpu), Box::new(random(137, 5)), TOLERANCE);

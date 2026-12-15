@@ -6,9 +6,9 @@ mod gpu;
 use std::io::{Read, Seek};
 
 use anyhow::{Context, ensure};
-#[cfg(test)]
-pub(super) use gpu::Unavailable;
 use gpu::{Gpu, Kernel, Pass};
+#[cfg(test)]
+pub(super) use pi_vulkan::Unavailable;
 
 use super::{
 	config::{Decoder, KvRow, LlamaConfig, LlamaWeights, Proj},
@@ -72,17 +72,18 @@ impl Layout {
 		let weights = matrix(vocab, hidden) + hidden + positions * dim + layers * layer as u64;
 
 		// Residual at zero, then a temporary (norm, attention or SiLU output).
-		// The gate/up projection reuses the dead QKV and attention scores.
+		// Gate/up and then logits reuse QKV and attention scores. The kept
+		// head inputs occupy at most batch * hidden words at tmp, before fused.
 		let tmp = batch * hidden;
 		let fused = tmp + batch * hidden.max(inter);
 		let scores = fused + batch * qkv;
 		let attention = scores + batch * c.num_attention_heads as u64 * positions;
 		Ok(Self {
 			weight_words: words(weights)? as usize,
-			scratch_words: words(attention.max(fused + batch * 2 * inter))? as usize,
+			scratch_words: words(attention.max(fused + batch * (2 * inter).max(vocab)))? as usize,
 			kv_words: words(positions * stride as u64)? as usize,
 			// Uploads reserve CHUNK ids before staged restores. After embed,
-			// the same IO holds the kept logits and optional final KV row.
+			// the same IO holds normalized scores and an optional final KV row.
 			io_words: words((batch * vocab).max(CHUNK as u64) + stride as u64)? as usize,
 			stride,
 			tmp: tmp as u32,
@@ -124,10 +125,8 @@ fn pass(kernel: Kernel, groups: u32, args: &[u32]) -> Pass {
 	Pass { kernel, groups: [groups, 1, 1], params }
 }
 
-// Project's output modes: overwrite scratch, add to the residual, or write IO.
 const WRITE: u32 = 0;
 const ADD: u32 = 1;
-const LOGITS: u32 = 2;
 
 fn project(src: u32, weight: u32, dst: u32, cols: u32, rows: u32, mode: u32) -> Pass {
 	pass(Kernel::Project, rows.div_ceil(4), &[src, weight, dst, cols, rows, mode])
@@ -179,8 +178,8 @@ fn record(
 		passes.push(project(tmp, down, 0, inter, hidden, ADD));
 	}
 	passes.push(norm(packed.dense(&weights.output_norm()?)));
-	passes.push(project(tmp, embed, 0, hidden, vocab, LOGITS));
-	passes.push(pass(Kernel::LogProbs, 1, &[vocab]));
+	passes.push(project(tmp, embed, fused, hidden, vocab, WRITE));
+	passes.push(pass(Kernel::LogProbs, 1, &[fused, vocab]));
 	Ok(passes)
 }
 
@@ -224,8 +223,7 @@ impl VulkanLlama {
 	/// Fails for unsupported shapes, unreadable tensors or Vulkan setup errors.
 	pub(super) fn load(weights: &mut LlamaWeights<impl Read + Seek>) -> anyhow::Result<Self> {
 		let layout = Layout::new(weights.config())?;
-		let mut gpu =
-			Gpu::new(layout.weight_words, layout.scratch_words, layout.kv_words, layout.io_words)?;
+		let mut gpu = Gpu::new(&layout)?;
 		let mut packed = Packed(Vec::with_capacity(layout.weight_words));
 		let passes = record(weights, &layout, &mut packed)?;
 		gpu.upload_weights(&packed.0)?;

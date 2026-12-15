@@ -6637,6 +6637,10 @@ dependencies = [
 [[package]]
 name = "pi-diff"
 version = "19.0.0"
+dependencies = [
+ "anyhow",
+ "pi-vulkan",
+]
 
 [[package]]
 name = "pi-edit"
@@ -6806,13 +6810,13 @@ name = "pi-predict"
 version = "19.0.0"
 dependencies = [
  "anyhow",
- "ash",
  "candle-core",
  "candle-nn",
  "flume",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "pi-vulkan",
  "rayon",
  "regex",
  "serde",
@@ -6899,6 +6903,14 @@ dependencies = [
  "tokio",
  "webrtc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "pi-vulkan"
+version = "19.0.0"
+dependencies = [
+ "anyhow",
+ "ash",
 ]
 
 [[package]]

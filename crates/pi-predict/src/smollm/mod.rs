@@ -17,7 +17,8 @@
 //! - KV reuse ([`session`]): the longest cached token prefix is kept, so a
 //!   submitted prompt extends the head, a new word extends the context (both
 //!   append-mostly by construction), and every search node is scored once per
-//!   word.
+//!   word. If the context grows by one previously scored token, its search row
+//!   becomes the new root without another forward.
 //!
 //! Decoders use 8-bit block weights and f32 activations.
 //! [`config::LlamaWeights`] reads llama.cpp's `Q8_0` GGUF export ([`gguf`]; q/k

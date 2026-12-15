@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-soup/omstype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-soup/pi-agent-core";
-import { type EditStore, type GrepMatch, GrepOutputMode, type GrepResult, grep } from "@oh-my-soup/pi-natives";
+import { type EditStore, type GrepLineRange, type GrepMatch, GrepOutputMode, grep } from "@oh-my-soup/pi-natives";
 import { prompt, sanitizeText, untilAborted } from "@oh-my-soup/pi-utils";
 import { LRUCache } from "@oh-my-soup/pi-utils/lru";
 import { isStatOutsideRacyWindow } from "@oh-my-soup/pi-utils/fs-stat";
@@ -266,8 +266,7 @@ async function parsePathSpecs(rawEntries: readonly string[], cwd: string): Promi
 }
 
 function mergeRangesInto(map: Map<string, LineRange[]>, absKey: string, ranges: readonly LineRange[]): void {
-	// Concat-without-merge is correct: `isLineInRanges` scans linearly, so
-	// duplicates/overlaps only cost a few extra comparisons per match.
+	// Native grep merges overlaps across entries before scanning.
 	const existing = map.get(absKey);
 	if (existing) {
 		existing.push(...ranges);
@@ -436,25 +435,31 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
 	});
 }
 
-/**
- * Per-file native fetch budget that guarantees the JS range filter can still
- * surface `perFileKeep` in-range hits. Matches arrive one entry per matched
- * line in line order, so a bounded range's hits all sit within the first
- * `endLine` entries, and an open-ended range starting at S is preceded by at
- * most S-1 out-of-range entries — S-1+perFileKeep entries cover the kept
- * window or exhaust the file. Clamped to the native file-size ceiling, which
- * keeps the scaled global budget inside the native layer's u32 bounds; a
- * range past that many matched lines is not fetched.
- */
-function lineRangeFetchCap(pathSpecs: readonly GrepPathSpec[], perFileKeep: number): number {
-	let cap = 0;
-	for (const spec of pathSpecs) {
-		if (!spec.ranges) continue;
-		for (const range of spec.ranges) {
-			cap = Math.max(cap, range.endLine ?? range.startLine - 1 + perFileKeep);
-		}
+/** File targets need just their own selectors. A directory or glob can also
+ * discover a file named separately, so pass its selectors on that walk too. */
+function lineRangesForRoot(
+	rangesByAbsPath: ReadonlyMap<string, LineRange[]>,
+	root: string,
+	mayWalk: boolean,
+): GrepLineRange[] | undefined {
+	if (rangesByAbsPath.size === 0) return undefined;
+	const isUrl = InternalUrlRouter.instance().canHandle(root);
+	const key = isUrl ? root : path.resolve(root);
+	const exact = rangesByAbsPath.get(key);
+	if (exact) return exact.map(range => ({ path: root, ...range }));
+	if (!mayWalk) return undefined;
+
+	const sep = isUrl ? "/" : path.sep;
+	const prefix = key.endsWith(sep) ? key : key + sep;
+	let selected: GrepLineRange[] | undefined;
+	for (const [file, ranges] of rangesByAbsPath) {
+		if (!file.startsWith(prefix)) continue;
+		// Compare normalized host paths, but keep the root spelling the walker
+		// joins against (including `..` across symlinks).
+		const nativePath = root === key ? file : root + sep + file.slice(prefix.length);
+		for (const range of ranges) (selected ??= []).push({ path: nativePath, ...range });
 	}
-	return Math.min(cap, NATIVE_GREP_MAX_FILE_BYTES);
+	return selected;
 }
 
 /** Names of the files a per-file cap trimmed: the first few, then a count. */
@@ -795,30 +800,37 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				}
 				const baseDisplayMode = resolveFileDisplayMode(this.session);
 
-				const effectiveOutputMode = GrepOutputMode.Content;
+				// Native limits count only matches starting inside the selected ranges.
 				const isMultiScope = isDirectory || Boolean(exactFilePaths) || Boolean(multiTargets);
 				const perFileMatchCap = isMultiScope ? MULTI_FILE_PER_FILE_MATCHES : SINGLE_FILE_MATCHES;
-				// Range filtering happens in JS after the native fetch, so out-of-range
-				// matches consume fetch budget. Widen the per-file budget just enough
-				// that filtering can still yield `perFileMatchCap` in-range hits, and
-				// scale the global safety ceiling by the same amplification so ranged
-				// searches keep the baseline file coverage while staying finite.
-				const hasLineRangeFilters = pathSpecs.some(spec => spec.ranges);
-				const nativeMaxCountPerFile = hasLineRangeFilters
-					? Math.max(perFileMatchCap + 1, lineRangeFetchCap(pathSpecs, perFileMatchCap + 1))
-					: perFileMatchCap + 1;
-				const nativeMaxCount = hasLineRangeFilters
-					? Math.ceil(INTERNAL_TOTAL_CAP / (perFileMatchCap + 1)) * nativeMaxCountPerFile
-					: INTERNAL_TOTAL_CAP;
-
-				// Run grep
-				let result: GrepResult = {
-					matches: [],
-					totalMatches: 0,
-					filesWithMatches: 0,
-					filesSearched: 0,
-					limitReached: false,
+				const search = (root: string, glob: string | undefined, recursive: boolean) => {
+					const lineRanges = lineRangesForRoot(rangesByAbsPath, root, !exactFilePaths && isMultiScope);
+					const exclude = exclusionsForRoot(exclusions, this.session.cwd, root);
+					return grep({
+						pattern: normalizedPattern,
+						path: root,
+						lineRanges,
+						glob,
+						recursive,
+						ignoreCase,
+						multiline: effectiveMultiline,
+						hidden: true,
+						gitignore: useGitignore,
+						maxCount: INTERNAL_TOTAL_CAP,
+						contextBefore: normalizedContextBefore,
+						contextAfter: normalizedContextAfter,
+						maxColumns: DEFAULT_MAX_COLUMN,
+						mode: GrepOutputMode.Content,
+						// One extra match tells the renderer whether the cap trimmed this file.
+						maxCountPerFile: perFileMatchCap + 1,
+						exclude,
+						signal,
+						timeoutMs: SEARCH_GREP_TIMEOUT_MS,
+						filesystem,
+					});
 				};
+				let matches: GrepMatch[];
+				let limitReached = false;
 				let skippedOversizedCount = 0;
 				let binaryMatches: string[] = [];
 				// Native sets `limitReached` for the per-file cap too; only the total cap
@@ -828,11 +840,8 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// The parsed base alone cannot distinguish `*.ts` from `./*.ts`.
 				try {
 					if (exactFilePaths || multiTargets) {
-						const matches: GrepMatch[] = [];
+						matches = [];
 						const seenMatchKeys = new Set<string>();
-						let limitReached = false;
-						let totalMatches = 0;
-						let filesSearched = 0;
 						const targets = exactFilePaths
 							? exactFilePaths.map(filePath => ({
 									basePath: filePath,
@@ -841,86 +850,32 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								}))
 							: (multiTargets ?? []);
 						for (const target of targets) {
-							const targetResult = await grep(
-								{
-									pattern: normalizedPattern,
-									path: target.basePath,
-									glob: target.glob,
-									recursive: target.bareGlob === true,
-									ignoreCase,
-									multiline: effectiveMultiline,
-									hidden: true,
-									gitignore: useGitignore,
-									maxCount: nativeMaxCount,
-									contextBefore: normalizedContextBefore,
-									contextAfter: normalizedContextAfter,
-									maxColumns: DEFAULT_MAX_COLUMN,
-									mode: effectiveOutputMode,
-									maxCountPerFile: nativeMaxCountPerFile,
-									exclude: exclusionsForRoot(exclusions, this.session.cwd, target.basePath),
-									signal,
-									timeoutMs: SEARCH_GREP_TIMEOUT_MS,
-									filesystem,
-								},
-								undefined,
-							);
+							const targetResult = await search(target.basePath, target.glob, target.bareGlob === true);
 							skippedOversizedCount += targetResult.skippedOversized ?? 0;
 							for (const binaryPath of targetResult.binaryMatches ?? []) {
 								const absolute = resolveSearchResultPath(target.basePath, binaryPath);
 								binaryMatches.push(relativeSearchResultPath(searchPath, absolute));
 							}
-							limitReached = limitReached || Boolean(targetResult.limitReached);
-							totalCapReached ||= targetResult.matches.length >= nativeMaxCount;
-							totalMatches += targetResult.totalMatches;
-							filesSearched += targetResult.filesSearched;
+							limitReached ||= Boolean(targetResult.limitReached);
+							totalCapReached ||= targetResult.matches.length >= INTERNAL_TOTAL_CAP;
 							for (const match of targetResult.matches) {
 								const absolute = resolveSearchResultPath(target.basePath, match.path);
-								// Overlapping targets (a directory plus a file nested
-								// inside it) surface the same physical line twice;
-								// keep the first occurrence.
-								const matchKey = `${absolute}\0${match.lineNumber}`;
-								if (seenMatchKeys.has(matchKey)) {
-									totalMatches = Math.max(0, totalMatches - 1);
-									continue;
-								}
+								// Normalize separators before deduping files reached both directly
+								// and through a directory walk. URL paths stay absolute.
+								match.path = relativeSearchResultPath(searchPath, absolute);
+								const matchKey = `${match.path}\0${match.lineNumber}`;
+								if (seenMatchKeys.has(matchKey)) continue;
 								seenMatchKeys.add(matchKey);
-								matches.push({ ...match, path: relativeSearchResultPath(searchPath, absolute) });
+								matches.push(match);
 							}
 						}
-						result = {
-							matches,
-							totalMatches: exactFilePaths ? matches.length : totalMatches,
-							filesWithMatches: new Set(matches.map(match => match.path)).size,
-							filesSearched: exactFilePaths ? exactFilePaths.length : filesSearched,
-							limitReached,
-						};
 					} else {
-						result = await grep(
-							{
-								pattern: normalizedPattern,
-								path: searchPath,
-								glob: globFilter,
-								recursive: scope.bareGlob,
-								ignoreCase,
-								multiline: effectiveMultiline,
-								hidden: true,
-								gitignore: useGitignore,
-								maxCount: nativeMaxCount,
-								contextBefore: normalizedContextBefore,
-								contextAfter: normalizedContextAfter,
-								maxColumns: DEFAULT_MAX_COLUMN,
-								mode: effectiveOutputMode,
-								maxCountPerFile: nativeMaxCountPerFile,
-								exclude: exclusionsForRoot(exclusions, this.session.cwd, searchPath),
-								signal,
-								timeoutMs: SEARCH_GREP_TIMEOUT_MS,
-								filesystem,
-							},
-							undefined,
-						);
+						const result = await search(searchPath, globFilter, scope.bareGlob);
+						matches = result.matches;
+						limitReached = Boolean(result.limitReached);
 						skippedOversizedCount = result.skippedOversized ?? 0;
 						binaryMatches = result.binaryMatches ?? [];
-						totalCapReached = result.matches.length >= nativeMaxCount;
+						totalCapReached = matches.length >= INTERNAL_TOTAL_CAP;
 					}
 				} catch (err) {
 					if (err instanceof Error && /^regex(?: parse)? error/i.test(err.message)) {
@@ -933,44 +888,21 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					}
 					throw err;
 				}
-				// A cross-line match is kept by its first line alone, so it carries its file's
-				// ranges to the renderer, which hides the continuation rows they exclude.
-				const rangesByMatch = new Map<GrepMatch, LineRange[]>();
-				if (rangesByAbsPath.size > 0) {
-					const filteredMatches: GrepMatch[] = [];
-					for (const match of result.matches) {
-						const abs = resolveSearchResultPath(searchPath, match.path);
-						// Native absolute matches can retain forward slashes on Windows; range keys use path.resolve.
-						const ranges = rangesByAbsPath.get(path.isAbsolute(match.path) ? path.resolve(abs) : abs);
-						if (!ranges) {
-							// Path has no line-range constraint (e.g. a peer entry without `:N-M`).
-							filteredMatches.push(match);
-							continue;
+				// Native filters starts and context. A cross-line block can still
+				// contain excluded rows; retain its selectors before archive remapping.
+				let rangesByMatch: Map<GrepMatch, LineRange[]> | undefined;
+				const clipMultiline = effectiveMultiline && rangesByAbsPath.size > 0;
+				if (clipMultiline || archiveDisplayMap.size > 0) {
+					for (const match of matches) {
+						const needsRanges = clipMultiline && match.line.includes("\n");
+						if (!needsRanges && archiveDisplayMap.size === 0) continue;
+						const absolute = resolveSearchResultPath(searchPath, match.path);
+						const key = path.isAbsolute(match.path) ? path.resolve(absolute) : absolute;
+						if (needsRanges) {
+							const ranges = rangesByAbsPath.get(key);
+							if (ranges) (rangesByMatch ??= new Map()).set(match, ranges);
 						}
-						if (!isLineInRanges(match.lineNumber, ranges)) continue;
-						// Drop context lines that fall outside the allowed ranges; they would
-						// otherwise leak content the caller explicitly excluded.
-						const trimBefore = match.contextBefore?.filter(c => isLineInRanges(c.lineNumber, ranges));
-						const trimAfter = match.contextAfter?.filter(c => isLineInRanges(c.lineNumber, ranges));
-						const kept: GrepMatch = {
-							...match,
-							contextBefore: trimBefore && trimBefore.length > 0 ? trimBefore : undefined,
-							contextAfter: trimAfter && trimAfter.length > 0 ? trimAfter : undefined,
-						};
-						filteredMatches.push(kept);
-						rangesByMatch.set(kept, ranges);
-					}
-					result = {
-						matches: filteredMatches,
-						totalMatches: filteredMatches.length,
-						filesWithMatches: new Set(filteredMatches.map(match => match.path)).size,
-						filesSearched: result.filesSearched,
-						limitReached: result.limitReached,
-					};
-				}
-				if (archiveDisplayMap.size > 0) {
-					for (const match of result.matches) {
-						const display = archiveDisplayMap.get(resolveSearchResultPath(searchPath, match.path));
+						const display = archiveDisplayMap.get(key);
 						if (display) match.path = display;
 					}
 				}
@@ -1005,7 +937,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				let perFileLimitReached = false;
 				// Files in the page window whose matches past the cap were dropped.
 				const cappedFiles: string[] = [];
-				for (const match of result.matches) {
+				for (const match of matches) {
 					const group = fileGroups.get(match.path);
 					if (!group) {
 						const order = fileGroups.size;
@@ -1233,11 +1165,11 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 							// The cut window is contiguous, so only the block's first and last rows may be partial.
 							(cutLines ??= new Set()).add(match.lineNumber).add(match.lineNumber + rows.length - 1);
 						}
-						const ranges = rangesByMatch.get(match);
+						const ranges = rangesByMatch?.get(match);
 						for (let row = 0; row < rows.length; row++) {
 							const lineNumber = match.lineNumber + row;
 							// Like context lines, rows outside the selected ranges are neither shown nor recorded as seen.
-							if (ranges && !isLineInRanges(lineNumber, ranges)) continue;
+							if (row > 0 && ranges && !isLineInRanges(lineNumber, ranges)) continue;
 							pushLine(lineNumber, rows[row], row === 0);
 						}
 						if (match.contextAfter) {
@@ -1333,7 +1265,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					fileLimitReached ||
 					perFileLimitReached ||
 					totalMatchLimitReached ||
-					result.limitReached ||
+					limitReached ||
 					truncation.truncated ||
 					linesTruncated,
 				);

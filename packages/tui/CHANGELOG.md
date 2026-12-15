@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Long lines in annotation views and terminal reflow wrap without repeatedly scanning the entire line.
+
 ## [19.0.0] - 2026-12-15
 
 ### Added

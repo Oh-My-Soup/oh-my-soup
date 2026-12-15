@@ -99,11 +99,12 @@ async fn glob_at(
 /// for directory roots and patterns compiled by
 /// [`GrepOptions::compile`].
 pub(crate) async fn grep(fs: &Fs, root: &Path, opts: &GrepOptions) -> Option<GrepResult> {
-	// Streaming and type filters stay native, as do a stop flag the daemon
+	// Streaming, type and line filters stay native, as do a stop flag the daemon
 	// cannot see and zero limits, which mean "unlimited" to it.
 	if opts.source.is_none()
 		|| opts.sink.is_some()
 		|| opts.file_type.is_some()
+		|| !opts.line_ranges.is_empty()
 		|| opts.walk.stop.is_some()
 		|| opts.max_count == Some(0)
 		|| opts.max_count_per_file == Some(0)

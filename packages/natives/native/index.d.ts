@@ -1194,6 +1194,27 @@ export declare function astGrep(options: AstFindOptions): Promise<AstFindResult>
 export declare function astMatch(options: AstMatchOptions): Promise<AstMatchResult>
 
 /**
+ * Return one boolean per pattern group, in input order, without collecting
+ * matches.
+ */
+export declare function astMatchGroups(options: AstMatchGroupsOptions): Promise<Array<boolean>>
+
+/**
+ * Options for `astMatchGroups`: test groups of alternatives against one
+ * source.
+ */
+export interface AstMatchGroupsOptions {
+  source: string
+  lang: string
+  /** Each group matches if any of its nonblank, compilable patterns matches. */
+  groups: Array<Array<string>>
+  /** Defaults to smart matching. */
+  strictness?: AstMatchStrictness
+  signal?: unknown
+  timeoutMs?: number
+}
+
+/**
  * Options for `astMatch`: run ast-grep patterns against an in-memory source
  * string instead of files on disk.
  */
@@ -2011,6 +2032,32 @@ export interface DeviceCheckTokenResult {
   latencyMs: number
 }
 
+/**
+ * Compare complete texts off the JavaScript thread. Lines include their
+ * terminators as in `diffLines`. Set `similarityOnly` to skip Myers alignment.
+ */
+export declare function diffBatch(pairs: Array<DiffBatchPair>, similarityOnly?: boolean | undefined | null): Promise<Array<DiffBatchResult>>
+
+/** Complete source texts for one comparison in `diffBatch`. */
+export interface DiffBatchPair {
+  oldText: string
+  newText: string
+}
+
+/** One comparison in input order. */
+export interface DiffBatchResult {
+  /** `diffLines` alignment without text, or empty in similarity-only mode. */
+  runs: Array<DiffRun>
+  /**
+   * Twice the shared UTF-16 length divided by the total length, or 1 for
+   * two empty texts. Matches count repeated lines only up to the lower
+   * frequency, regardless of order.
+   */
+  similarity: number
+  /** Whether Vulkan matched this pair's lines. */
+  usedVulkan: boolean
+}
+
 /** One jsdiff change object: a run of added, removed, or common tokens. */
 export interface DiffChange {
   /** Joined token text for this run (lines keep their `
@@ -2607,6 +2654,15 @@ export interface GlobResult {
  */
 export declare function grep(options: GrepOptions, onMatch?: ((error: Error | null, match: GrepMatch) => void) | undefined | null): Promise<GrepResult>
 
+/** One inclusive, 1-based range of match starting lines for a file. */
+export interface GrepLineRange {
+  /** Absolute host path or `scheme://` URL, as searched. */
+  path: string
+  startLine: number
+  /** Omit to search through the end of the file. */
+  endLine?: number
+}
+
 /** A single match in a grep result. */
 export interface GrepMatch {
   /** File path for the match (relative for directory searches). */
@@ -2636,6 +2692,11 @@ export interface GrepOptions {
   pattern: string
   /** Directory or file to search: a host path or an absolute `scheme://` URL. */
   path: string
+  /**
+   * Restrict matches and context before applying limits. Ranges for the
+   * same file form a union; files not listed are unrestricted.
+   */
+  lineRanges?: Array<GrepLineRange>
   /**
    * Glob filter for file paths (e.g., "*.ts"); a matched directory selects
    * every file under it.
@@ -2889,15 +2950,6 @@ export interface InlineSloppyRegion {
   payload: string
 }
 
-/**
- * Moves this process's SQLite record locks onto open-file-description locks.
- *
- * No other close of the file can release those (see `ofd_locks.rs`). Call it
- * before the process opens any SQLite database. Returns whether SQLite now
- * uses them: `false` outside Linux, or when Bun's SQLite is not found.
- */
-export declare function installSqliteLockShim(): boolean
-
 /** Options for `IpcConnection.connect`. */
 export interface IpcConnectOptions {
   /**
@@ -2910,17 +2962,6 @@ export interface IpcConnectOptions {
   /** Max bytes of one received line (lines framing). Default 64 MiB. */
   maxFrameBytes?: number
 }
-
-/**
- * Platform endpoint for `name` scoped to directory `dir`.
- *
- * Unix: `<dir>/<stem>.sock`; when that path does not fit `sun_path` (104 bytes
- * on macOS/BSD, 108 on Linux, including NUL), `/tmp/oms-<euid>/<hash16>.sock`.
- * Windows: `\\.\pipe\oms-<stem>-<hash16(lowercase(resolve(dir)))>`.
- * `stem` is `name` with every char outside `[A-Za-z0-9._-]` replaced by "_".
- * Pure and deterministic: every process computes the same endpoint.
- */
-export declare function ipcEndpoint(dir: string, name: string): string
 
 /** Options for `IpcServer.listen`. */
 export interface IpcListenOptions {
@@ -2935,9 +2976,6 @@ export interface IpcListenOptions {
    */
   maxFrameBytes?: number
 }
-
-/** Kind enum of the backend selected by default for this build target. */
-export declare function isoBackend(): IsoBackendKind
 
 /**
  * Isolation backend identifier. Numeric so the JS side can `switch` on
@@ -2961,16 +2999,6 @@ export declare enum IsoChangeKind {
   Removed = 2
 }
 
-/**
- * Capture the changes between `lower` and `merged`.
- *
- * Uses [`pi_iso::IsolationBackend::diff`]'s default implementation —
- * `git diff` when `merged/.git` exists, otherwise a mtime-skipped tree
- * walk. The backend selection only affects the lifecycle methods; diff
- * behaviour is uniform.
- */
-export declare function isoDiff(lower: string, merged: string): Promise<IsoDiff>
-
 export interface IsoDiff {
   files: Array<IsoFileChange>
 }
@@ -2987,19 +3015,6 @@ export interface IsoFileChange {
   diff?: string
 }
 
-/**
- * True if `message` is an error message produced by [`IsoError::Unavailable`].
- * Use this to distinguish "this backend isn't installed" from a hard
- * failure when handling caught errors on the JS side.
- */
-export declare function isoIsUnavailableError(message: string): boolean
-
-/**
- * Probe whether the requested backend can start on this host. Pass
- * `null`/omit `kind` to probe the platform-native backend.
- */
-export declare function isoProbe(kind?: IsoBackendKind | undefined | null): IsoProbeResult
-
 /** Probe result for a specific isolation backend. */
 export interface IsoProbeResult {
   /** True when the backend's prerequisites are satisfied. */
@@ -3009,15 +3024,6 @@ export interface IsoProbeResult {
   /** Resolved backend kind. */
   kind: IsoBackendKind
 }
-
-/**
- * Pick the best backend available right now.
- *
- * `preferred` is treated as a hint — see [`pi_iso::resolve`] for the exact
- * priority rules. Backend probes may spawn CLIs, so they run on the native
- * blocking pool.
- */
-export declare function isoResolve(preferred?: IsoBackendKind | undefined | null): Promise<IsoResolveResult>
 
 /** Outcome of [`iso_resolve`]. */
 export interface IsoResolveResult {
@@ -3033,6 +3039,61 @@ export interface IsoResolveResult {
   /** Human-readable reason for the fallback, if any. */
   reason?: string
 }
+
+/**
+ * Moves this process's SQLite record locks onto open-file-description locks.
+ *
+ * No other close of the file can release those (see `ofd_locks.rs`). Call it
+ * before the process opens any SQLite database. Returns whether SQLite now
+ * uses them: `false` outside Linux, or when Bun's SQLite is not found.
+ */
+export declare function installSqliteLockShim(): boolean
+
+/**
+ * Platform endpoint for `name` scoped to directory `dir`.
+ *
+ * Unix: `<dir>/<stem>.sock`; when that path does not fit `sun_path` (104 bytes
+ * on macOS/BSD, 108 on Linux, including NUL), `/tmp/oms-<euid>/<hash16>.sock`.
+ * Windows: `\\.\pipe\oms-<stem>-<hash16(lowercase(resolve(dir)))>`.
+ * `stem` is `name` with every char outside `[A-Za-z0-9._-]` replaced by "_".
+ * Pure and deterministic: every process computes the same endpoint.
+ */
+export declare function ipcEndpoint(dir: string, name: string): string
+
+/** Kind enum of the backend selected by default for this build target. */
+export declare function isoBackend(): IsoBackendKind
+
+/**
+ * Capture the changes between `lower` and `merged`.
+ *
+ * Uses [`pi_iso::IsolationBackend::diff`]'s default implementation —
+ * `git diff` when `merged/.git` exists, otherwise a mtime-skipped tree
+ * walk. The backend selection only affects the lifecycle methods; diff
+ * behaviour is uniform.
+ */
+export declare function isoDiff(lower: string, merged: string): Promise<IsoDiff>
+
+/**
+ * True if `message` is an error message produced by [`IsoError::Unavailable`].
+ * Use this to distinguish "this backend isn't installed" from a hard
+ * failure when handling caught errors on the JS side.
+ */
+export declare function isoIsUnavailableError(message: string): boolean
+
+/**
+ * Probe whether the requested backend can start on this host. Pass
+ * `null`/omit `kind` to probe the platform-native backend.
+ */
+export declare function isoProbe(kind?: IsoBackendKind | undefined | null): IsoProbeResult
+
+/**
+ * Pick the best backend available right now.
+ *
+ * `preferred` is treated as a hint — see [`pi_iso::resolve`] for the exact
+ * priority rules. Backend probes may spawn CLIs, so they run on the native
+ * blocking pool.
+ */
+export declare function isoResolve(preferred?: IsoBackendKind | undefined | null): Promise<IsoResolveResult>
 
 /**
  * Materialise `merged` as a writable view of `lower` using the requested
@@ -4754,6 +4815,12 @@ export interface WorkspaceDirectoryError {
   /** Platform error, e.g. `Permission denied (os error 13)`. */
   message: string
 }
+
+/**
+ * Hard-wrap a literal terminal line, using the caller's terminal width
+ * measurement as the stopping column.
+ */
+export declare function wrapLiteralLine(line: string, width: number, tabWidth: number, lineWidth: number): Array<string>
 
 /**
  * Wrap text to a visible width, preserving ANSI escape codes across line

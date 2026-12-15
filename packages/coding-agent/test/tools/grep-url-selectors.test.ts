@@ -78,10 +78,18 @@ describe("GrepTool external URL selectors", () => {
 		const read = new ReadTool(session);
 		const selected = getResultText(await read.execute("read", { path: `${url}:12:raw` }));
 		const ranged = getResultText(await read.execute("range", { path: `${url}:11-13:raw` }));
+		const rawMatch = await new GrepTool(session, { context: 2 }).execute("grep-raw-range", {
+			pattern: "LINE",
+			path: `${url}:12:raw`,
+		});
 
 		expect(match).toContain("*12|REMAINING_TARGET_LINE");
 		expect(selected).toBe("REMAINING_TARGET_LINE");
 		expect(ranged).toBe("BODY_LINE_11\nREMAINING_TARGET_LINE\nBODY_LINE_13");
+		expect(rawMatch.details?.matchCount).toBe(1);
+		expect(getResultText(rawMatch)).toContain("*12|REMAINING_TARGET_LINE");
+		expect(getResultText(rawMatch)).not.toContain("BODY_LINE_");
+		expect(rawMatch.details?.displayContent).not.toContain("BODY_LINE_");
 	});
 
 	it("searches the whole fetched resource when the URL carries the :conflicts selector", async () => {

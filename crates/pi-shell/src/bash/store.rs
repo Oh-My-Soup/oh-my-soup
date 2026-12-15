@@ -404,6 +404,72 @@ impl KeyBuf {
 	}
 }
 
+/// A stored word list.
+///
+/// The vector's owning iterator drops shifted words
+/// without moving the rest. Only its remaining slice is observable, even
+/// in a clone or snapshot; the wire format is still `Vec<BString>`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(from = "Vec<BString>")]
+pub struct Words(std::vec::IntoIter<BString>);
+
+impl Words {
+	/// Apply [`Change::Shift`]. An excessive count leaves the list alone
+	/// and returns `false`. Release the backing allocation when emptied.
+	pub fn shift(&mut self, n: usize) -> bool {
+		if n == 0 || n > self.len() {
+			return n == 0;
+		}
+		if n == self.len() {
+			*self = Self::default();
+		} else {
+			self.0.nth(n - 1);
+		}
+		true
+	}
+}
+
+impl Deref for Words {
+	type Target = [BString];
+
+	#[inline]
+	fn deref(&self) -> &Self::Target {
+		self.0.as_slice()
+	}
+}
+
+impl PartialEq for Words {
+	fn eq(&self, other: &Self) -> bool {
+		**self == **other
+	}
+}
+
+impl Eq for Words {}
+
+impl From<Vec<BString>> for Words {
+	fn from(words: Vec<BString>) -> Self {
+		Self(words.into_iter())
+	}
+}
+
+impl From<Words> for Vec<BString> {
+	fn from(words: Words) -> Self {
+		words.0.collect()
+	}
+}
+
+impl FromIterator<BString> for Words {
+	fn from_iter<T: IntoIterator<Item = BString>>(iter: T) -> Self {
+		iter.into_iter().collect::<Vec<_>>().into()
+	}
+}
+
+impl Serialize for Words {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		(**self).serialize(serializer)
+	}
+}
+
 /// A stored record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Record {
@@ -420,7 +486,7 @@ pub enum Record {
 		/// of a builtin or function call (`IFS=: read …`).
 		func:       Option<BString>,
 		/// The call's positional parameters; `None`: the outer ones apply.
-		positional: Option<Vec<BString>>,
+		positional: Option<Words>,
 		/// What a call into zsh-dialect code or a mode-switching call
 		/// restores when it returns; `None` for a bash call within the bash
 		/// dialect.
@@ -479,7 +545,7 @@ pub enum Record {
 	Misc(BString),
 	/// A list-valued [`MiscKey`] value (positional parameters, `enable`
 	/// lists, history, …).
-	Words(Vec<BString>),
+	Words(Words),
 }
 
 /// zsh sticky emulation (zsh `struct emulation_options`): the emulation
@@ -1473,6 +1539,11 @@ pub enum Change<'a> {
 	/// also deletes every [`Key::Local`] of depth `d`; scopes are pushed
 	/// and popped in stack order.
 	Del(Key<'a>),
+	/// Drop the first `n` positional parameters of [`MiscKey::Positional`]
+	/// or a [`Key::Scope`] with its own parameters. The list must exist
+	/// and contain at least `n` words. Keep an empty scope list distinct
+	/// from inheritance; leave the rest of the record intact.
+	Shift(Key<'a>, usize),
 	/// Replace the value of an existing scalar variable (a [`Record::Var`]
 	/// holding [`VarValue::Str`]), keeping its attributes.
 	SetScalar(Key<'a>, &'a BStr),
@@ -1721,11 +1792,26 @@ mod tests {
 
 	use bstr::{BStr, BString};
 
-	use super::{AssocArray, Attrs, Key, KeyBuf, MiscKey, OptId, TrapKey};
+	use super::{AssocArray, Attrs, Key, KeyBuf, MiscKey, OptId, TrapKey, Words};
 	use crate::bash::{
 		ids::{JobId, Vpid},
 		zshopt::ZshOpt,
 	};
+
+	#[test]
+	fn shifted_words_keep_the_tail_in_place_and_encode_as_a_vector() {
+		let mut words: Words = (1..=4000).map(|i| BString::from(i.to_string())).collect();
+		let last = words[3999..].as_ptr();
+		for _ in 1..4000 {
+			assert!(words.shift(1));
+		}
+		assert_eq!(words.as_ptr(), last);
+		let tail = vec![BString::from("4000")];
+		assert_eq!(&*words, tail.as_slice());
+		let bytes = postcard::to_allocvec(&tail).unwrap();
+		assert_eq!(postcard::to_allocvec(&words).unwrap(), bytes);
+		assert_eq!(postcard::from_bytes::<Words>(&bytes).unwrap(), words);
+	}
 
 	#[test]
 	fn assoc_index_preserves_order_clone_and_snapshot_representation() {

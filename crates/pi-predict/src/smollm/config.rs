@@ -49,7 +49,9 @@ pub trait Decoder: Send {
 	/// device fails; the cache is then empty.
 	fn forward(&mut self, tokens: &[u32], keep_from: usize) -> anyhow::Result<Vec<f32>>;
 	/// Score head or context tokens whose KV stays in the shared prefix.
-	/// Unlike [`Decoder::forward`], this need not make `last_kv` available.
+	/// A single-token call must match [`Decoder::forward`] at the same
+	/// position, so a search row can become the next root. This need not
+	/// make `last_kv` available.
 	///
 	/// # Errors
 	/// Same as [`Decoder::forward`].

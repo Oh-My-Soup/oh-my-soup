@@ -114,14 +114,14 @@ fn get_alias(ctx: &mut Ctx<'_, '_>, name: &[u8], suffix: bool) -> Result<Option<
 /// Words of a [`MiscKey`] list record.
 fn words(ctx: &mut Ctx<'_, '_>, key: MiscKey) -> Result<Vec<BString>, Need> {
 	Ok(match ctx.record(Key::Misc(key))? {
-		Some(Record::Words(w)) => w,
+		Some(Record::Words(w)) => w.into(),
 		_ => Vec::new(),
 	})
 }
 
 /// Replace a [`MiscKey`] list record (removed when empty).
 fn set_words(ctx: &mut Ctx<'_, '_>, key: MiscKey, w: Vec<BString>) {
-	let rec = (!w.is_empty()).then_some(Record::Words(w));
+	let rec = (!w.is_empty()).then_some(Record::Words(w.into()));
 	ctx.store_record(KeyBuf::Misc(key), rec);
 }
 

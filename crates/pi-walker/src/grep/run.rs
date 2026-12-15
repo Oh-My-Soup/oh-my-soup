@@ -8,6 +8,7 @@
 
 use std::{
 	io,
+	ops::RangeInclusive,
 	path::{Path, PathBuf},
 	sync::{
 		Arc,
@@ -27,7 +28,7 @@ use super::{
 };
 use crate::{
 	exec,
-	fs::{Detail, Dir, File, FileInfo, FileType, Fs, Session},
+	fs::{Detail, Dir, File, FileType, Fs, Session},
 	glob::Selector,
 	walk::{self, Action, Entry, Event, Follow, Order, Tree, TreeOptions, WalkError, Worker},
 };
@@ -65,7 +66,7 @@ struct Search<'s, M> {
 	matcher:   &'s M,
 	multiline: bool,
 	spans:     bool,
-	params:    ScanParams,
+	params:    ScanParams<'s>,
 }
 
 /// A searched file with matches.
@@ -90,9 +91,16 @@ const fn units(mode: Mode, count: u64, collected: u64) -> u64 {
 impl<M: Matcher> Search<'_, M> {
 	/// Scans `buf`; a search error counts as a searched file without
 	/// matches, as in pi.
-	fn scan(&self, scanner: &mut Scanner, buf: &[u8], matches: &mut Vec<Match>) -> ScanOutcome {
+	fn scan(
+		&self,
+		scanner: &mut Scanner,
+		buf: &[u8],
+		ranges: Option<&[RangeInclusive<u64>]>,
+		matches: &mut Vec<Match>,
+	) -> ScanOutcome {
+		let params = ScanParams { ranges, ..self.params };
 		scanner
-			.scan(self.matcher, self.multiline, self.spans, buf, &self.params, matches)
+			.scan(self.matcher, self.multiline, self.spans, buf, &params, matches)
 			.unwrap_or_else(|_| {
 				matches.clear();
 				ScanOutcome::default()
@@ -233,11 +241,21 @@ async fn file_root<M: Matcher + Sync>(
 	// One file either matches or not: report it once, as a directory walk
 	// does.
 	let fast = opts.mode == Mode::FilesWithMatches && opts.max_count.is_none() && opts.offset == 0;
-	let params = if fast {
+	let mut params = if fast {
 		ScanParams { cap: Some(1), probe: false, ..search.params }
 	} else {
 		search.params
 	};
+	if params.content && !opts.line_ranges.is_empty() {
+		let absolute;
+		let key = if root.is_absolute() || pi_vfs::is_virtual_path(root) {
+			root
+		} else {
+			absolute = crate::fs::absolute(root).map_err(GrepError::NotFound)?;
+			&absolute
+		};
+		params.ranges = opts.line_ranges.get(key).map(Vec::as_slice);
+	}
 	let mut matches = Vec::new();
 	let outcome = match haystack {
 		Haystack::Bytes => Scanner::default()
@@ -294,7 +312,7 @@ async fn file_root<M: Matcher + Sync>(
 async fn stream_file<M: Matcher + Sync>(
 	matcher: &M,
 	file: &mut File,
-	params: &ScanParams,
+	params: &ScanParams<'_>,
 	matches: &mut Vec<Match>,
 	halt: &AtomicBool,
 ) -> io::Result<ScanOutcome> {
@@ -351,9 +369,12 @@ async fn search_candidate<M: Matcher + Sync>(
 	} else {
 		Outcome::Skipped
 	};
-	let Ok((mut file, info)) = open_candidate(shared, session, rel).await else {
+	let path = shared.fs.join(&shared.root, rel);
+	let Ok((mut file, info)) = session.open_file(&path).await else {
 		return unreadable;
 	};
+	let ranges = shared.ranges_for(|| &path);
+	drop(path);
 	if !prefix && info.size > MAX_FILE_BYTES {
 		return Outcome::Defer;
 	}
@@ -370,7 +391,7 @@ async fn search_candidate<M: Matcher + Sync>(
 		return Outcome::Defer;
 	}
 	let mut matches = Vec::new();
-	let outcome = search.scan(&mut scratch.scanner, &scratch.buf, &mut matches);
+	let outcome = search.scan(&mut scratch.scanner, &scratch.buf, ranges, &mut matches);
 	if outcome.count == 0 {
 		return Outcome::Searched { hit: None, binary_match: outcome.binary_match };
 	}
@@ -535,7 +556,7 @@ struct Shared {
 	multiline: bool,
 	spans:     bool,
 	mode:      Mode,
-	params:    ScanParams,
+	params:    ScanParams<'static>,
 	fs:        Fs,
 	root:      PathBuf,
 	filter:    PathFilter,
@@ -547,6 +568,13 @@ struct Shared {
 type WorkerState = (Scratch, Session);
 
 impl Shared {
+	fn ranges_for<'p>(&self, path: impl FnOnce() -> &'p Path) -> Option<&[RangeInclusive<u64>]> {
+		if !self.params.content || self.opts.line_ranges.is_empty() {
+			return None;
+		}
+		self.opts.line_ranges.get(path()).map(Vec::as_slice)
+	}
+
 	/// A new search worker's state.
 	fn worker(&self) -> WorkerState {
 		(Scratch::default(), walk::take_session(&self.fs))
@@ -613,6 +641,7 @@ pub async fn grep(fs: &Fs, root: &Path, mut opts: GrepOptions) -> Result<GrepRes
 	let mut params = ScanParams {
 		text: file_type == Some(FileType::File),
 		content,
+		ranges: None,
 		before: if content { opts.before } else { 0 },
 		after: if content { opts.after } else { 0 },
 		max_columns: opts.max_columns,
@@ -644,6 +673,11 @@ pub async fn grep(fs: &Fs, root: &Path, mut opts: GrepOptions) -> Result<GrepRes
 		},
 		_ => return Ok(GrepResult::default()),
 	}
+	let root = if content && !opts.line_ranges.is_empty() && file_type == Some(FileType::Dir) {
+		crate::fs::absolute(root).map_err(GrepError::NotFound)?
+	} else {
+		root.to_path_buf()
+	};
 	// The sink stays with this future, so every sender is gone once it
 	// returns even if a search task outlives it.
 	let sink = opts.sink.take();
@@ -656,7 +690,7 @@ pub async fn grep(fs: &Fs, root: &Path, mut opts: GrepOptions) -> Result<GrepRes
 		mode: opts.mode,
 		params,
 		fs: fs.clone(),
-		root: root.to_path_buf(),
+		root,
 		filter,
 		opts,
 		halt,
@@ -703,15 +737,6 @@ pub async fn grep(fs: &Fs, root: &Path, mut opts: GrepOptions) -> Result<GrepRes
 		Some(max) if max > 0 => budgeted(shared, wopts, max).await,
 		_ => unbounded(shared, wopts, sink).await,
 	}
-}
-
-/// Opens the file at walk-relative `rel` for a budgeted pass, by path.
-async fn open_candidate(
-	shared: &Shared,
-	session: &mut Session,
-	rel: &[u8],
-) -> io::Result<(File, FileInfo)> {
-	session.open_file(&shared.fs.join(&shared.root, rel)).await
 }
 
 /// A file the unbounded walk found worth searching.
@@ -823,9 +848,14 @@ async fn search_directory<M: Matcher + Sync>(
 		if shared.halted() {
 			break;
 		}
-		let opened = match dir {
-			Some(dir) => session.open_file_at(dir, candidate.name()).await,
-			None => session.open_file(worker.abs_rel(&candidate.rel)).await,
+		let ranges;
+		let opened = if let Some(dir) = dir {
+			ranges = shared.ranges_for(|| worker.abs_rel(&candidate.rel));
+			session.open_file_at(dir, candidate.name()).await
+		} else {
+			let path = worker.abs_rel(&candidate.rel);
+			ranges = shared.ranges_for(|| path);
+			session.open_file(path).await
 		};
 		let Ok((mut file, info)) = opened else {
 			continue;
@@ -847,7 +877,7 @@ async fn search_directory<M: Matcher + Sync>(
 		}
 		found.searched += 1;
 		let mut matches = Vec::new();
-		let outcome = search.scan(&mut scratch.scanner, &scratch.buf, &mut matches);
+		let outcome = search.scan(&mut scratch.scanner, &scratch.buf, ranges, &mut matches);
 		if outcome.binary_match {
 			found
 				.binary

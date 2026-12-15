@@ -5,10 +5,14 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-use gix::bstr::ByteSlice;
+use gix::{
+	bstr::{BStr, ByteSlice},
+	objs::tree::EntryRef,
+	traverse::tree::{Recorder, Visit, visit::Action},
+};
 
 use super::{
-	GitRepo,
+	GitRepo, PathSelection,
 	open::{load_index_or_empty, status_with_fresh_index},
 };
 use crate::{
@@ -22,6 +26,52 @@ use crate::{
 /// Bytes retained from a porcelain capture that only has to answer "any change
 /// at all?". One status entry is enough; a few KiB leaves room for long paths.
 const DIRTY_PROBE_CAPTURE_LIMIT: usize = 4 * 1024;
+
+/// Use gitoxide's path tracking without recording a path and object ID for
+/// every tree entry. Only selected blobs and links need an owned path.
+struct TreeListing<'a> {
+	tracker:   Recorder,
+	selection: PathSelection<'a>,
+	entries:   Vec<TreeEntry>,
+}
+
+impl Visit for TreeListing<'_> {
+	fn pop_back_tracked_path_and_set_current(&mut self) {
+		self.tracker.pop_back_tracked_path_and_set_current();
+	}
+
+	fn pop_front_tracked_path_and_set_current(&mut self) {
+		self.tracker.pop_front_tracked_path_and_set_current();
+	}
+
+	fn push_back_tracked_path_component(&mut self, component: &BStr) {
+		self.tracker.push_back_tracked_path_component(component);
+	}
+
+	fn push_path_component(&mut self, component: &BStr) {
+		self.tracker.push_path_component(component);
+	}
+
+	fn pop_path_component(&mut self) {
+		self.tracker.pop_path_component();
+	}
+
+	fn visit_tree(&mut self, _: &EntryRef<'_>) -> Action {
+		Action::Continue(true)
+	}
+
+	fn visit_nontree(&mut self, entry: &EntryRef<'_>) -> Action {
+		if entry.mode.is_blob() || entry.mode.is_link() {
+			let path = self.tracker.path().to_str_lossy();
+			if self.selection.matches(&path) {
+				self
+					.entries
+					.push(TreeEntry { path: path.into_owned(), mode: u32::from(entry.mode.value()) });
+			}
+		}
+		Action::Continue(true)
+	}
+}
 
 impl GitRepo {
 	/// Resolve the repository HEAD, preserving an unborn symbolic branch.
@@ -838,13 +888,14 @@ impl GitRepo {
 		if !others {
 			let repo = self.gix()?;
 			let index = load_index_or_empty(&repo, "git ls-files")?;
+			let selection = PathSelection::new(paths.iter());
 			let mut out: Vec<_> = index
 				.entries()
 				.iter()
 				.filter(|e| e.stage() == gix::index::entry::Stage::Unconflicted)
-				.map(|e| bytes_to_path(e.path(&index)))
-				.filter(|path| {
-					paths.is_empty() || paths.iter().any(|wanted| path_matches(path, wanted))
+				.filter_map(|e| {
+					let path = e.path(&index).to_str_lossy();
+					selection.matches(&path).then(|| path.into_owned())
 				})
 				.collect();
 			out.sort();
@@ -913,21 +964,17 @@ impl GitRepo {
 			.map_err(|e| Error::backend("git ls-tree", e))?
 			.peel_to_tree()
 			.map_err(|e| Error::backend("git ls-tree", e))?;
-		let mut out: Vec<_> = tree
+		let mut listing = TreeListing {
+			tracker:   Recorder::default(),
+			selection: PathSelection::new(paths.iter()),
+			entries:   Vec::new(),
+		};
+		tree
 			.traverse()
-			.breadthfirst
-			.files()
-			.map_err(|e| Error::backend("git ls-tree", e))?
-			.into_iter()
-			.filter(|e| e.mode.is_blob() || e.mode.is_link())
-			.map(|e| TreeEntry {
-				path: bytes_to_path(e.filepath.as_bstr()),
-				mode: u32::from(e.mode.value()),
-			})
-			.filter(|e| paths.is_empty() || paths.iter().any(|wanted| path_matches(&e.path, wanted)))
-			.collect();
-		out.sort_by(|a, b| a.path.cmp(&b.path));
-		Ok(out)
+			.breadthfirst(&mut listing)
+			.map_err(|e| Error::backend("git ls-tree", e))?;
+		listing.entries.sort_by(|a, b| a.path.cmp(&b.path));
+		Ok(listing.entries)
 	}
 
 	/// List checked-out submodule paths recursively.
@@ -1368,13 +1415,6 @@ pub(crate) fn literal_pathspec(path: &str) -> String {
 	format!(":(literal){path}")
 }
 
-fn path_matches(path: &str, wanted: &str) -> bool {
-	let wanted = wanted.trim_end_matches('/');
-	path == wanted
-		|| path
-			.strip_prefix(wanted)
-			.is_some_and(|rest| rest.starts_with('/'))
-}
 /// `path =` values from `.gitmodules`, keeping only plain relative paths:
 /// like Git, reject absolute, `.`, and `..` components, which could escape
 /// the checkout or make the recursive walk revisit a parent forever.
@@ -1819,6 +1859,44 @@ mod tests {
 		assert_eq!(repo.remote_url("origin")?.as_deref(), Some("https://example.test/repo"));
 		assert_eq!(repo.lfs_media_dir()?, Some(repo.info().common_dir.join("lfs").join("objects")));
 		assert_eq!(repo.head_watch_target(), repo.info().head_path);
+		Ok(())
+	}
+
+	#[test]
+	fn ls_tree_selects_literal_components_and_lossy_names_without_duplicate_entries() -> TestResult {
+		use gix::objs::{
+			Tree,
+			tree::{Entry, EntryKind},
+		};
+
+		let (_dir, repo) = repo()?;
+		let git = repo.gix()?;
+		let blob = git.write_blob(b"target")?.detach();
+		let entry = |name: &[u8], kind: EntryKind, oid| Entry {
+			filename: name.into(),
+			mode: kind.into(),
+			oid,
+		};
+		let sub = git.write_object(&Tree { entries: vec![entry(b"link", EntryKind::Link, blob)] })?;
+		let tree = git
+			.write_object(&Tree {
+				entries: vec![
+					entry(b"dir", EntryKind::Tree, sub.detach()),
+					entry(b"directory", EntryKind::Blob, blob),
+					entry(b"z\xff", EntryKind::BlobExecutable, blob),
+				],
+			})?
+			.to_string();
+
+		let paths = ["z\u{fffd}", "dir///", "z\u{fffd}/", "d*", ""].map(str::to_owned);
+		assert_eq!(repo.ls_tree(&tree, &paths)?, vec![
+			TreeEntry { path: "dir/link".to_owned(), mode: 0o120000 },
+			TreeEntry { path: "z\u{fffd}".to_owned(), mode: 0o100755 },
+		]);
+		assert_eq!(repo.ls_tree(&tree, &["dir/".to_owned()])?, vec![TreeEntry {
+			path: "dir/link".to_owned(),
+			mode: 0o120000,
+		},]);
 		Ok(())
 	}
 

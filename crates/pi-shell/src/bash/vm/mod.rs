@@ -1606,7 +1606,7 @@ impl Shell {
 			k.root.set_record(
 				cx.store,
 				KeyBuf::Misc(MiscKey::ForeignEnv),
-				Some(Record::Words(foreign)),
+				Some(Record::Words(foreign.into())),
 			);
 		}
 		k.root
@@ -1676,7 +1676,7 @@ impl Shell {
 				k.root.set_record(
 					cx.store,
 					KeyBuf::Misc(MiscKey::ZshEntryIgnored),
-					Some(Record::Words(vec![BString::from(sig.to_string())])),
+					Some(Record::Words(vec![BString::from(sig.to_string())].into())),
 				);
 			}
 			k.root.set_record(
@@ -2838,7 +2838,7 @@ impl ForkEdits {
 		};
 		if !self.foreign_env.is_empty() {
 			let mut foreign = match image.get(Key::Misc(MiscKey::ForeignEnv)) {
-				Some(Record::Words(entries)) => entries.clone(),
+				Some(Record::Words(entries)) => entries.to_vec(),
 				_ => Vec::new(),
 			};
 			for (name, value) in self.foreign_env {
@@ -2854,7 +2854,7 @@ impl ForkEdits {
 					foreign.clear();
 				}
 			}
-			image.put(Key::Misc(MiscKey::ForeignEnv), Record::Words(foreign));
+			image.put(Key::Misc(MiscKey::ForeignEnv), Record::Words(foreign.into()));
 		}
 		for (name, value) in self.env {
 			if is_ident(&name) {
@@ -2873,10 +2873,10 @@ impl ForkEdits {
 			// A copied function scope takes precedence: install the
 			// script's arguments at that level, as `set --` does.
 			match vp.scopes.iter_mut().rev().find(|s| s.positional.is_some()) {
-				Some(scope) => scope.positional = Some(args),
+				Some(scope) => scope.positional = Some(args.into()),
 				None => {
 					if let Some(image) = vp.image.as_mut() {
-						image.put(Key::Misc(MiscKey::Positional), Record::Words(args));
+						image.put(Key::Misc(MiscKey::Positional), Record::Words(args.into()));
 					}
 				},
 			}

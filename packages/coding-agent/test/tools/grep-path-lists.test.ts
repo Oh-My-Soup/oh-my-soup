@@ -13,6 +13,7 @@ import type { ObservableSession, SessionObserverRegistry } from "@oh-my-soup/pi-
 import { initTheme } from "@oh-my-soup/pi-tui/theme";
 import { AgentRegistry } from "@oh-my-soup/pi-coding-agent/registry/agent-registry";
 import type { SessionEntry, SessionTreeNode } from "@oh-my-soup/pi-coding-agent/session/session-entries";
+import { writeTar } from "@oh-my-soup/pi-coding-agent/skillshare/tar";
 import { ToolChoiceQueue } from "@oh-my-soup/pi-coding-agent/session/tool-choice-queue";
 import { createTools, type ToolSession } from "@oh-my-soup/pi-coding-agent/tools";
 import { removeWithRetries } from "@oh-my-soup/pi-utils";
@@ -262,6 +263,54 @@ describe("tool path arrays", () => {
 			expect(details?.fileCount).toBe(2);
 			expect(details?.scopePath).toBe("apps/grep.txt, packages/grep.txt");
 		}
+	});
+
+	it("applies the union of file selectors on overlapping walks without restricting peers", async () => {
+		await Bun.write(
+			path.join(tempDir, "ranges", "hot.txt"),
+			"range-needle excluded\n".repeat(20) + "range-needle selected\n".repeat(4) + "range-needle excluded\n",
+		);
+		await Bun.write(path.join(tempDir, "ranges", "peer.txt"), "range-needle peer\n");
+		const tools = await createTools(
+			createTestSession(tempDir, {
+				settings: Settings.isolated({ "grep.contextBefore": 2, "grep.contextAfter": 2 }),
+			}),
+		);
+		const tool = tools.find(entry => entry.name === "grep");
+		if (!tool) throw new Error("Missing grep tool");
+
+		const result = await tool.execute("range-overlap", {
+			pattern: "range-needle",
+			path: "ranges/;ranges/hot.txt:23-24;ranges/hot.txt:21-23",
+		});
+		const details = result.details as { matchCount: number; displayContent: string; truncated: boolean };
+		expect(details.matchCount).toBe(5);
+		expect(details.truncated).toBe(false);
+		expect(getText(result)).toContain("range-needle peer");
+		expect(getText(result)).not.toContain("excluded");
+		expect(details.displayContent).not.toContain("excluded");
+	});
+
+	it("keeps multiline selectors attached to archive members after path remapping", async () => {
+		const content = new TextEncoder().encode("needle hidden\nbody hidden\n\nneedle kept\nbody private\n");
+		const tar = writeTar([{ path: "note.txt", content, executable: false }]);
+		await Bun.write(path.join(tempDir, "ranges.tar"), tar);
+		await Bun.write(path.join(tempDir, "plain.txt"), "needle peer\nbody public\n\nneedle hidden\nbody hidden\n");
+		const tools = await createTools(createTestSession(tempDir));
+		const tool = tools.find(entry => entry.name === "grep");
+		if (!tool) throw new Error("Missing grep tool");
+
+		const result = await tool.execute("archive-range", {
+			pattern: "needle [a-z]+\\nbody [a-z]+",
+			path: "ranges.tar:note.txt:4-4;plain.txt:1-2",
+		});
+		const details = result.details as { matchCount: number; displayContent: string; files: string[] };
+		expect(details.matchCount).toBe(2);
+		expect(details.files).toContain("ranges.tar:note.txt");
+		expect(getText(result)).toContain("needle kept");
+		expect(getText(result)).toContain("body public");
+		expect(getText(result)).not.toMatch(/hidden|private/);
+		expect(details.displayContent).not.toMatch(/hidden|private/);
 	});
 
 	it("search keeps comma-delimited surviving entries when peers are missing", async () => {

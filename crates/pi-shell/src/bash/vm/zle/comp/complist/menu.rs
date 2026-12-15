@@ -181,7 +181,7 @@ fn cur_match(c: &Comp) -> Option<Cmatch> {
 /// The enabled suffix aliases (zsh `sufaliastab` nodes not disabled).
 fn suffix_aliases(zw: &mut Zw<'_, '_>) -> Vec<BString> {
 	let off = match state::record(zw.cx.store, zw.vp, Key::Misc(MiscKey::ZshDisabledSuffixAliases)) {
-		Ok(Some(Record::Words(w))) => w.clone(),
+		Ok(Some(Record::Words(w))) => w.to_vec(),
 		_ => Vec::new(),
 	};
 	state::scan(&zw.k.root, zw.cx.store, zw.vp, Table::ZshAlias)

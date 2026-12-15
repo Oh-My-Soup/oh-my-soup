@@ -4338,14 +4338,14 @@ fn ignore_async_signals(k: &mut Kernel, cx: &mut Cx<'_>, child: &mut Vproc) {
 	}
 	if child.mode.dialect() != Dialect::Zsh {
 		let mut names = match state::record(cx.store, child, Key::Misc(MiscKey::HardIgnored)) {
-			Ok(Some(Record::Words(names))) => names.clone(),
+			Ok(Some(Record::Words(names))) => names.to_vec(),
 			_ => Vec::new(),
 		};
 		let int = BString::from(Signal::Int.to_string());
 		if !names.contains(&int) {
 			names.push(int);
 		}
-		let record = Record::Words(names);
+		let record = Record::Words(names.into());
 		state::store_record(
 			&mut k.root,
 			cx.store,

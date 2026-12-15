@@ -18,6 +18,7 @@ mod open;
 mod patch;
 mod read;
 use std::{
+	collections::{BTreeSet, HashSet},
 	path::{Path, PathBuf},
 	sync::OnceLock,
 };
@@ -30,6 +31,59 @@ use crate::{
 	error::{Error, Result},
 	types::{GitRepoInfo, LinkedWorktree},
 };
+
+/// Literal repository-relative paths. A directory selects its descendants,
+/// but not siblings whose names share its prefix. Only `/` separates names.
+enum PathSelection<'a> {
+	All,
+	Small {
+		paths: [&'a str; 4],
+		len:   usize,
+	},
+	Indexed(HashSet<&'a str>),
+	/// Staging already has a deduplicated set without trailing slashes.
+	Normalized(&'a BTreeSet<String>),
+}
+
+impl<'a> PathSelection<'a> {
+	fn new(paths: impl ExactSizeIterator<Item = &'a String>) -> Self {
+		let len = paths.len();
+		if len == 0 {
+			return Self::All;
+		}
+		let trimmed = paths.map(|path| path.trim_end_matches('/'));
+		let mut small = [""; 4];
+		if len <= small.len() {
+			for (slot, path) in small.iter_mut().zip(trimmed) {
+				*slot = path;
+			}
+			Self::Small { paths: small, len }
+		} else {
+			Self::Indexed(trimmed.collect())
+		}
+	}
+
+	#[inline]
+	fn matches(&self, path: &str) -> bool {
+		match self {
+			Self::All => true,
+			Self::Small { paths, len } => paths[..*len].iter().any(|wanted| {
+				path
+					.strip_prefix(*wanted)
+					.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+			}),
+			Self::Indexed(paths) => path_or_ancestor(path, |name| paths.contains(name)),
+			Self::Normalized(paths) => path_or_ancestor(path, |name| paths.contains(name)),
+		}
+	}
+}
+
+fn path_or_ancestor(path: &str, contains: impl Fn(&str) -> bool) -> bool {
+	contains(path)
+		|| path
+			.match_indices('/')
+			.any(|(end, _)| contains(&path[..end]))
+}
 
 /// An opened git repository.
 ///

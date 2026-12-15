@@ -5,6 +5,8 @@
 ### Added
 
 - SmolLM2 word completion now uses Vulkan on compatible Windows and Linux GPUs without requiring a Slang SDK. Set `PI_SMOLLM_DEVICE=cpu` to use the CPU.
+- Added per-file `grep` line ranges, `astMatchGroups` for checking multiple pattern groups, and `wrapLiteralLine` for hard-wrapping terminal text.
+- Added `diffBatch` for ordered file comparisons and line similarity. Large workloads can use Vulkan on Windows and Linux, with automatic CPU fallback.
 
 ### Changed
 
@@ -15,6 +17,8 @@
 - Reduced memory use when applying multi-hunk edits, comparing large documents, and searching virtual files or paged syntax matches.
 - Sped up repeated shell substitutions, here-documents, `sed` replacements, `jq` captures, and ANSI text wrapping.
 - Reduced copying in live audio, SmolLM2 prediction, repository status and diff calculations.
+- Sped up large rewrites, stale edit recovery, shell `shift` loops and Git tree lookups with many selected paths.
+- SmolLM2 can reuse scored completions when starting the next word and normalizes Vulkan scores in device memory.
 
 ## [18.20.3] - 2026-11-16
 

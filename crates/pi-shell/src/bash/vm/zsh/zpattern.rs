@@ -67,7 +67,7 @@ pub fn opts(ex: &mut Expander<'_, '_>) -> X<Opts> {
 	if let Some(Record::Words(w)) =
 		state::record(ex.cx.store, ex.vp, Key::Misc(MiscKey::ZshPatDisables))?
 	{
-		for name in w {
+		for name in w.iter() {
 			if let Some(d) = Disables::from_name(name) {
 				disables = disables | d;
 			}

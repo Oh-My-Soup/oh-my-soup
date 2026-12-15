@@ -1,5 +1,71 @@
 import { describe, expect, it } from "bun:test";
-import { visibleWidth, wrapTextWithAnsi } from "@oh-my-soup/pi-tui/utils";
+import {
+	encodeTextSized,
+	getHangulCompatibilityJamoWidth,
+	setHangulCompatibilityJamoWidth,
+	sliceWithWidth,
+	visibleWidth,
+	wrapLiteralLine,
+	wrapTextWithAnsi,
+} from "@oh-my-soup/pi-tui/utils";
+
+describe("wrapLiteralLine", () => {
+	function slicedRows(line: string, width: number): string[] {
+		const columns = Math.max(1, width);
+		const total = visibleWidth(line);
+		if (total === 0) return [""];
+		const rows: string[] = [];
+		for (let start = 0; start < total;) {
+			let part = sliceWithWidth(line, start, columns, true);
+			if (!part.width) part = sliceWithWidth(line, start, columns);
+			rows.push(part.text);
+			start += Math.max(1, part.width);
+		}
+		return rows;
+	}
+
+	it("retains whitespace and oversized graphemes without word wrapping", () => {
+		expect(wrapLiteralLine("a bc  ", 3)).toEqual(["a b", "c  "]);
+		expect(wrapLiteralLine("a\t界e\u0301 ", 1)).toEqual(["a", "\t", "界", "e\u0301", " "]);
+		expect(wrapLiteralLine("\x1b[31m\x1b[0m", 2)).toEqual([""]);
+		expect(wrapLiteralLine("", 0)).toEqual([""]);
+	});
+
+	it("matches strict slices and oversized fallback at each column boundary", () => {
+		for (const line of [
+			"\u200ba\u200b界\u200b\tb",
+			"👩‍💻⚠️e\u0301\ud800x\udc00",
+			"\x1b[31mabc界d\x1b[0m\x1b[4mef\x1b[24m",
+			"\x1b]8;;https://example.org\x07link\x1b]8;;\x07  tail",
+			"\x1b[1ma\u200b\x1b[22m界\tb\x1b",
+			`a${encodeTextSized("界ab", { scale: 2 })}b`,
+			`\x1b[31m${encodeTextSized("a界b", { widthCells: 7 })}\x1b[0mcd`,
+			`${encodeTextSized("abc", { scale: 3 })}${encodeTextSized("👩‍💻x", { scale: 2 })}z`,
+		]) {
+			for (const width of [0, 1, 2, 3, 5, 8, 16]) {
+				expect(wrapLiteralLine(line, width)).toEqual(slicedRows(line, width));
+			}
+		}
+	});
+
+	it("uses the active compatibility jamo width", () => {
+		const previous = getHangulCompatibilityJamoWidth();
+		try {
+			for (const mode of [1, 2, "unicode"] as const) {
+				setHangulCompatibilityJamoWidth(mode);
+				const line = "ㄱaㄴ\u3164ㄷ";
+				expect(wrapLiteralLine(line, 2)).toEqual(slicedRows(line, 2));
+			}
+		} finally {
+			setHangulCompatibilityJamoWidth(previous);
+		}
+	});
+
+	it("reflows a long terminal row without losing a boundary", () => {
+		const row = "0123456789".repeat(10);
+		expect(wrapLiteralLine(row.repeat(1000), 100)).toEqual(Array(1000).fill(row));
+	});
+});
 
 describe("wrapTextWithAnsi", () => {
 	describe("underline styling", () => {

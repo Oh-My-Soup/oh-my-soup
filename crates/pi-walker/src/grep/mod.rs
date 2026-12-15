@@ -37,7 +37,13 @@ mod scan;
 mod tests;
 mod types;
 
-use std::{fmt, io, path::Path, sync::Arc};
+use std::{
+	collections::HashMap,
+	fmt, io,
+	ops::RangeInclusive,
+	path::{Path, PathBuf},
+	sync::Arc,
+};
 
 pub use engine::{Engine, EngineError, pcre2_jit_enabled};
 use scan::{ScanParams, Scanner};
@@ -142,6 +148,7 @@ pub fn search(
 	let params = ScanParams {
 		text:        false,
 		content:     content_mode,
+		ranges:      None,
 		before:      if content_mode { opts.before } else { 0 },
 		after:       if content_mode { opts.after } else { 0 },
 		max_columns: opts.max_columns,
@@ -197,6 +204,10 @@ pub struct GrepOptions {
 	pub file_type:          Option<String>,
 	/// What to report.
 	pub mode:               Mode,
+	/// Content matches must start in these sorted, disjoint, 1-based ranges;
+	/// context lines must also be in range. Keys are [`crate::fs::absolute`]
+	/// paths (including provider URLs); absent files are unrestricted.
+	pub line_ranges:        HashMap<PathBuf, Vec<RangeInclusive<u64>>>,
 	/// Context lines before each match ([`Mode::Content`]).
 	pub before:             usize,
 	/// Context lines after each match ([`Mode::Content`]).
@@ -233,6 +244,7 @@ impl GrepOptions {
 			exclude: Vec::new(),
 			file_type: None,
 			mode: Mode::Content,
+			line_ranges: HashMap::new(),
 			before: 0,
 			after: 0,
 			max_columns: None,

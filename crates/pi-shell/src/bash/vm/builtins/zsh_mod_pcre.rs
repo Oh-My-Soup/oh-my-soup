@@ -68,7 +68,7 @@ fn utf8_enabled(ctx: &mut Ctx<'_, '_>) -> Result<bool, Need> {
 /// The shell's compiled pattern (`pcre_pattern`): options and text.
 fn current(ctx: &mut Ctx<'_, '_>) -> Result<Option<(u32, BString)>, Need> {
 	Ok(match ctx.record(Key::Misc(MiscKey::ZshPcre))? {
-		Some(Record::Words(w)) => match w.as_slice() {
+		Some(Record::Words(w)) => match &*w {
 			[opts, pat] => opts
 				.to_str()
 				.ok()
@@ -113,7 +113,7 @@ pub fn pcre_compile(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		ctx.usage(format!("error in regex: {}", e.message()));
 		return done(1);
 	}
-	let rec = Record::Words(vec![BString::from(opts.to_string()), BString::from(target)]);
+	let rec = Record::Words(vec![BString::from(opts.to_string()), BString::from(target)].into());
 	ctx.store_record(KeyBuf::Misc(MiscKey::ZshPcre), Some(rec));
 	done(0)
 }

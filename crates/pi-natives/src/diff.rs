@@ -47,6 +47,26 @@ pub struct DiffRun {
 	pub removed: bool,
 }
 
+/// Complete source texts for one comparison in `diffBatch`.
+#[napi(object, object_to_js = false)]
+pub struct DiffBatchPair<'env> {
+	pub old_text: JsString<'env>,
+	pub new_text: JsString<'env>,
+}
+
+/// One comparison in input order.
+#[napi(object)]
+pub struct DiffBatchResult {
+	/// `diffLines` alignment without text, or empty in similarity-only mode.
+	pub runs:        Vec<DiffRun>,
+	/// Twice the shared UTF-16 length divided by the total length, or 1 for
+	/// two empty texts. Matches count repeated lines only up to the lower
+	/// frequency, regardless of order.
+	pub similarity:  f64,
+	/// Whether Vulkan matched this pair's lines.
+	pub used_vulkan: bool,
+}
+
 /// One hunk of a unified diff, matching jsdiff `structuredPatch` hunks.
 #[napi(object)]
 pub struct PatchHunk {
@@ -147,11 +167,90 @@ pub fn diff_line_runs(old_text: JsString, new_text: JsString) -> Result<Vec<Diff
 fn diff_line_runs_impl(old_text: &[u16], new_text: &[u16]) -> Vec<DiffRun> {
 	let old_tokens: Vec<&[u16]> = old_text.split(|&unit| unit == LF).collect();
 	let new_tokens: Vec<&[u16]> = new_text.split(|&unit| unit == LF).collect();
-	let (old_ids, new_ids) = pi_diff::intern(&old_tokens, &new_tokens);
-	pi_diff::myers_diff(&old_ids, &new_ids)
+	expose_runs(pi_diff::diff_text_tokens(&old_tokens, &new_tokens))
+}
+
+fn expose_runs(runs: Vec<pi_diff::Run>) -> Vec<DiffRun> {
+	runs
 		.into_iter()
 		.map(|run| DiffRun { count: run.count, added: run.added, removed: run.removed })
 		.collect()
+}
+
+/// Compare complete texts off the JavaScript thread. Lines include their
+/// terminators as in `diffLines`. Set `similarityOnly` to skip Myers alignment.
+#[napi]
+pub fn diff_batch(
+	#[napi(ts_arg_type = "Array<DiffBatchPair>")] pairs: Array,
+	similarity_only: Option<bool>,
+) -> Result<task::Promise<Vec<DiffBatchResult>>> {
+	// Only the packed UTF-16 contents and offsets may cross the thread boundary.
+	let mut units = Vec::new();
+	let mut spans = Vec::with_capacity((pairs.len() as usize).min(256));
+	for index in 0..pairs.len() {
+		let pair = pairs
+			.get::<DiffBatchPair<'_>>(index)?
+			.ok_or_else(|| Error::from_reason("pairs changed during diffBatch"))?;
+		spans
+			.try_reserve(1)
+			.map_err(|_| Error::from_reason("Cannot allocate diffBatch spans"))?;
+		let old = js::utf16_append(pair.old_text, &mut units)?;
+		let new = js::utf16_append(pair.new_text, &mut units)?;
+		spans.push((old, new));
+	}
+
+	Ok(task::blocking("diff.batch", (), move |_| {
+		let mode = if similarity_only.unwrap_or(false) {
+			pi_diff::BatchMode::Similarity
+		} else {
+			pi_diff::BatchMode::Both
+		};
+		// Keep a full submission together for ordinary files. Finish the window
+		// after a line-heavy pair crosses the token budget; never split a file.
+		const MAX_FILES: usize = 1024;
+		const MAX_UNITS: usize = 16 << 20;
+		const MAX_LINES: usize = 1 << 20;
+		let mut results = Vec::with_capacity(spans.len());
+		let mut tokens = Vec::with_capacity(spans.len().min(MAX_FILES));
+		let mut remaining = spans.into_iter().peekable();
+		while remaining.peek().is_some() {
+			let mut size = 0;
+			let mut lines = 0;
+			while tokens.len() < MAX_FILES && lines < MAX_LINES {
+				let Some((old, new)) = remaining.next_if(|(old, new)| {
+					tokens.is_empty() || size + old.len() + new.len() <= MAX_UNITS
+				}) else {
+					break;
+				};
+				let (old, new) = (&units[old], &units[new]);
+				size += old.len() + new.len();
+				if mode == pi_diff::BatchMode::Similarity && old == new {
+					// Empty/empty also scores 1 without dispatch or alignment.
+					tokens.push((Vec::new(), Vec::new()));
+				} else {
+					let old = pi_diff::line_tokens_u16(old);
+					let new = pi_diff::line_tokens_u16(new);
+					lines += old.len() + new.len();
+					tokens.push((old, new));
+				}
+			}
+			let pairs: Vec<_> = tokens
+				.iter()
+				.map(|(old, new)| (old.as_slice(), new.as_slice()))
+				.collect();
+			results.extend(pi_diff::diff_batch(&pairs, mode).into_iter().map(|result| {
+				DiffBatchResult {
+					runs:        expose_runs(result.runs),
+					similarity:  result
+						.similarity
+						.expect("both diffBatch modes request similarity"),
+					used_vulkan: result.used_vulkan,
+				}
+			}));
+			tokens.clear();
+		}
+		Ok(results)
+	}))
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -515,18 +614,14 @@ fn read_file_into_stream(
 fn stream_result(old_text: &[u16], new_text: &[u16], context: Option<u32>) -> DiffStreamResult {
 	let old_tokens = pi_diff::line_tokens_u16(old_text);
 	let new_tokens = pi_diff::line_tokens_u16(new_text);
-	let runs = pi_diff::line_runs_u16(old_text, new_text);
-	let exposed_runs = runs
-		.iter()
-		.map(|run| DiffRun { count: run.count, added: run.added, removed: run.removed })
-		.collect();
+	let runs = pi_diff::diff_text_tokens(&old_tokens, &new_tokens);
 	let hunks =
 		pi_diff::structured_patch_hunks_from_runs_u16(context, &old_tokens, &new_tokens, &runs)
 			.into_iter()
 			.map(patch_hunk)
 			.collect();
 	DiffStreamResult {
-		runs: exposed_runs,
+		runs: expose_runs(runs),
 		hunks,
 		old_ends_newline: old_text.last() == Some(&LF),
 		new_ends_newline: new_text.last() == Some(&LF),
@@ -606,6 +701,13 @@ mod tests {
 
 	fn u16s(text: &str) -> Vec<u16> {
 		text.encode_utf16().collect()
+	}
+
+	#[test]
+	fn line_number_runs_keep_empty_and_trailing_split_tokens() {
+		let runs = diff_line_runs_impl(&u16s("a\n\nb"), &u16s("a\n\nb\n"));
+		let shape: Vec<_> = runs.iter().map(|r| (r.count, r.added, r.removed)).collect();
+		assert_eq!(shape, [(3, false, false), (1, true, false)]);
 	}
 
 	#[test]

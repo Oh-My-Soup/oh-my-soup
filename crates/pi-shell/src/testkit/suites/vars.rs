@@ -16,6 +16,63 @@ fn run(src: &str) -> (String, String) {
 }
 
 #[test]
+fn shift_preserves_the_live_tail_across_scopes_forks_and_snapshots() {
+	let src = br#"set -- drop -x value 'two words' '' last
+shift
+getopts x: opt
+echo "$opt:$OPTARG:$OPTIND"
+shift "$((OPTIND - 1))"
+( shift; printf 'child:<%s>\n' "$@" )
+f() {
+    shift
+    ( shift; echo "nested:$#:$1" )
+    . /work/args ignore sourced
+    echo "function:$#:$1"
+    shift "$#"
+    echo "empty:$#:${1-unset}"
+}
+f ignore local tail
+printf 'root:<%s>\n' "$@"
+. /work/args ignore kept
+echo "after:$#:$1"
+set -- reset
+echo "reset:$#:$1""#;
+	for fault in [Fault::None, Fault::Snapshot { every: 1 }] {
+		let fs = MemFs::new();
+		fs.add_file("/work/args", b"shift; echo \"source:$#:$1\"\n", 0o644);
+		let out = run_script(FakeHost::new().with_fs(fs), src, &[], fault);
+		assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+		assert_eq!(
+			String::from_utf8_lossy(&out.stdout),
+			concat!(
+				"x:value:3\n",
+				"child:<>\nchild:<last>\n",
+				"nested:1:tail\nsource:1:sourced\n",
+				"function:2:local\nempty:0:unset\n",
+				"root:<two words>\nroot:<>\nroot:<last>\n",
+				"source:1:kept\nafter:1:kept\nreset:1:reset\n",
+			)
+		);
+	}
+}
+
+#[test]
+fn shift_zero_and_failures_leave_the_remaining_arguments_unchanged() {
+	let (out, err) = run(
+		"set -- a b; shift; shift -- 0; echo $?; shift 2; echo $?; shopt -s shift_verbose; shift 2; \
+		 echo $?; shift -1; echo $?; shift bad; echo $?; shift 1 2; echo $?; echo \"$#:$1\"; shift; \
+		 shift 0; echo \"$?:$#\"",
+	);
+	assert_eq!(out, "0\n1\n1\n1\n2\n2\n1:b\n0:0\n");
+	assert_eq!(
+		err,
+		"bash: line 1: shift: 2: shift count out of range\nbash: line 1: shift: -1: shift count out \
+		 of range\nbash: line 1: shift: bad: numeric argument required\nbash: line 1: shift: too \
+		 many arguments\n"
+	);
+}
+
+#[test]
 fn background_children_keep_each_loop_value() {
 	let (out, err) = run("for h in alpha beta; do ( echo \"bg:$h\" ) & done; wait");
 	let mut lines: Vec<_> = out.lines().collect();

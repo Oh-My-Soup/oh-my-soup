@@ -364,7 +364,7 @@ pub fn leave_call(
 		&& pat_disables(store, vp)? != saved.pat_disables
 	{
 		let words = saved.pat_disables.clone();
-		let rec = (!words.is_empty()).then_some(Record::Words(words));
+		let rec = (!words.is_empty()).then_some(Record::Words(words.into()));
 		state::store_record(root, store, vp, KeyBuf::Misc(MiscKey::ZshPatDisables), rec);
 	}
 	if saved.restore_sticky {
@@ -441,7 +441,7 @@ pub fn save_for_emulate(
 /// The pattern features `disable -p` has turned off for `vp`.
 fn pat_disables(store: &mut dyn StateStore, vp: &Vproc) -> Result<Vec<BString>, StoreError> {
 	Ok(match state::record(store, vp, Key::Misc(MiscKey::ZshPatDisables))? {
-		Some(Record::Words(w)) => w.clone(),
+		Some(Record::Words(w)) => w.to_vec(),
 		_ => Vec::new(),
 	})
 }
