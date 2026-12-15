@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.1.0] - 2026-12-15
+
 ### Added
 
 - Run Parakeet and streaming Nemotron dictation on Vulkan with the Slang SDK on Windows and Linux. Set `PI_STT_DEVICE=vulkan` to require GPU inference or `cpu` to use Sherpa.

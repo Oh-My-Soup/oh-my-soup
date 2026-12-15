@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.1.0] - 2026-12-15
+
 ### Added
 
 - SmolLM2 word completion now uses Vulkan on compatible Windows and Linux GPUs without requiring a Slang SDK. Set `PI_SMOLLM_DEVICE=cpu` to use the CPU.

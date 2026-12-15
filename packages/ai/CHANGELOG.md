@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.1.0] - 2026-12-15
+
 ### Changed
 
 - Reduced memory copying for large Antigravity prompts and streamed responses.

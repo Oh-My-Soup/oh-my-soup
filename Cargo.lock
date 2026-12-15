@@ -6502,7 +6502,7 @@ dependencies = [
 
 [[package]]
 name = "pi-ast"
-version = "19.0.0"
+version = "19.1.0"
 dependencies = [
  "anyhow",
  "ast-grep-core",
@@ -6550,7 +6550,7 @@ dependencies = [
 
 [[package]]
 name = "pi-builtins"
-version = "19.0.0"
+version = "19.1.0"
 dependencies = [
  "ansi-width",
  "anyhow",
@@ -6636,7 +6636,7 @@ dependencies = [
 
 [[package]]
 name = "pi-diff"
-version = "19.0.0"
+version = "19.1.0"
 dependencies = [
  "anyhow",
  "pi-vulkan",
@@ -6644,7 +6644,7 @@ dependencies = [
 
 [[package]]
 name = "pi-edit"
-version = "19.0.0"
+version = "19.1.0"
 dependencies = [
  "async-trait",
  "parking_lot",
@@ -6688,7 +6688,7 @@ dependencies = [
 
 [[package]]
 name = "pi-iso"
-version = "19.0.0"
+version = "19.1.0"
 dependencies = [
  "async-trait",
  "libc",
@@ -6700,7 +6700,7 @@ dependencies = [
 
 [[package]]
 name = "pi-natives"
-version = "19.0.0"
+version = "19.1.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -6807,7 +6807,7 @@ dependencies = [
 
 [[package]]
 name = "pi-predict"
-version = "19.0.0"
+version = "19.1.0"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -6826,7 +6826,7 @@ dependencies = [
 
 [[package]]
 name = "pi-shell"
-version = "19.0.0"
+version = "19.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6864,7 +6864,7 @@ dependencies = [
 
 [[package]]
 name = "pi-vcs"
-version = "19.0.0"
+version = "19.1.0"
 dependencies = [
  "futures",
  "gix",
@@ -6880,7 +6880,7 @@ dependencies = [
 
 [[package]]
 name = "pi-vfs"
-version = "19.0.0"
+version = "19.1.0"
 dependencies = [
  "async-trait",
  "libc",
@@ -6893,7 +6893,7 @@ dependencies = [
 
 [[package]]
 name = "pi-voice"
-version = "19.0.0"
+version = "19.1.0"
 dependencies = [
  "bytes",
  "flume",
@@ -6907,7 +6907,7 @@ dependencies = [
 
 [[package]]
 name = "pi-vulkan"
-version = "19.0.0"
+version = "19.1.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -6915,7 +6915,7 @@ dependencies = [
 
 [[package]]
 name = "pi-walker"
-version = "19.0.0"
+version = "19.1.0"
 dependencies = [
  "async-trait",
  "flume",
