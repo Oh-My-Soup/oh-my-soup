@@ -47,8 +47,7 @@ describe("createTools", () => {
 	});
 
 	it("creates all builtin tools by default", async () => {
-		// xdev mounting (default-on) would unmount discoverables like lsp and
-		// web_search into xd://; disable it to assert the full builtin set.
+		// Disable mounting to inspect all enabled built-ins in one list.
 		const session = createTestSession({ settings: createSettingsWithOverrides({ "tools.xdev": false }) });
 		const tools = await createTools(session);
 		const names = tools.map(t => t.name);
@@ -160,13 +159,22 @@ describe("createTools", () => {
 		expect(names).toEqual(["read", "write"]);
 	});
 
-	it("creates xd:// presentation state without remounting explicitly requested built-ins", async () => {
-		const session = createTestSession();
-		const tools = await createTools(session, ["read", "lsp", "write"]);
+	it("keeps core tools direct and promotes remaining devices only when explicitly requested", async () => {
+		const direct = ["read", "write", "lsp", "slice", "impact", "verify", "recall"];
+		const allowed = [...direct, "context", "reflect"];
+		const session = createTestSession({
+			settings: createSettingsWithOverrides({ "tools.xdev": true, "memory.backend": "mnemopi" }),
+			toolAllowlist: allowed,
+		});
+		const tools = await createTools(session);
+		expect(tools.map(tool => tool.name).sort()).toEqual(direct.sort());
+		expect(session.xdev?.mountedNames).toEqual(new Set(["context", "reflect"]));
+
+		const explicit = await createTools(session, allowed);
 
 		expect(session.xdev).toBeDefined();
 		expect(session.xdev?.mountedNames.size).toBe(0);
-		expect(tools.map(tool => tool.name)).toEqual(["read", "lsp", "write"]);
+		expect(explicit.map(tool => tool.name)).toEqual(allowed);
 	});
 
 	it("grants a device-only xd:// transport write when an explicit list keeps read but omits write", async () => {

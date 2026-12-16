@@ -40,7 +40,7 @@ describe("issue #5764: registerTool loadMode default", () => {
 		expect(isMountableUnderXdev({ name: "read", loadMode: "discoverable" })).toBe(false);
 		expect(isMountableUnderXdev({ name: "write", loadMode: "discoverable" })).toBe(false);
 		// A genuinely discoverable tool still mounts.
-		expect(isMountableUnderXdev({ name: "lsp", loadMode: "discoverable" })).toBe(true);
+		expect(isMountableUnderXdev({ name: "context", loadMode: "discoverable" })).toBe(true);
 	});
 
 	it("defaults omitted loadMode to essential for essential built-in names, discoverable otherwise", () => {

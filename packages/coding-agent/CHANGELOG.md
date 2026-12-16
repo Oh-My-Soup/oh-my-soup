@@ -8,9 +8,10 @@
 
 ### Added
 
-- Explore changes with `xd://slice` (`inspect:true` for types and consumers), `xd://impact` for downstream dependencies and tests, and `xd://context` for changed or unseen lines.
-- Plan or run affected checks with `xd://verify` (`gate:true` for formatting, lint, types and focused tests), check shared TypeScript APIs with `xd://contract`, and replay reads and plans on disposable files with `xd://probe`.
+- Explore changes with `slice` (`inspect:true` for types and consumers), `impact` for downstream dependencies and tests, and `xd://context` for changed or unseen lines.
+- Plan or run affected checks with `verify` (`gate:true` for formatting, lint, types and focused tests), check shared TypeScript APIs with `xd://contract`, and replay reads and plans on disposable files with `xd://probe`.
 - Map a subsystem with `xd://survey`, review uncommitted work by agent with `xd://changes`, and compare saved output with `xd://digest` without rerunning commands.
+- Share verification evidence across agents. Preview matching results with `verify` and `plan:true`, or use `reuse:true` to accept a matching pass for unchanged discovered inputs. Gates, baselines and explicit commands still run.
 - Resolve local toolchains with `xd://environment` for `bash` and `xd://bench`. Compare exact outputs or measure interleaved runs with `xd://bench`.
 - Mnemopi now compares related claims using embeddings and the memory model, with optional higher-reasoning review for uncertain conflicts. Use `mnemopi.contradictionMode` to preview decisions in `shadow` or turn them `off`.
 - Mnemopi learns from local tests (including filtered runs and tests through a caller), builds, diagnostics and independently checked subagent edits. `/memory stats` separates observations from evidence eligible for recall trials.
@@ -18,6 +19,7 @@
 
 ### Changed
 
+- Call `lsp`, `slice`, `impact`, `verify` and, when enabled, `recall` directly without first looking up their `xd://` schemas.
 - Mnemopi prioritizes saved decisions, shows matching passages in long transcripts and skips weak matches. Local embeddings can rerank the visible passages.
 - Lessons can earn partial credit for distinctive API calls and unambiguous multi-file checks.
 - Local text, dictation and speech synthesis now use OMS GPU kernels with CPU fallback, without installing ONNX Runtime.

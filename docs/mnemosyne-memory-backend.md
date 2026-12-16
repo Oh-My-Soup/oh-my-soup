@@ -30,7 +30,7 @@ Recalled memory is background context, not instructions. Current user messages a
 
 ## Agent tools
 
-Selecting Mnemopi makes these discoverable tools available:
+Selecting Mnemopi makes `recall` available directly. With `tools.xdev` on, the other memory tools below mount as devices by default:
 
 - `recall` — search scoped memories. Results are previews and include memory IDs.
 - `retain` — store durable facts explicitly.

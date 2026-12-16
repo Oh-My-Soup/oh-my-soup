@@ -54,7 +54,9 @@ import { ToolError } from "@oh-my-soup/pi-tui/tools/tool-errors";
  * (which have no notion of the `xd://` protocol) so hiding it behind dispatch
  * makes it unreachable in practice (issue #5973). `yield` terminates structured
  * subagent runs and must stay directly callable — each loses its harness
- * integration or usability if hidden behind dispatch.
+ * integration or usability if hidden behind dispatch. Keep code navigation,
+ * change analysis, verification and memory lookup directly callable too.
+ * These pins affect presentation only, never which tools a session grants.
  */
 export const XDEV_KEEP_TOP_LEVEL: Record<string, true> = {
 	todo: true,
@@ -62,6 +64,11 @@ export const XDEV_KEEP_TOP_LEVEL: Record<string, true> = {
 	ask: true,
 	grep: true,
 	web_search: true,
+	lsp: true,
+	slice: true,
+	impact: true,
+	verify: true,
+	recall: true,
 };
 
 /**

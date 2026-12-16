@@ -2,7 +2,7 @@
 
 > Read an editable declaration with its dependencies and likely callers. Use [impact](impact.md) instead to trace downstream files and tests.
 
-Discoverable, read-only. Read `xd://slice` for the live schema, then `write` one JSON payload as `content` to that URI. Approval covers a workspace tree search, even with `file` set. See [shared graph scope and limits](impact.md#workspace-graph).
+Call `slice` directly, even with `tools.xdev` enabled. Read approval covers a workspace tree search, even with `file` set. See [shared graph scope and limits](impact.md#workspace-graph).
 
 ## Selecting a target (slice and impact)
 

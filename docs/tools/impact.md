@@ -2,7 +2,7 @@
 
 > Trace downstream consumers, likely affected tests and contract boundaries before changing a symbol or file.
 
-Discoverable, read-only. Read `xd://impact` for the live schema, then `write` one JSON payload as `content` to that URI. Approval covers a workspace tree search. Use the same [target selection](slice.md#selecting-a-target-slice-and-impact) as `slice`.
+Call `impact` directly, even with `tools.xdev` enabled. Read approval covers a workspace tree search. Use the same [target selection](slice.md#selecting-a-target-slice-and-impact) as `slice`.
 
 ```json
 {"target":"SliceTool.execute","file":"packages/coding-agent/src/tools/insight/slice.ts","depth":1}

@@ -2,7 +2,7 @@
 
 > Preview or run focused checks, then compare failures across edits.
 
-Read `xd://verify` for the schema. Write one JSON object per call to `xd://verify` (discoverable, `exec` approval).
+Call `verify` directly with one JSON object per call (`exec` approval), even with `tools.xdev` enabled.
 
 ## Plan and run
 
