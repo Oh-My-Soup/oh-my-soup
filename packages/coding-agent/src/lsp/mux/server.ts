@@ -742,5 +742,3 @@ export function startLspMuxThread(): void {
 		return () => server.shutdown().finally(presence.close);
 	});
 }
-
-if (!Bun.isMainThread && Bun.main === import.meta.path) startLspMuxThread();

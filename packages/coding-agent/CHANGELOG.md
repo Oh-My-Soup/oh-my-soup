@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the shared language-server mux, blob broker and word autocomplete daemon failing to start in npm installs.
+
 ## [19.1.0] - 2026-12-15
 
 ### Added

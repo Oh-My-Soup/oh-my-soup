@@ -388,5 +388,3 @@ class TextPredictDaemon {
 export function startTextPredictThread(): void {
 	serveInThread(({ agentDir, endpoint }) => new TextPredictDaemon(agentDir).start(endpoint));
 }
-
-if (!Bun.isMainThread && Bun.main === import.meta.path) startTextPredictThread();

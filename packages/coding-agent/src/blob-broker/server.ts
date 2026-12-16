@@ -182,5 +182,3 @@ export function startBlobBrokerThread(): void {
 		}
 	});
 }
-
-if (!Bun.isMainThread && Bun.main === import.meta.path) startBlobBrokerThread();

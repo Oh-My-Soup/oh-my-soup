@@ -214,7 +214,7 @@ async function probeMux(endpoint: string): Promise<boolean> {
 function ensureMux(endpoint: string, projectDir: string, runtimeDir: string, timeoutMs: number): Promise<void> {
 	return ensureServiceThread(
 		LSP_MUX_WORKER_ARG,
-		new URL("./server.ts", import.meta.url),
+		new URL("./server-entry.ts", import.meta.url),
 		endpoint,
 		{ endpoint, projectDir, runtimeDir },
 		() => probeMux(endpoint),

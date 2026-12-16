@@ -164,7 +164,7 @@ async function ensureBlobDaemon(
 	for (let attempt = 0; attempt < ENSURE_ATTEMPTS; attempt++) {
 		await ensureServiceThread(
 			BLOB_BROKER_WORKER_ARG,
-			new URL("./server.ts", import.meta.url),
+			new URL("./server-entry.ts", import.meta.url),
 			socket,
 			{ endpoint: socket, configJson },
 			probe,

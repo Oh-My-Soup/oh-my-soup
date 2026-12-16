@@ -141,7 +141,7 @@ async function ensureDaemon(agentDir: string, endpointOverride?: string): Promis
 	let connection: DaemonConnection | undefined;
 	await ensureServiceThread(
 		TEXT_PREDICT_WORKER_ARG,
-		new URL("./daemon.ts", import.meta.url),
+		new URL("./daemon-entry.ts", import.meta.url),
 		endpoint,
 		{ endpoint, agentDir },
 		async () => {
