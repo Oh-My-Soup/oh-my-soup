@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
@@ -43,12 +44,16 @@ function writeFileWithMtime(filePath: string, content: string, mtimeMs: number):
 	fs.utimesSync(filePath, mtime, mtime);
 }
 
-/** Makes the archive's bigint stat answer `stat()` while unrelated filesystem calls stay real. */
+/**
+ * Makes the archive's bigint stat answer `stat()` while unrelated filesystem calls stay real.
+ * The archive reader stats through its `node:fs/promises` namespace import, which a spy on
+ * `fs.promises` never reaches.
+ */
 function reportStat(filePath: string, stat: () => fs.BigIntStats): void {
-	const realStat = fs.promises.stat;
-	vi.spyOn(fs.promises, "stat").mockImplementation((async (...args: Parameters<typeof fs.promises.stat>) => {
+	const realStat = fsPromises.stat;
+	vi.spyOn(fsPromises, "stat").mockImplementation((async (...args: Parameters<typeof fsPromises.stat>) => {
 		return args[0] === filePath && args[1]?.bigint ? stat() : realStat(...args);
-	}) as typeof fs.promises.stat);
+	}) as typeof fsPromises.stat);
 }
 
 function shellEscape(value: string): string {
