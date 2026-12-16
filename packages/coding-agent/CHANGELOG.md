@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.2.0] - 2026-12-16
+
 ### Breaking Changes
 
 - Local text models, Whisper and Kokoro now download safetensors checkpoints on first use. Select `auto`, `vulkan`, `cpu` or `mlx` for `providers.tinyModelDevice`; use `MNEMOPI_EMBEDDING_BACKEND=cpu` instead of `fastembed`.

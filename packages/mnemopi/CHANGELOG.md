@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.2.0] - 2026-12-16
+
 ### Added
 
 - Track scoped claims and apply semantic comparisons against live source revisions with `BeliefLedger` without rewriting the original memories.

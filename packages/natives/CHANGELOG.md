@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.2.0] - 2026-12-16
+
 ### Added
 
 - Added `digestOutput` to group diagnostic and log records, summarize numeric and JSON data, compare captures and page through original occurrences within a token budget.
