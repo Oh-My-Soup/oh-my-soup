@@ -42,6 +42,7 @@ import { projectBeliefs } from "./belief-recall";
 import { type MnemopiBackendConfig, type MnemopiScoping, truncateApproxTokens } from "./config";
 import { mnemopiEmbedClient } from "./embed-client";
 import { observeWrite, type SemanticInput, semanticInput, syncExtracted } from "./observations";
+import { expandTranscripts, rankPassages, transcriptWindow } from "./recall-quality";
 import { rewardMemoryKey, RewardSession } from "./reward-session";
 import { rewardSimilarity } from "./reward-similarity";
 import { reconcileBeliefs } from "./semantic";
@@ -51,7 +52,7 @@ import { cfgMnemopiContradictionMode, cfgMnemopiInjectionTokenLimit, cfgMnemopiR
 interface RecallBlock {
 	deliver?: (shown: readonly RecalledMemory[]) => void;
 	text: string;
-	memories: Array<{ id: string; text: string; offset: number }>;
+	memories: Array<RecalledMemory & { offset: number }>;
 }
 
 // The mnemopi package pulls the embeddings stack; keep it off the CLI startup
@@ -306,7 +307,7 @@ function countRetainedUserTurns(transcript: string): number {
 	return turns;
 }
 
-function deriveRetainedTurnCursor(rows: readonly MnemopiRetentionCursorRow[], sessionId: string): number {
+function deriveRetainedTurnCursor(rows: Iterable<MnemopiRetentionCursorRow>, sessionId: string): number {
 	let cursor = 0;
 	for (const row of rows) {
 		if (Number.isInteger(row.retainedThroughUserTurn) && row.retainedThroughUserTurn !== null) {
@@ -593,6 +594,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		results: RecallResult[],
 		origin?: MnemopiRecallOrigin,
 		synced?: Set<MnemopiScopedMemory>,
+		matchPrior?: (text: string) => number,
 	): Promise<RecallResult[]> {
 		try {
 			const project = this.#project();
@@ -610,6 +612,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 				// A worker can identify its own project, not authorize file reads from it.
 				origin && origin.project !== project ? null : this.session,
 				requireMnemopi().clipRecallContent,
+				matchPrior,
 			);
 		} catch (error) {
 			if (this.#beliefMode !== "shadow") throw error;
@@ -889,17 +892,34 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		const failures: Array<{ bank: string; error: Error }> = [];
 		let successfulTargets = 0;
 		const sharedFallbackQuery = deriveSharedRecallFallbackQuery(query, scoped.retain.bank, scoped.global?.bank);
+		const synced = new Set<MnemopiScopedMemory>();
 		for (const target of scoped.recall) {
 			const queries =
 				target.bank === scoped.global?.bank && sharedFallbackQuery ? [query, sharedFallbackQuery] : [query];
 			let targetSucceeded = false;
 			try {
+				// Backfill before the engine snapshots its cache token. A cursor write
+				// during projection would invalidate the page that was just cached.
+				if (this.#beliefMode === "active" && this.#syncBeliefs(target, origin?.project)) synced.add(target);
 				for (const recallQuery of queries) {
-					let results = await target.memory.recallEnhanced(recallQuery, this.config.recallLimit, {
+					const results = await target.memory.recallEnhanced(recallQuery, this.config.recallLimit, {
 						includeFacts: true,
 						channelId: target.bank,
+						rerank: async candidates => {
+							withLoopPhase("mnemopi.recall", () => expandTranscripts(target.memory, candidates));
+							if (!candidates.length) return candidates;
+							const focus = recallQuery.startsWith("Prior context:\n\n")
+								? recallQuery.slice(recallQuery.lastIndexOf("\n\n") + 2)
+								: recallQuery;
+							const engine = requireMnemopi();
+							const scorer = engine.recallPassageScorer(focus);
+							const visible =
+								this.#beliefMode === "off"
+									? candidates
+									: await this.#projectRecall(target, candidates, origin, synced, scorer.score);
+							return rankPassages(target.memory, engine, focus, visible, scorer);
+						},
 					});
-					if (this.#beliefMode !== "off") results = await this.#projectRecall(target, results, origin);
 					targetSucceeded = true;
 					withLoopPhase("mnemopi.recall", () => {
 						for (const result of results) {
@@ -1042,11 +1062,11 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			};
 		}
 		const { text, offsets } = formatRecallBlock(results);
-		const memories = results.flatMap((result, index) =>
-			result.id && this.getScopedMemory(result.id)
-				? [{ id: result.id, text: recalledText(result.content), offset: offsets[index] }]
-				: [],
-		);
+		const memories = results.flatMap((result, index) => {
+			if (!result.id || !this.getScopedMemory(result.id)) return [];
+			const excerptStart = typeof result.excerptStart === "number" ? result.excerptStart : undefined;
+			return [{ id: result.id, text: recalledText(result.content), offset: offsets[index], excerptStart }];
+		});
 		return { text, memories, deliver };
 	}
 
@@ -1077,10 +1097,12 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		const shown = delivered.replace(/…$/, "").length;
 		return {
 			text: delivered,
-			memories: recall.memories.flatMap(({ id, text, offset }): RecalledMemory[] => {
+			memories: recall.memories.flatMap(({ id, text, offset, excerptStart }): RecalledMemory[] => {
 				if (offset >= shown) return [];
 				const visible = shown - offset;
-				return visible >= text.length ? [{ id, text }] : [{ id, text: text.slice(0, visible), cut: true }];
+				return visible >= text.length
+					? [{ id, text, excerptStart }]
+					: [{ id, text: text.slice(0, visible), cut: true, excerptStart }];
 			}),
 		};
 	}
@@ -1106,13 +1128,22 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			}
 			// Compare what a fresh recall would show: a fact recalls as its object.
 			const content = hit.store === "fact" ? factRecallContent(hit.row.metadata) : hit.row.content;
-			const preview = clipRecallContent(content).content;
+			const preview = memory.excerptStart === undefined ? clipRecallContent(content).content : content;
 			let id = memory.id;
 			let text = recalledText(preview);
 			if (synced) {
 				const projections = await this.#projectRecall(
 					this.#resolveTarget(hit),
-					[{ id, content: preview, source: hit.row.source, timestamp: hit.row.timestamp, score: 0 }],
+					[
+						{
+							id,
+							content: preview,
+							source: hit.row.source,
+							timestamp: hit.row.timestamp,
+							score: 0,
+							metadata_json: typeof hit.row.metadata === "string" ? hit.row.metadata : undefined,
+						},
+					],
 					undefined,
 					synced,
 				);
@@ -1135,12 +1166,16 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 				id = first.id;
 				text = recalledText(first.content);
 			}
+			const excerptStart = id === memory.id ? memory.excerptStart : undefined;
+			if (excerptStart !== undefined) {
+				text = transcriptWindow(text, excerptStart, requireMnemopi().RECALL_CONTENT_PREVIEW_CHARS);
+			}
 			// A cut memory changed only if the part the model saw did.
 			if (id === memory.id && (memory.cut ? text.startsWith(memory.text) : text === memory.text)) {
 				current.push(memory);
 				continue;
 			}
-			current.push({ id, text });
+			current.push({ id, text, excerptStart });
 			updated.push({ before: quoteMemoryText(memory.text), after: quoteMemoryText(text) });
 		}
 		if (removed.length === 0 && updated.length === 0) return undefined;
@@ -1234,10 +1269,9 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			const flat = extractMessages(this.session.sessionManager);
 			return sliceUnretainedMessages(flat, this.lastRetainedTurn);
 		});
-		await this.retainMessages(messages, `${this.sessionId}-${Date.now()}`, {
+		await this.retainMessages(messages, this.sessionId, {
 			retainedThroughUserTurn: userTurns,
 		});
-		this.lastRetainedTurn = userTurns;
 	}
 
 	async forceRetainCurrentSession(options: { extract?: boolean } = {}): Promise<void> {
@@ -1245,68 +1279,105 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		const flat = withLoopPhase("mnemopi.retain", () => extractMessages(this.session.sessionManager));
 		const userTurns = withLoopPhase("mnemopi.retain", () => {
 			this.#restoreRetainedTurnCursor();
-			return flat.filter(message => message.role === "user").length;
+			let turns = 0;
+			for (const message of flat) if (message.role === "user") turns++;
+			return turns;
 		});
 		const messages = withLoopPhase("mnemopi.retain", () => sliceUnretainedMessages(flat, this.lastRetainedTurn));
 		await this.retainMessages(messages, this.sessionId, {
 			...options,
 			retainedThroughUserTurn: userTurns,
 		});
-		this.lastRetainedTurn = Math.max(this.lastRetainedTurn, userTurns);
 	}
 
 	async retainMessages(
-		messages: Array<{ role: string; content: string }>,
+		messages: MnemopiRetentionMessage[],
 		sourceId: string,
 		options: { extract?: boolean; retainedThroughUserTurn?: number } = {},
 	): Promise<void> {
 		// Label this body's transcript formatting and synchronous remember() work;
 		// callers label their preceding cursor and history extraction.
 		return withLoopPhase("mnemopi.retain", () => {
-			const { transcript, messageCount } = prepareRetentionTranscript(messages, true);
-			if (!transcript) return;
-			const { transcript: extractText } = prepareUserRetentionTranscript(messages);
-			const { transcript: embedText } = prepareEmbeddableRetentionTranscript(messages);
-			const shouldExtract = options.extract !== false && extractText !== null;
-			this.rememberInScope(transcript, {
-				source: "coding-agent-transcript",
-				importance: 0.65,
-				metadata: {
-					session_id: this.sessionId,
-					source_id: sourceId,
-					message_count: messageCount,
-					...(options.retainedThroughUserTurn === undefined
-						? {}
-						: { retained_through_user_turn: options.retainedThroughUserTurn }),
-					cwd: this.session.sessionManager.getCwd(),
-				},
-				scope: "bank",
-				extract: shouldExtract,
-				extractEntities: shouldExtract,
-				extractText: shouldExtract || this.#beliefMode !== "off" ? extractText : null,
-				embedText,
-				veracity: "unknown",
-				memoryType: "episode",
-			});
+			if (!messages.length) return;
+			// Session callers pass the absolute end of this suffix. Standalone
+			// batches have no claim on the live session's resume cursor.
+			const tracked = options.retainedThroughUserTurn !== undefined;
+			let turn = options.retainedThroughUserTurn ?? 0;
+			if (tracked) {
+				for (const message of messages) if (message.role === "user") turn--;
+			}
+			const cwd = this.session.sessionManager.getCwd();
+			const memory = this.#scoped?.retain.memory;
+			const source = tracked ? sourceId : `${sourceId}:batch`;
+			for (let start = 0; start < messages.length;) {
+				if (messages[start].role !== "user") {
+					start++;
+					continue;
+				}
+				let end = start + 1;
+				while (end < messages.length && messages[end].role !== "user") end++;
+				const window = messages.slice(start, end);
+				start = end;
+				turn++;
+				const { transcript: extractText } = prepareUserRetentionTranscript(window);
+				if (extractText) {
+					const { transcript, messageCount } = prepareRetentionTranscript(window, true);
+					if (!transcript) return;
+					// A large backlog must not fan out unbounded LLM requests. A
+					// disabled provider can still use BEAM's local heuristics.
+					const extract =
+						options.extract !== false &&
+						(!memory?.runtimeOptions?.llm?.enabled ||
+							(this.config.llmMode !== "none" && memory.beam.pendingExtractions.size < MAX_SEMANTIC_INPUTS));
+					const stored = this.rememberInScope(transcript, {
+						source: "coding-agent-transcript",
+						importance: 0.65,
+						metadata: {
+							session_id: this.sessionId,
+							source_id: `${source}:${turn}`,
+							user_turn: turn,
+							message_count: messageCount,
+							...(tracked && { retained_through_user_turn: turn }),
+							cwd,
+						},
+						scope: "bank",
+						extract,
+						extractEntities: options.extract !== false,
+						extractText,
+						embedText:
+							prepareEmbeddableRetentionTranscript(window).transcript ??
+							stripRetentionProtocolMarkers(transcript),
+						veracity: "unknown",
+						memoryType: "episode",
+					});
+					// Stop at the first hole. A later cursor would permanently hide
+					// this turn on resume; earlier writes already carry their cursor.
+					if (!stored) return;
+				}
+				if (tracked) this.lastRetainedTurn = Math.max(this.lastRetainedTurn, turn);
+			}
 		});
 	}
 
 	#restoreRetainedTurnCursor(): void {
 		if (this.#retentionCursorLoaded) return;
-		this.#retentionCursorLoaded = true;
 		using statement = this.memory.beam.db.prepare<MnemopiRetentionCursorRow, [string]>(`
 				SELECT
-					content,
+					CASE WHEN json_extract(metadata_json, '$.retained_through_user_turn') IS NULL
+						THEN content ELSE '' END AS content,
 					json_extract(metadata_json, '$.source_id') AS sourceId,
 					CAST(json_extract(metadata_json, '$.retained_through_user_turn') AS INTEGER)
 						AS retainedThroughUserTurn
 				FROM working_memory
 				WHERE source = 'coding-agent-transcript'
+				  AND json_valid(metadata_json)
 				  AND json_extract(metadata_json, '$.session_id') = ?
-				ORDER BY rowid
+				  AND (json_extract(metadata_json, '$.user_turn') IS NULL
+				       OR json_extract(metadata_json, '$.retained_through_user_turn') IS NOT NULL)
 		`);
-		const rows = statement.all(this.sessionId);
-		this.lastRetainedTurn = Math.max(this.lastRetainedTurn, deriveRetainedTurnCursor(rows, this.sessionId));
+		const cursor = deriveRetainedTurnCursor(statement.iterate(this.sessionId), this.sessionId);
+		this.lastRetainedTurn = Math.max(this.lastRetainedTurn, cursor);
+		this.#retentionCursorLoaded = true;
 	}
 
 	attachSessionListeners(): void {

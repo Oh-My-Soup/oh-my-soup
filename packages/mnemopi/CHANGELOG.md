@@ -6,10 +6,15 @@
 
 - Track scoped claims and apply semantic comparisons against live source revisions with `BeliefLedger` without rewriting the original memories.
 - Track weighted project-scoped prediction errors by check type and compare recall trials against a control group using only high-confidence test evidence.
+- `recallEnhanced` accepts a `rerank` callback that refines cached candidates before the result limit and recall counts are applied.
 
 ### Changed
 
 - Reuse cached local embedding weights without installing FastEmbed or ONNX Runtime.
+
+### Fixed
+
+- Identical transcript turns from different sessions retain their own sources, and mixed transcript summaries no longer create facts from assistant replies.
 
 ## [19.0.0] - 2026-12-15
 

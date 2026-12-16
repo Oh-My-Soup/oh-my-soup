@@ -81,6 +81,18 @@ afterEach(async () => {
 	for (const dir of dirs.splice(0)) await dir.remove();
 });
 
+it("ranks a saved decision above recent chatter and abstains on unrelated word overlap", async () => {
+	const { state, tools } = startSession({});
+	await retain(tools, "The scanner reconnect protocol resumes with Last-Event-ID.");
+	await state.retainMessages(
+		[{ role: "user", content: "Did anyone check the scanner reconnect protocol?" }],
+		"status",
+	);
+	const [decision] = await state.recallResultsScoped("scanner reconnect protocol");
+	expect(decision.content).toContain("Last-Event-ID");
+	expect(await state.recallResultsScoped("Which scanner firmware revision broke compliance?")).toEqual([]);
+});
+
 describe("mnemopi.polyphonicRecall", () => {
 	it("surfaces a graph-linked memory that the default recall misses", async () => {
 		const texts: Record<string, string> = {};

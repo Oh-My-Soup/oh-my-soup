@@ -203,6 +203,8 @@ export interface RecallEnhancedOptions extends RecallOptions {
 	/** Set `false` to bypass the enhanced-recall result cache for this call. */
 	useCache?: boolean;
 	includeFacts?: boolean;
+	/** Refine an oversampled page after cache lookup. Only returned rows count as recalls. */
+	rerank?: (candidates: RecallResult[]) => Promise<RecallResult[]>;
 }
 
 export interface MemoryRow {

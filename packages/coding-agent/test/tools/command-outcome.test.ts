@@ -279,6 +279,44 @@ test("unselected", () => { throw Error("unexpected test"); });`,
 			memoryOutcomes: 1,
 			eligibleMemoryOutcomes: 1,
 		});
+
+		// A different receiver with the same method name is not reuse.
+		const other = root.join("other.ts");
+		const unrelated = "export function cleanup(pool) { return pool.evictExpiredEntries(42); }";
+		await Bun.write(other, unrelated);
+		rewards.recordChange({ path: other, before: null, after: unrelated, tool: "write" });
+		await Bun.write(
+			suite,
+			`import { test, expect } from "bun:test";
+import { cleanup } from "./other";
+test("cleanup", () => expect(cleanup({ evictExpiredEntries: n => n })).toBe(42));`,
+		);
+		await bash.execute("different-receiver", { command });
+		expect(rewards.stats()).toMatchObject({ outcomes: 5, successes: 4, memoryOutcomes: 1 });
+
+		// A fresh two-source test actually exercises the delivered API with different arguments and formatting.
+		const sweep = root.join("sweep.ts");
+		const clock = root.join("clock.ts");
+		const sweepCode = "export function sweep(cache, now) { return cache\n ?.evictExpiredEntries (now); }";
+		const clockCode = "export const now = 42;";
+		await Bun.write(sweep, sweepCode);
+		await Bun.write(clock, clockCode);
+		rewards.recordChange({ path: sweep, before: null, after: sweepCode, tool: "write" });
+		rewards.recordChange({ path: clock, before: null, after: clockCode, tool: "write" });
+		await Bun.write(
+			suite,
+			`import { test, expect } from "bun:test";
+import { sweep } from "./sweep";
+import { now } from "./clock";
+test("sweep", () => expect(sweep({ evictExpiredEntries: n => n + 1 }, now)).toBe(43));`,
+		);
+		await bash.execute("batch", { command });
+		expect(rewards.stats()).toMatchObject({
+			outcomes: 6,
+			successes: 5,
+			memoryOutcomes: 2,
+			eligibleMemoryOutcomes: 1,
+		});
 	} finally {
 		await jobs.dispose();
 		releaseShellSessions(session.sessionId);

@@ -13,6 +13,14 @@ const MAX_LESSON_CHARS = 8192;
 const NON_CODE =
 	/\/\*.*?(?:\*\/|$)|\/\/[^\n]*|#[^\n]*|("""|''').*?(?:\1|$)|`(?:[^`\\]|\\.)*(?:`|$)|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/gs;
 
+export function rewardCode(source: string, preserveOffsets = false): string | undefined {
+	const code = preserveOffsets
+		? source.replace(NON_CODE, match => " ".repeat(match.length))
+		: source.replace(NON_CODE, " ");
+	// A stray terminator can indicate a nested block comment we couldn't safely strip.
+	return code.includes("*/") ? undefined : code;
+}
+
 function codeLines(source: string): Map<string, string> {
 	const lines = new Map<string, string>();
 	for (const line of source.split("\n")) {
@@ -34,10 +42,9 @@ function difference(lines: Map<string, string>, other: Map<string, string>): str
 }
 
 function changedSnippets(before: string, after: string): string[] | undefined {
-	const oldCode = before.replace(NON_CODE, " ");
-	const newCode = after.replace(NON_CODE, " ");
-	// A stray terminator can indicate a nested block comment we couldn't safely strip.
-	if (oldCode.includes("*/") || newCode.includes("*/")) return;
+	const oldCode = rewardCode(before);
+	const newCode = rewardCode(after);
+	if (oldCode === undefined || newCode === undefined) return;
 	if (oldCode.replace(/\s+/g, "") === newCode.replace(/\s+/g, "")) return;
 	const original = codeLines(oldCode);
 	const updated = codeLines(newCode);

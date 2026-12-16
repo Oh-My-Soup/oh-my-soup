@@ -99,7 +99,9 @@ mnemopi:
    contradictionMode: "off"
 ```
 
-OMS keeps observations separately from the original memories. It recognizes explicit syntax such as `Cache is disabled` and `Correction: Node version is 22` without a model. With an LLM configured, eligible new assertions also get background semantic analysis. This can cost an additional model call beyond normal fact extraction. A transcript contributes user text, not assistant answers. For precise claims, use [structured retain](tools/retain.md#revisable-facts).
+OMS stores each user turn and its replies separately, even when `retainEveryNTurns` batches the writes. Only user text supplies observations. A correction can supersede an earlier turn from the same batch. Existing multi-turn transcripts are checked incrementally for explicit claims, without rewriting the originals or sending them to a model.
+
+Commands such as `Disable caching`, `Correction: Node version is 22` and `Actually make idle 15 minutes instead of 5` work without a model. With an LLM configured, eligible turns can each cost an additional semantic comparison beyond normal fact extraction. For precise claims, use [structured retain](tools/retain.md#revisable-facts).
 
 The configured embedding encoder ranks up to 48 recent observations in the same scope. Local embeddings use [Slang with CPU fallback](#optional-local-gpu-embeddings) in automatic mode. When vectors are unavailable or disabled, word overlap and recency select candidates. The memory model compares up to six candidates and classifies independent facts, confirmations, contradictions and corrections. Property names are open-ended. Similarity alone never authorizes a change.
 
@@ -125,6 +127,8 @@ Filtered Bun runs count only executed cases, not the cases filtered out. When a 
 
 Only an intact, project-scoped lesson from `learn` or `retain` delivered before the change can receive memory credit. A newly introduced distinctive code span is direct evidence, including a verbatim call such as `cache.evictExpiredEntries()` in plain prose. Recalling the same lesson again does not erase its original delivery. Otherwise, an already loaded local encoder can compare the added code with the removed code and the delivered lessons. The winning match must be strong, clearly separated from alternatives, and more similar to the new code than the code it replaces. Learning never downloads a model or sends changes to a remote embedding service. Ambiguous matches, belief-bearing rows, global lessons, transcript replays, clipped previews and delegated edits receive no memory credit.
 
+A newly invoked distinctive API can also earn partial credit when its arguments or spacing differ from the lesson (confidence 0.6). A check spanning several edits can credit one unambiguous lesson once, with a further 0.7 multiplier. Neither kind of partial credit qualifies for recall trials.
+
 Pending associations expire after 15 minutes and do not survive session changes. Reward tables keep digests, fixed labels, estimates, weights and counts, not source text, prompts or command output. The most recent 2,048 attempts and 512 estimates are kept per bank and project. Turning learning off ignores previous scores; clearing memory deletes them.
 
 Predictions start at 0.5. Each estimate moves by 20% of the signed prediction error multiplied by evidence weight and attribution confidence. Complete focused verification has weight 1; a single test directly importing one changed file has weight 0.9. Broader tests carry less weight. Typechecks, builds and diagnostics start at 0.4, 0.3 and 0.2 respectively. Multi-file evidence is discounted by the square root of the file count. A semantic memory association multiplies its update by 0.85. Estimates stay within [0, 1] and decay toward 0.5 with a 30-day half-life.
@@ -137,11 +141,17 @@ Predictions start at 0.5. Each estimate moves by 20% of the signed prediction er
 
 Recall results carry clipped content previews, not full rows. Content longer than the preview cap is truncated with a trailing `…`; the result also sets `truncated: true` and `full_length` (original character count), so callers can detect clipping without parsing the marker. The cap is `RecallOptions.contentPreviewChars` (default `500`; `0` disables clipping).
 
+For long transcripts OMS chooses a passage matching the query, rather than always returning the beginning. A leading `…` marks a skipped prefix. On resume, changes are checked against the passage originally shown. An independently extracted fact can retain its own text and ID even if the same transcript has other beliefs.
+
 The full row is always reachable by reading `memory://<memory-id>`, which resolves the live working or episodic row and returns its full content behind a small YAML frontmatter header (`id`, `bank`, `store`, `memory_type`, timestamps, `importance`, `veracity`, `session_id`, `metadata`). The coding-agent's model-facing prompts require this read before any `memory_edit update`, since `update` replaces content wholesale and would otherwise discard the unseen tail of a clipped preview.
 
 Retention writes a marker-free transcript projection: when the host supplies an `embedText` override alongside the stored transcript, that projection is used for embedding, working-memory FTS indexing (`COALESCE(embed_text, content)`), and rebuild-reembedding, so retention protocol markers in the stored transcript do not pollute vector and full-text recall.
 
 ## Recall ranking weights
+
+OMS reranks a bounded candidate page after checking current beliefs. It favors relevant saved lessons and decisions over conversation, scores the visible excerpts, and can return fewer than `recallLimit` results or none. When a local encoder is already available, it compares the query to up to 16 passages and four alternative windows. This pass doesn't send passages to a remote service or load another model. The `c:` value on a recall result is a ranking score, not the probability that a claim is true.
+
+Run `bun packages/coding-agent/bench/mnemopi-quality.bench.ts` from the repository root for a repeatable offline evaluation. Add `--local` to use cached local embeddings. The benchmark uses a temporary synthetic project and reports visible answer ranks, stale and incorrect results, abstentions, latency and misses. It does not use the current project's memories.
 
 Recall multiplies each memory's score by a weight for its stored `veracity` label and, for episodic memories, by a weight for its degradation tier. Each weight is read from its environment variable on every recall:
 

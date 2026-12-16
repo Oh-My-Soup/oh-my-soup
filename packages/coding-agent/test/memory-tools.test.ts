@@ -16,6 +16,7 @@ import { getManagedSkillsDir } from "@oh-my-soup/pi-coding-agent/autolearn/manag
 import { resetSettingsForTest, Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
 import { HindsightApi } from "@oh-my-soup/pi-coding-agent/hindsight/client";
 import type { HindsightConfig } from "@oh-my-soup/pi-coding-agent/hindsight/config";
+import { prepareRetentionTranscript } from "@oh-my-soup/pi-coding-agent/hindsight/content";
 import { HindsightSessionState } from "@oh-my-soup/pi-coding-agent/hindsight/state";
 import { mnemopiBackend } from "@oh-my-soup/pi-coding-agent/mnemopi/backend";
 import { loadMnemopiConfig, type MnemopiBackendConfig } from "@oh-my-soup/pi-coding-agent/mnemopi/config";
@@ -1105,15 +1106,15 @@ describe("Mnemopi backend lifecycle", () => {
 			entries: () => entries,
 		});
 		state.lastRetainedTurn = 2;
-		const retainSpy = vi.spyOn(state, "retainMessages").mockResolvedValue();
 
 		await state.maybeRetainOnAgentEnd([{ role: "user", content: [{ type: "text", text: "turn 4" }] }] as never);
 
-		expect(retainSpy).toHaveBeenCalledTimes(1);
-		expect(retainSpy.mock.calls[0][0]).toEqual([
-			{ role: "user", content: "turn 3" },
-			{ role: "user", content: "turn 4" },
-		]);
+		const rows = state.memory.beam.db
+			.query<{ content: string }, []>(
+				"SELECT content FROM working_memory WHERE source = 'coding-agent-transcript' ORDER BY rowid",
+			)
+			.all();
+		expect(rows.map(row => row.content.match(/turn \d+/g))).toEqual([["turn 3"], ["turn 4"]]);
 		expect(state.lastRetainedTurn).toBe(4);
 	});
 
@@ -1233,10 +1234,10 @@ describe("Mnemopi backend lifecycle", () => {
 		expect(memory.get(retainId)).not.toBeNull();
 	});
 
-	it("does not re-store retained turns during consolidation or after resume", async () => {
-		const entries = Array.from({ length: 6 }, (_, index) => ({
+	it("keeps repeated turns distinct without re-storing a prefix during consolidation or resume", async () => {
+		const entries = [1, 2, 1, 4, 5, 6].map(index => ({
 			type: "message",
-			message: { role: "user", content: `turn ${index + 1}` },
+			message: { role: "user", content: `turn ${index}` },
 		}));
 		let visibleTurns = 2;
 		const config = makeMnemopiConfig({ retainEveryNTurns: 2 });
@@ -1259,9 +1260,10 @@ describe("Mnemopi backend lifecycle", () => {
 		await resumed.forceRetainCurrentSession();
 
 		const rows = resumed.memory.beam.db
-			.prepare<{ content: string; retainedThroughUserTurn: number }, [string]>(`
+			.prepare<{ content: string; retainedThroughUserTurn: number; sourceId: string }, [string]>(`
 				SELECT
 					content,
+					json_extract(metadata_json, '$.source_id') AS sourceId,
 					CAST(json_extract(metadata_json, '$.retained_through_user_turn') AS INTEGER)
 						AS retainedThroughUserTurn
 				FROM working_memory
@@ -1270,12 +1272,33 @@ describe("Mnemopi backend lifecycle", () => {
 				ORDER BY rowid
 			`)
 			.all(TEST_SESSION_ID);
-		expect(rows.map(row => row.content.match(/turn \d+/g))).toEqual([
-			["turn 1", "turn 2"],
-			["turn 3", "turn 4"],
-			["turn 5", "turn 6"],
-		]);
-		expect(rows.map(row => row.retainedThroughUserTurn)).toEqual([2, 4, 6]);
+		expect(rows.map(row => row.content.match(/turn \d+/g))).toEqual(entries.map(entry => [entry.message.content]));
+		expect(rows.map(row => row.retainedThroughUserTurn)).toEqual([1, 2, 3, 4, 5, 6]);
+		expect(new Set(rows.map(row => row.sourceId)).size).toBe(entries.length);
+	});
+
+	it("resumes at a failed turn rather than skipping it or replaying an already committed prefix", async () => {
+		const entries = () =>
+			["first", "middle", "last"].map(content => ({ type: "message", message: { role: "user", content } }));
+		const config = makeMnemopiConfig();
+		const state = registerMnemopiState(config, { entries });
+		state.memory.beam.db.run(`
+			CREATE TEMP TRIGGER reject_middle BEFORE INSERT ON working_memory
+			WHEN json_extract(NEW.metadata_json, '$.retained_through_user_turn') = 2
+			BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END
+		`);
+		await state.maybeRetainOnAgentEnd([]);
+		expect(state.lastRetainedTurn).toBe(1);
+		await state.dispose({ consolidate: false });
+		const resumed = registerMnemopiState(config, { entries });
+		await resumed.forceRetainCurrentSession();
+		const rows = resumed.memory.beam.db
+			.query<{ content: string }, []>(
+				"SELECT content FROM working_memory WHERE source = 'coding-agent-transcript' ORDER BY rowid",
+			)
+			.all();
+		expect(rows.map(row => row.content.match(/first|middle|last/g))).toEqual([["first"], ["middle"], ["last"]]);
+		expect(resumed.lastRetainedTurn).toBe(3);
 	});
 
 	it("labels the synchronous retain gate on turns that do not retain", async () => {
@@ -1334,9 +1357,23 @@ describe("Mnemopi backend lifecycle", () => {
 		// Legacy pre-fix bank: two incremental rows plus a cumulative row written
 		// by a resumed session whose in-memory cursor had reset to zero. None of
 		// them carry retained_through_user_turn metadata.
-		await seed.retainMessages([turn(1), turn(2)], `${TEST_SESSION_ID}-1`);
-		await seed.retainMessages([turn(3), turn(4)], `${TEST_SESSION_ID}-2`);
-		await seed.retainMessages([turn(1), turn(2), turn(3), turn(4), turn(5), turn(6)], `${TEST_SESSION_ID}-3`);
+		for (const [index, numbers] of [
+			[1, 2],
+			[3, 4],
+			[1, 2, 3, 4, 5, 6],
+		].entries()) {
+			const { transcript, messageCount } = prepareRetentionTranscript(numbers.map(turn), true);
+			seed.memory.remember(transcript!, {
+				source: "coding-agent-transcript",
+				scope: "bank",
+				metadata: {
+					session_id: TEST_SESSION_ID,
+					source_id: `${TEST_SESSION_ID}-${index + 1}`,
+					message_count: messageCount,
+					cwd: "/work/project-alpha",
+				},
+			});
+		}
 		await seed.dispose({ consolidate: false });
 
 		const resumed = registerMnemopiState(config, {
@@ -1354,38 +1391,63 @@ describe("Mnemopi backend lifecycle", () => {
 				ORDER BY rowid
 			`)
 			.all(TEST_SESSION_ID);
-		expect(rows).toHaveLength(4);
-		expect(rows.at(-1)?.content.match(/turn \d+/g)).toEqual(["turn 7", "turn 8"]);
+		expect(rows).toHaveLength(5);
+		expect(rows.slice(3).map(row => row.content.match(/turn \d+/g))).toEqual([["turn 7"], ["turn 8"]]);
 	});
 
-	it("retains the full transcript but extracts and embeds clean projections", async () => {
+	it("stores and indexes each complete turn but extracts facts only from its user", async () => {
 		const state = registerMnemopiState(makeMnemopiConfig(), { cwd: "/work/project-alpha" });
-		const rememberSpy = vi.spyOn(state, "rememberInScope").mockReturnValue("memory-id");
 
 		await state.retainMessages(
 			[
+				{ role: "assistant", content: "I always suggest an orphaned answer." },
 				{ role: "user", content: "I always prefer tabs" },
-				{ role: "assistant", content: "the parser never initializes and reorder never activates" },
+				{ role: "assistant", content: "I always recommend spaces." },
 				{ role: "user", content: "I never use semicolons" },
 			],
 			"source-1",
 		);
 
-		expect(rememberSpy).toHaveBeenCalledTimes(1);
-		const [storedTranscript, options] = rememberSpy.mock.calls[0];
-		if (options === undefined) throw new Error("retainMessages did not pass remember options");
-		expect(storedTranscript).toContain("[role: assistant]");
-		expect(storedTranscript).toContain("reorder never activates");
-		expect(options.extract).toBe(true);
-		expect(options.extractEntities).toBe(true);
-		expect(options.extractText).toContain("I always prefer tabs");
-		expect(options.extractText).toContain("I never use semicolons");
-		expect(options.extractText).not.toContain("parser never initializes");
-		expect(options.embedText).toContain("I always prefer tabs");
-		expect(options.embedText).toContain("parser never initializes");
-		expect(options.embedText).toContain("I never use semicolons");
-		expect(options.embedText).not.toContain("[role:");
-		expect(options.embedText).not.toContain(":end]");
+		await state.memory.flushExtractions();
+		const rows = state.memory.beam.db
+			.query<{ content: string; embed_text: string; fact: string }, []>(`
+				SELECT w.content, w.embed_text, f.object AS fact
+				FROM working_memory w LEFT JOIN facts f ON f.source_msg_id = w.id
+				WHERE w.source = 'coding-agent-transcript' ORDER BY w.rowid
+			`)
+			.all();
+		expect(rows).toHaveLength(2);
+		expect(rows[0].content).toContain("[role: assistant]");
+		expect(rows[0].content).not.toContain("orphaned");
+		expect(rows[0].embed_text).toBe("I always prefer tabs\n\nI always recommend spaces.");
+		expect(rows[0].fact).toContain("prefer tabs");
+		expect(rows[0].fact).not.toContain("recommend spaces");
+		expect(rows[1].embed_text).toBe("I never use semicolons");
+		expect(rows[1].fact).toContain("use semicolons");
+	});
+
+	it("does not replay a transcript turn or mine the mixed episode when it ages into consolidation", async () => {
+		const state = registerMnemopiState();
+		const messages = [
+			{ role: "user", content: "Check the background scheduler." },
+			{ role: "assistant", content: "The worker retry interval is 37 seconds." },
+		];
+		await state.retainMessages(messages, "scheduler", { extract: false });
+		const db = state.memory.beam.db;
+		db.run("UPDATE working_memory SET timestamp = ? WHERE source = 'coding-agent-transcript'", [
+			new Date(Date.now() - 48 * 3_600_000).toISOString(),
+		]);
+		await state.retainMessages(messages, "scheduler", { extract: false });
+		// A replay must not refresh the original timestamp, delaying promotion.
+		expect(state.memory.sleep(false).items_consolidated).toBe(1);
+		const episodes = db
+			.query<{ content: string; fact: string | null }, []>(`
+				SELECT e.content, f.object AS fact
+				FROM episodic_memory e LEFT JOIN facts f ON f.source_msg_id = e.id
+			`)
+			.all();
+		expect(episodes).toEqual([{ content: expect.stringContaining("37 seconds"), fact: null }]);
+		expect(db.query("SELECT id FROM working_memory WHERE source = 'coding-agent-transcript'").all()).toHaveLength(1);
 	});
 
 	it("labels retention's synchronous work as mnemopi.retain for the loop watchdog", async () => {

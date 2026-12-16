@@ -12,13 +12,16 @@ import { isRecord, relativePathWithinNormalizedRoot, untilAborted, withLoopPhase
 import { LRUCache } from "@oh-my-soup/pi-utils/lru";
 import { normalizeToLF, stripBom } from "../edit/normalize";
 import type { FileChangeReport } from "../tools";
+import { rewardCode } from "./reward-similarity";
 import type { MnemopiScopedMemoryHit } from "./state";
 
 const LIFETIME = 15 * 60_000;
 const MAX_NUDGE = 0.03;
 
 type Version = { id: string; key: string };
-type Delivery = Version & { spans: string[]; text: string; arm: RewardArm };
+type Cue = { needle: string; pattern: string | RegExp };
+type Delivery = Version & { cues: Cue[]; text: string; arm: RewardArm };
+type Reuse = { memory: Delivery; exact: boolean };
 type Similarity = (
 	before: string,
 	after: string,
@@ -45,7 +48,7 @@ type Change = {
 	previousChecks?: Observations;
 	semantic?: Promise<Delivery | undefined>;
 	failure?: Failure;
-	/** Only spans absent at the start of this chain can have been introduced by it. */
+	/** Only cues absent at the start of this chain can have been introduced by it. */
 	absent: WeakMap<Delivery, number>;
 };
 type FileState = Change | Failure | { kind: "blocked" } | { kind: "testing" };
@@ -63,10 +66,14 @@ function language(file: string): string | undefined {
 	if (file.endsWith(".rs")) return "rs";
 }
 
-function codeSpans(content: string): string[] {
-	const spans: string[] = [];
-	// A verbatim invocation is still code when a retained lesson omits
-	// Markdown. Never infer adoption from a bare name or an argument fragment.
+function discouraged(content: string, start: number): boolean {
+	const prefix = content.slice(Math.max(0, start - 64), start);
+	return /\b(?:avoid|never|not|don't|instead of|remove|replace)\b[^.;\n]*$/i.test(prefix);
+}
+
+function codeCues(content: string): Cue[] {
+	const cues: Cue[] = [];
+	// Only verbatim spans qualify for direct credit. A name alone needs evidence of invocation.
 	const pattern = content.includes("`")
 		? /(?<![\\`])`([^`\r\n]{12,192})`(?!`)/g
 		: /(?<![\w$.'"])([a-zA-Z_$][\w$.]{9,189}\(\))(?![\w$'"])/g;
@@ -74,20 +81,45 @@ function codeSpans(content: string): string[] {
 		const span = match[1]!;
 		if (!/[a-zA-Z_$][\w$]*(?:[.([]|\s*(?:=>|=|::|->))|[a-z][A-Z]|[a-zA-Z]_[a-zA-Z]/.test(span)) continue;
 		if (span.trim().length < 12 || /^\s*(?:\/\/|\/\*|#|["'])/.test(span)) continue;
-		spans.push(span);
-		if (spans.length === 8) break;
+		if (/^[\w$]+(?:(?:\.|::)[\w$]+)*$/.test(span.trim()) || discouraged(content, match.index)) continue;
+		// Reformatting or changing arguments to a pre-existing call is not adoption.
+		const name = /(?:^|\.|::)([a-zA-Z_$][\w$]*)\(/.exec(span)?.[1];
+		cues.push({ needle: name ?? span, pattern: span });
+		if (cues.length === 8) break;
 	}
-	return spans;
+
+	// A distinctive API mentioned in prose or a signature can survive different arguments
+	// and formatting. Preserve any receiver; never infer a call from an import or a declaration.
+	const limit = cues.length + 8;
+	const names = /(?<![\w$.:])([a-zA-Z_]\w*(?:(?:\.|::)[a-zA-Z_]\w*)*)(?![\w$])/g;
+	for (const match of content.matchAll(names)) {
+		const api = match[1]!;
+		if (api.length < 12 || api.length > 96) continue;
+		const name = /\w+$/.exec(api)![0];
+		const qualified = name !== api;
+		if (name.length < 10 || !/[a-z][A-Z]|[a-zA-Z]_[a-zA-Z]/.test(name)) continue;
+		if (!qualified && !/[a-z](?:[A-Z]|_).*[a-z](?:[A-Z]|_)/.test(name)) continue;
+		if (discouraged(content, match.index)) continue;
+		const callee = api.replaceAll(".", "\\s*\\??\\.\\s*").replaceAll("::", "\\s*::\\s*");
+		// Without a receiver, don't reinterpret an explicit zero-argument instruction.
+		const empty = !qualified && /^\s*\(\s*\)/.test(content.slice(match.index + api.length));
+		const args = empty ? "\\s*\\)(?!\\s*(?:\\{|:|=>))" : "(?![^()]*\\)\\s*(?:\\{|:|=>))";
+		const start = "(?:^|[=;{}(,:.!&|?>]|\\b(?:return|await|new|yield)\\b)";
+		const call = `${start}[ \\t]*${callee}\\s*(?:\\?\\.\\s*)?\\(${args}`;
+		cues.push({ needle: name, pattern: new RegExp(call, "m") });
+		if (cues.length === limit) break;
+	}
+	return cues;
 }
 
-/** Reject obvious quoted examples, comments and substrings of longer identifiers. */
-function containsCode(source: string, span: string): boolean {
-	const start = source.indexOf(span);
-	if (start < 0) return false;
-	if (/[\w$]/.test(span[0]!) && /[\w$]/.test(source.charAt(start - 1))) return false;
-	if (/[\w$]/.test(span.at(-1)!) && /[\w$]/.test(source.charAt(start + span.length))) return false;
-	const prefix = source.slice(source.lastIndexOf("\n", start) + 1, start);
-	return !/(?:\/\/|\/\*|#|["'`])/.test(prefix) && source.lastIndexOf("/*", start) <= source.lastIndexOf("*/", start);
+/** Match whole identifiers in code, not substrings of longer names. */
+function containsCode(source: string, code: string, pattern: string | RegExp): boolean {
+	if (typeof pattern !== "string") return pattern.test(code);
+	// Check the unmasked literal too: arguments may themselves contain strings.
+	const start = source.indexOf(pattern);
+	if (start < 0 || code[start] === " ") return false;
+	if (/[\w$]/.test(pattern[0]!) && /[\w$]/.test(source.charAt(start - 1))) return false;
+	return !/[\w$]/.test(pattern.at(-1)!) || !/[\w$]/.test(source.charAt(start + pattern.length));
 }
 
 /** Ephemeral owner of one local session's deliveries and mutation → verification chains. */
@@ -244,12 +276,12 @@ export class RewardSession {
 					this.#delivered.set(version.id, previous);
 					continue;
 				}
-				const spans = codeSpans(results[index]!.content);
-				if (!spans.length && !this.similarity) continue;
+				const cues = codeCues(results[index]!.content);
+				if (!cues.length && !this.similarity) continue;
 				this.#delivered.set(version.id, {
 					...version,
 					text: results[index]!.content,
-					spans,
+					cues,
 					arm: exposure,
 				});
 			}
@@ -325,7 +357,7 @@ export class RewardSession {
 		if (original !== undefined) {
 			for (const memory of this.#delivered.values()) {
 				let mask = 0;
-				for (const [index, span] of memory.spans.entries()) if (!original.includes(span)) mask |= 1 << index;
+				for (const [index, cue] of memory.cues.entries()) if (!original.includes(cue.needle)) mask |= 1 << index;
 				absent.set(memory, mask);
 			}
 		}
@@ -349,12 +381,11 @@ export class RewardSession {
 		after?: string | null,
 	): Promise<Delivery | undefined> | undefined {
 		if (!this.similarity || before === undefined || !after || this.#comparing >= 4) return;
+		if (this.#reuse(absent, after) !== undefined) return;
 		const candidates: Delivery[] = [];
 		for (const memory of this.#delivered.values()) {
-			// A later delivery cannot prove absence. Literal reuse already has stronger evidence.
-			const mask = absent.get(memory);
-			if (mask === undefined) return;
-			if (memory.spans.some((span, i) => (mask & (1 << i)) !== 0 && containsCode(after, span))) return;
+			// A later delivery cannot prove absence.
+			if (!absent.has(memory)) return;
 			candidates.push(memory);
 			if (candidates.length > 16) return;
 		}
@@ -393,19 +424,38 @@ export class RewardSession {
 		this.#files.set(file, { kind: "failure", source: digest, selection, baseline });
 	}
 
-	#match(change: Change, source: string): Delivery | undefined {
-		let match: Delivery | undefined;
+	/** null means conflicting or late evidence: do not fall back to a different lesson. */
+	#reuse(absent: WeakMap<Delivery, number>, source: string): Reuse | null | undefined {
+		let code: string | undefined;
+		let match: Reuse | undefined;
 		for (const memory of this.#delivered.values()) {
-			const mask = change.absent.get(memory);
-			// A later delivery cannot prove absence in the original. It can still make the match ambiguous.
-			const found = memory.spans.some(
-				(span, i) => (mask === undefined || (mask & (1 << i)) !== 0) && containsCode(source, span),
-			);
-			if (!found) continue;
-			if (match || mask === undefined) return;
-			match = memory;
+			const mask = absent.get(memory);
+			for (const [index, cue] of memory.cues.entries()) {
+				if (mask !== undefined && !(mask & (1 << index))) continue;
+				if (!source.includes(cue.needle)) continue;
+				code ??= rewardCode(source, true);
+				if (code === undefined) return null;
+				if (!containsCode(source, code, cue.pattern)) continue;
+				if (match || mask === undefined) return null;
+				match = { memory, exact: typeof cue.pattern === "string" };
+				break;
+			}
 		}
-		return match && this.#version(match.id)?.key === match.key ? match : undefined;
+		return match;
+	}
+
+	#match(entries: CheckedChange[]): Reuse | null | undefined {
+		let match: Reuse | undefined;
+		for (const { change, source } of entries) {
+			if (change.agent) return null;
+			const found = this.#reuse(change.absent, source);
+			if (found === null) return null;
+			if (!found) continue;
+			if (match && match.memory !== found.memory) return null;
+			if (!match || found.exact) match = found;
+		}
+		if (match && this.#version(match.memory.id)?.key !== match.memory.key) return null;
+		return match;
 	}
 
 	/** Consume the edit before a strict verification; stale or abandoned runs cannot be replayed. */
@@ -423,6 +473,7 @@ export class RewardSession {
 			revision,
 			selection,
 			{ kind: "test", weight: 1, eligible: true },
+			true,
 			() => {
 				if (this.#files.peek(file) !== flight) return false;
 				this.#files.delete(file);
@@ -447,7 +498,9 @@ export class RewardSession {
 		if (!entries.length) return;
 		entries.sort((a, b) => a.file.localeCompare(b.file));
 		const revision = Bun.SHA256.hash(JSON.stringify(entries.map(({ file, change }) => [file, change.after])), "hex");
-		return this.#predict(entries, revision, selection, evidence, passed => {
+		// Already observed files cannot earn credit again or be dropped to manufacture uniqueness.
+		const allFresh = entries.length === sources.size;
+		return this.#predict(entries, revision, selection, evidence, allFresh, passed => {
 			if (entries.some(({ file, change }) => this.#files.peek(file) !== change || change.checks?.has(evidence.kind)))
 				return false;
 			for (const { change } of entries) {
@@ -463,6 +516,7 @@ export class RewardSession {
 		revision: string,
 		selection: string,
 		evidence: RewardEvidence,
+		allFresh: boolean,
 		claim: (passed: boolean) => boolean,
 	): Finish | undefined {
 		try {
@@ -479,11 +533,12 @@ export class RewardSession {
 				targets.set(toolKey, { kind: "tool", key: toolKey });
 				targets.set(strategyKey, { kind: "strategy", key: strategyKey });
 			}
-			const single = entries.length === 1 && !entries[0]!.change.agent ? entries[0] : undefined;
-			const exact = single && this.#match(single.change, single.source);
-			const semantic = !exact && single?.change.semantic;
+			const reuse = allFresh ? this.#match(entries) : null;
+			const semantic = reuse === undefined && entries.length === 1 ? entries[0]!.change.semantic : undefined;
+			// Discount indirect API and batch associations below the trial threshold even on a strict test.
+			const confidence = reuse ? (reuse.exact ? 1 : 0.6) * (entries.length === 1 ? 1 : 0.7) : 0.85;
 			// Freeze every possible prediction before the check, never after seeing the result.
-			const candidates = exact ? [exact] : semantic ? [...this.#delivered.values()] : [];
+			const candidates = reuse ? [reuse.memory] : semantic ? [...this.#delivered.values()] : [];
 			const predictions = withLoopPhase("mnemopi.recall", () =>
 				this.ledger.predict([
 					...targets.values(),
@@ -507,7 +562,10 @@ export class RewardSession {
 								: -1;
 						const selected = matched >= 0 ? predictions[targets.size + matched] : undefined;
 						predictions.length = targets.size;
-						if (selected) predictions.push(exact ? selected : { ...selected, weight: 0.85 });
+						if (selected) {
+							selected.weight = confidence;
+							predictions.push(selected);
+						}
 						const arm = selected && memory ? memory.arm : "shadow";
 						withLoopPhase("mnemopi.retain", () =>
 							this.ledger.settle(attempt, predictions, passed, arm, this.sessionId, Date.now(), evidence),
@@ -517,7 +575,7 @@ export class RewardSession {
 					}
 				};
 				if (semantic) return semantic.then(settle);
-				settle(exact);
+				settle(reuse?.memory);
 			};
 		} catch {
 			return;

@@ -28,6 +28,8 @@ export interface RecalledMemory {
 	text: string;
 	/** The block's token budget cut this memory: `text` is the visible prefix only. */
 	cut?: true;
+	/** Start of a query-centered excerpt in the visible transcript, before the leading ellipsis. */
+	excerptStart?: number;
 }
 
 export interface PersistedRecall {
@@ -65,7 +67,12 @@ function isRecalledMemories(value: unknown): value is RecalledMemory[] {
 				typeof memory.id === "string" &&
 				"text" in memory &&
 				typeof memory.text === "string" &&
-				(!("cut" in memory) || memory.cut === true),
+				(!("cut" in memory) || memory.cut === true) &&
+				(!("excerptStart" in memory) ||
+					memory.excerptStart === undefined ||
+					(typeof memory.excerptStart === "number" &&
+						Number.isSafeInteger(memory.excerptStart) &&
+						memory.excerptStart >= 0)),
 		)
 	);
 }

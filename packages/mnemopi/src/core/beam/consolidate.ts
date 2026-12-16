@@ -543,8 +543,13 @@ export function consolidateToEpisodic(
 			timestamp,
 		],
 	);
-	extractAndStoreFacts(beam, summary, 0, memoryId);
-	ingestIntoEpisodicGraph(beam, memoryId, summary);
+	// OMS indexes both sides of a turn, but only its user text is evidence.
+	// Sleep summaries mix authors and may be clipped; the original working
+	// rows already handled extraction with the user-only view and its gates.
+	if (source !== "sleep_consolidation" || metadata.source !== "coding-agent-transcript") {
+		extractAndStoreFacts(beam, summary, 0, memoryId);
+		ingestIntoEpisodicGraph(beam, memoryId, summary);
+	}
 	scheduleEmbedding(beam, [{ memoryId, content: summary }]);
 	emitEvent(beam, "MEMORY_CONSOLIDATED", memoryId, summary, source, importance, {
 		summary_of: [...sourceWmIds],

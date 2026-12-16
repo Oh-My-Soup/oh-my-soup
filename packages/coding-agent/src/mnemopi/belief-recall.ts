@@ -3,11 +3,12 @@ import type { clipRecallContent, RecallResult } from "@oh-my-soup/pi-mnemopi";
 import type { BeliefDecision, BeliefLedger, BeliefMode } from "@oh-my-soup/pi-mnemopi/core/beliefs";
 import { withLoopPhase } from "@oh-my-soup/pi-utils";
 import { evidenceDigest } from "./evidence";
+import { turns } from "./observations";
 
 type EvidenceAccess = Parameters<typeof evidenceDigest>[2] | null;
 type Counters = { stale: number; suppressed: number; disputedHits: number };
 type Provenance = { tier: "working" | "episodic" | "fact"; parent: string | null; source: string | null };
-type Candidate = { result: RecallResult; sources: string[]; fact: boolean; transcript: boolean };
+type Candidate = { result: RecallResult; sources: string[]; fact: boolean; transcript: boolean; direct: boolean };
 
 const TRANSCRIPT = "coding-agent-transcript";
 
@@ -53,9 +54,9 @@ function resolveCandidates(db: Database, bank: string, results: readonly RecallR
 			if (sources.length > MAX_SUMMARY_SOURCES || sources.some(source => visible(source)?.tier !== "working"))
 				continue;
 			const transcript = sources.some(source => visible(source)?.source === TRANSCRIPT);
-			candidates.push({ result, sources, fact, transcript });
+			candidates.push({ result, sources, fact, transcript, direct: false });
 		} else {
-			candidates.push({ result, sources: [id], fact, transcript: row.source === TRANSCRIPT });
+			candidates.push({ result, sources: [id], fact, transcript: row.source === TRANSCRIPT, direct: true });
 		}
 	}
 	return candidates;
@@ -122,6 +123,16 @@ function displayClaim(claim: BeliefDecision): string {
 	return `${disputed}${claim.subject} ${claim.predicate}: ${claim.value}${condition}${session}`;
 }
 
+function transcriptCount(result: RecallResult): number | undefined {
+	try {
+		const metadata = typeof result.metadata_json === "string" ? JSON.parse(result.metadata_json) : result.metadata;
+		return typeof metadata?.message_count === "number" ? metadata.message_count : undefined;
+	} catch {
+		// Malformed provenance cannot authorize showing additional user turns.
+		return 0;
+	}
+}
+
 type Projection = { row: RecallResult; claims: BeliefDecision[]; verbatim: boolean };
 
 function renderProjection(
@@ -129,6 +140,8 @@ function renderProjection(
 	{ row, claims, verbatim }: Projection,
 	clip: typeof clipRecallContent,
 ): RecallResult {
+	// The scoped caller windows unmodified transcript text after projection.
+	if (verbatim && !claims.length && row.source === TRANSCRIPT) return row;
 	if (verbatim) {
 		const preview = row.truncated ? undefined : clip(row.content);
 		const text = preview?.content ?? row.content;
@@ -148,6 +161,9 @@ function renderProjection(
 	const origin = id === row.id ? { id, source, timestamp, score, tier, tier_label } : { id, score, tier: "working" };
 	return {
 		...origin,
+		...(row.id === id && row.tier === "working" && source !== TRANSCRIPT ? { keyword_score: row.keyword_score } : {}),
+		projected: true,
+		...(row.redirected ? { redirected: true } : {}),
 		content: preview.content,
 		truncated: preview.truncated,
 		full_length: preview.fullLength,
@@ -167,6 +183,7 @@ export async function projectBeliefs(
 	counters: Counters,
 	access: EvidenceAccess,
 	clip: typeof clipRecallContent,
+	matchPrior?: (text: string) => number,
 ): Promise<RecallResult[]> {
 	if (mode === "off" || !results.length) return results.slice();
 	const { candidates, decisions, replacements } = withLoopPhase("mnemopi.recall", () =>
@@ -207,23 +224,50 @@ export async function projectBeliefs(
 	// Best matching provenance wins a confirmation tie. Replacements inherit
 	// the old search score, not the unrelated score of a second lexical match.
 	candidates.sort((a, b) => (b.result.score ?? 0) - (a.result.score ?? 0));
-	for (const { result, sources, fact, transcript } of candidates) {
+	for (const { result, sources, fact, transcript, direct } of candidates) {
 		let claims = sources.flatMap(id => decisions.get(id) ?? []);
 		if (!claims.length) {
 			projected.set(result.id, { row: result, claims, verbatim: true });
 			continue;
 		}
+		const unrestricted =
+			direct &&
+			claims.every(
+				claim => claim.status === "active" && !claim.sessionOnly && !claim.condition && !stale.has(claim),
+			);
 		// A precisely matched fact can survive an unrelated correction to its
 		// source. Otherwise the entire provenance must be considered together.
 		if (fact && !result.truncated) {
 			const matches = claims.filter(claim => claim.value === result.content);
 			if (matches.length) claims = matches;
+			else if (
+				unrestricted &&
+				claims.every(
+					claim => !claim.correction || !result.content.toLowerCase().includes(claim.subject.toLowerCase()),
+				)
+			) {
+				// A sibling observation must not take over an independently
+				// extracted fact's id, score or content.
+				projected.set(result.id, { row: result, claims: [], verbatim: true });
+				continue;
+			}
 		}
 		const surviving = claims.filter(
 			claim => (claim.status === "active" || claim.status === "disputed") && !stale.has(claim),
 		);
 		if (surviving.some(claim => claim.status === "disputed")) counters.disputedHits++;
 		if (surviving.length === claims.length) {
+			// Legacy transcripts can hold several unrelated turns. Keep their
+			// user-only view, never unverified assistant text or retired claims.
+			if (unrestricted && transcript && !fact && !result.truncated && !claims.some(claim => claim.correction)) {
+				const users = Array.from(turns(result.content, true, transcriptCount(result)));
+				if (users.length > 1) {
+					const { id, source, timestamp, score, tier } = result;
+					const row = { id, source, timestamp, score, tier, content: users.join("\n\n"), excerptStart: 0 };
+					projected.set(id, { row, claims: [], verbatim: true });
+					continue;
+				}
+			}
 			// A higher-scoring retired hit may already have projected this very
 			// source. Only a confirmation lost to a different id is suppressed.
 			if (!include(result, surviving, !transcript) && !projected.has(result.id)) counters.suppressed++;
@@ -232,6 +276,9 @@ export async function projectBeliefs(
 		counters.suppressed++;
 		for (const claim of claims) {
 			if (claim.status !== "superseded" || !claim.supersededBy) continue;
+			// A mixed source can match for a completely different reason. Only
+			// a match on the retired claim itself can transfer its relevance.
+			if (matchPrior && !matchPrior(displayClaim(claim))) continue;
 			const replacement = replacements.get(claim.supersededBy);
 			if (!replacement) continue;
 			const current = decisions.get(replacement.id) ?? [];
@@ -239,7 +286,11 @@ export async function projectBeliefs(
 				other => other.slotKey === claim.slotKey && other.status === "active" && !stale.has(other),
 			);
 			if (winners.length) {
-				include({ ...replacement, score: result.score }, winners, winners.length === current.length);
+				include(
+					{ ...replacement, score: result.score, redirected: true },
+					winners,
+					winners.length === current.length,
+				);
 			}
 		}
 		// A rewritten derivative must point to the surviving source, not to

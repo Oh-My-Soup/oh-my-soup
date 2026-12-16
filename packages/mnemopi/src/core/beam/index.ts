@@ -57,7 +57,7 @@ import type {
 	SleepResult,
 } from "./types";
 
-export { clipRecallContent } from "./recall";
+export { clipRecallContent, RECALL_CONTENT_PREVIEW_CHARS, recallPassageScorer } from "./recall";
 export { initBeam } from "./schema";
 export type * from "./types";
 

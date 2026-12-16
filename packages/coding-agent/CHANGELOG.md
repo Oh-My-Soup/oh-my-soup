@@ -18,11 +18,14 @@
 
 ### Changed
 
+- Mnemopi prioritizes saved decisions, shows matching passages in long transcripts and skips weak matches. Local embeddings can rerank the visible passages.
+- Lessons can earn partial credit for distinctive API calls and unambiguous multi-file checks.
 - Local text, dictation and speech synthesis now use OMS GPU kernels with CPU fallback, without installing ONNX Runtime.
 - Numeric compute and Vulkan diffs warm in the background. Set `gpu.idleMinutes` to control when idle GPU resources are released (default 15).
 
 ### Fixed
 
+- Mnemopi now tracks corrections between turns retained together and keeps unrelated facts from being replaced by sibling claims.
 - Local memory embeddings now keep using the GPU when the Slang SDK is visible to OMS but not to its worker thread.
 - Installing and building OMS with Bun Canary no longer changes the HTML viewer used by stable builds.
 - Fixed stale archive listings after same-size rewrites when the system clock moves backward.

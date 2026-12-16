@@ -166,6 +166,22 @@ describe("Mnemopi recall across a resume", () => {
 		expect(recallEntryCount(resumed.session.sessionManager)).toBe(1);
 	});
 
+	it("replays the matching passage of a long transcript, not the prefix, until the passage changes", async () => {
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		const preface = "Old issue triage. ".repeat(80);
+		const raw = `[role: user]\n${preface}The deploy host is canary-17.\n[user:end]`;
+		const id = live.rememberScoped(raw, { source: "coding-agent-transcript", extract: false });
+		const { block } = await firstTurn(live);
+		expect(block).toContain("canary-17");
+		expect(block).not.toContain(preface);
+		const file = await writeTranscript(live.session.sessionManager);
+		expect(await firstTurn(await resume(dir, file, dir))).toEqual({ block, notice: undefined });
+		live.editScopedMemory("update", id, { content: raw.replace("canary-17", "canary-28") });
+		const changed = await firstTurn(await resume(dir, file, dir));
+		expect(changed.notice?.content).toContain("canary-28");
+	});
+
 	it("reuses the block when the first turn's background agent_start recall claims it", async () => {
 		const { dir, live, block, sessionFile } = await recalledTranscript("The deploy host is alpha-7.");
 		live.rememberScoped("The deploy host moved to beta-9.");

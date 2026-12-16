@@ -2,7 +2,7 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { logger, withLoopPhase } from "@oh-my-soup/pi-utils";
 import { transaction } from "../../db";
 import { toUtcIso } from "../../util/datetime";
-import { generateId } from "../../util/ids";
+import { generateId, stableMemoryId } from "../../util/ids";
 import { currentEmbeddingModel, embed, embeddingsDisabled } from "../embeddings";
 import { EpisodicGraph } from "../episodic-graph";
 import { countExtractedFactCategories, extractFactCategoriesSafe } from "../extraction";
@@ -506,7 +506,28 @@ export function remember(beam: BeamMemoryState, content: string, options: StoreR
 	const metadata = options.metadata ?? null;
 	const embedText = embeddingText(content, options);
 
-	const existingId = findDuplicate(beam, content);
+	// Equal transcript text can be a new turn (even a reversal) or belong
+	// to a different OMS session in this bank. Replay only the same source,
+	// without advancing its timestamp or scheduling extraction again.
+	let turnId: string | undefined;
+	if (
+		source === "coding-agent-transcript" &&
+		typeof metadata?.user_turn === "number" &&
+		typeof metadata.session_id === "string" &&
+		typeof metadata.source_id === "string"
+	) {
+		turnId =
+			options.memoryId ??
+			options.memory_id ??
+			stableMemoryId(
+				content,
+				JSON.stringify([beam.sessionId, metadata.cwd, metadata.session_id, metadata.source_id]),
+			);
+		if (beam.db.query("SELECT 1 FROM working_memory WHERE id = ? AND session_id = ?").get(turnId, beam.sessionId)) {
+			return turnId;
+		}
+	}
+	const existingId = turnId ? null : findDuplicate(beam, content);
 	if (existingId !== null) {
 		beam.db.run(
 			`
@@ -554,7 +575,7 @@ export function remember(beam: BeamMemoryState, content: string, options: StoreR
 		return existingId;
 	}
 
-	const memoryId = options.memoryId ?? options.memory_id ?? generateId(content, new Date(timestamp));
+	const memoryId = options.memoryId ?? options.memory_id ?? turnId ?? generateId(content, new Date(timestamp));
 	beam.db.run(
 		`
 			INSERT INTO working_memory

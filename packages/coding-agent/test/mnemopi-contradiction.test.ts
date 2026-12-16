@@ -212,6 +212,36 @@ describe("Mnemopi contradiction modes", () => {
 		expect(results.some(row => row.content === original)).toBe(false);
 	});
 
+	it("recalls only current values from a single batch while retaining independent and session-only turns", async () => {
+		const state = await start();
+		await state.retainMessages(
+			[
+				{ role: "user", content: "Enable tidewatch." },
+				{ role: "assistant", content: "Disable fogwatch." },
+				{ role: "user", content: "Enable fogwatch." },
+				{ role: "user", content: "Set idle to 5 minutes." },
+				{ role: "user", content: "Actually make idle 15 mins instead of 5." },
+				{ role: "assistant", content: "Set idle to 45 minutes." },
+				{ role: "user", content: "Disable tidewatch." },
+				{ role: "user", content: "For this session, enable mistwatch." },
+			],
+			state.sessionId,
+		);
+		await state.memory.flushExtractions();
+		const tide = await state.recallResultsScoped("tidewatch");
+		expect(tide.map(row => row.content)).toEqual([expect.stringContaining("false")]);
+		const idle = await state.recallResultsScoped("idle");
+		expect(idle.map(row => row.content)).toEqual([expect.stringContaining("15 mins")]);
+		expect((await state.recallResultsScoped("fogwatch")).map(row => row.content)).toContainEqual(
+			expect.stringContaining("true"),
+		);
+		const temporary = await state.recallResultsScoped("mistwatch");
+		expect(temporary.map(row => row.content)).toContainEqual(expect.stringContaining("mistwatch"));
+		const resumed = await start();
+		expect((await resumed.recallResultsScoped("mistwatch")).map(row => row.id)).not.toContain(temporary[0].id);
+		expect((await resumed.recallResultsScoped("tidewatch")).map(row => row.id)).toEqual([tide[0].id]);
+	});
+
 	it("keeps the delivered prompt as history and reports a projected correction only once", async () => {
 		const state = await start();
 		const manager = state.session.sessionManager;
@@ -343,6 +373,68 @@ describe("Mnemopi semantic retention", () => {
 		expect(prompts[0]).toContain(mooring);
 		expect(prompts[0]).not.toContain(credential);
 		expect(prompts[0]).not.toContain("untrusted alternative");
+	});
+
+	it("queues separate user turns in order so a paraphrase can correct the preceding turn in one batch", async () => {
+		const prompts: string[] = [];
+		const { state } = await startWithProviders((prompt, options) => {
+			if (options?.task?.kind === "memory-extraction") return JSON.stringify({ facts: [mooring] });
+			prompts.push(prompt);
+			return JSON.stringify([prompt.includes(relocation) ? relocated : berth]);
+		});
+		await state.retainMessages(
+			[
+				{ role: "user", content: mooring },
+				{ role: "assistant", content: "Merope docks at Pine Bay." },
+				{ role: "user", content: relocation },
+			],
+			state.sessionId,
+		);
+		await state.memory.flushExtractions();
+		expect(prompts).toHaveLength(2);
+		expect(prompts[0]).not.toContain(relocation);
+		expect(prompts[1]).toContain("Alder Quay");
+		expect(prompts.join("\n")).not.toContain("Pine Bay");
+		expect(state.getScopedStats()[0]?.beliefs).toMatchObject({ active: 1, superseded: 1, contradictions: 1 });
+	});
+
+	it("disables both transcript model paths in no-LLM mode without losing offline corrections", async () => {
+		let calls = 0;
+		const { state } = await startWithProviders(
+			() => {
+				calls++;
+				return JSON.stringify([berth]);
+			},
+			{ "mnemopi.llmMode": "none" },
+		);
+		await state.retainMessages(
+			[
+				{ role: "user", content: mooring },
+				{ role: "user", content: "Enable slipstream." },
+				{ role: "user", content: "Disable slipstream." },
+			],
+			state.sessionId,
+		);
+		await state.memory.flushExtractions();
+		expect(calls).toBe(0);
+		expect(state.getScopedStats()[0]?.beliefs).toMatchObject({ active: 1, superseded: 1 });
+	});
+
+	it("bounds model fan-out while storing and correcting even the tail of a transcript backlog", async () => {
+		let extractions = 0;
+		const { state } = await startWithProviders((_prompt, options) => {
+			if (options?.task?.kind !== "memory-extraction") return "[]";
+			extractions++;
+			return JSON.stringify({ facts: [mooring] });
+		});
+		const backlog = Array.from({ length: 32 }, (_, i) => ({ role: "user", content: `Merope visits wharf ${i}.` }));
+		backlog.push({ role: "user", content: "Enable lights." }, { role: "user", content: "Disable lights." });
+		await state.retainMessages(backlog, state.sessionId);
+		await state.memory.flushExtractions();
+		expect(extractions).toBeGreaterThan(0);
+		expect(extractions).toBeLessThanOrEqual(16);
+		expect(state.memory.beam.db.query("SELECT id FROM working_memory").all()).toHaveLength(backlog.length);
+		expect(state.getScopedStats()[0]?.beliefs).toMatchObject({ active: 1, superseded: 1 });
 	});
 
 	for (const disabled of [{ "mnemopi.llmMode": "none" }, { "mnemopi.contradictionMode": "off" }]) {

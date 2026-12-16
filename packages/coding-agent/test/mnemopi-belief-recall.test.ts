@@ -122,6 +122,17 @@ describe("Mnemopi belief projection", () => {
 		expect(db.query("SELECT content FROM working_memory WHERE id = ?").get(winner.id)).toEqual({ content: text });
 	});
 
+	it("preserves a matched fact instead of substituting an unrelated claim from its transcript", async () => {
+		using db = new Database(":memory:");
+		const { remember, fact, recall } = fixture(db);
+		const source = remember("batch", "Use reward prediction error. API uses SQLite.", independent);
+		db.run("UPDATE working_memory SET source = 'coding-agent-transcript' WHERE id = ?", [source.id]);
+		const learning = fact("learning", "Use reward prediction error", source);
+		expect((await recall([source, learning])).hits.find(hit => hit.id === learning.id)?.content).toBe(
+			"Use reward prediction error",
+		);
+	});
+
 	it("keeps visible conditions verbatim but restores missing and clipped qualifiers", async () => {
 		using db = new Database(":memory:");
 		const { remember, recall } = fixture(db);

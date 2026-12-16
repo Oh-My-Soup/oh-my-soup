@@ -334,6 +334,25 @@ function lexicalGroupRelevance(queryGroups: readonly (readonly string[])[], cont
 	return clamp01(0.7 + Math.min(Math.max(count - 1, 0), 3) * 0.1);
 }
 
+/** Score the text the reader will actually see, not the whole matching document.
+ * Compile query variants once for all windows in the candidate page. */
+export function recallPassageScorer(query: string) {
+	const terms = new Set(tokenize(query));
+	for (const term of terms) {
+		if (
+			FACT_QUERY_FILLER_WORDS.has(term) ||
+			/^(?:ask|asked|want|wanted|choose|chose|pick|picked|use|using|matters|working|kind)$/.test(term)
+		) {
+			terms.delete(term);
+		}
+	}
+	const groups = expandedTokenGroups([...terms].join(" "));
+	return {
+		terms: groups.length,
+		score: (content: string) => lexicalGroupRelevance(groups, content),
+	};
+}
+
 function queryAsksCurrent(query: string): boolean {
 	return /\b(?:now|current|currently|latest|recent|today|active|present)\b/i.test(query);
 }
@@ -1050,6 +1069,23 @@ export async function recallEnhanced(
 	topK = 40,
 	options: RecallEnhancedOptions & RecallOptionsInternal = {},
 ): Promise<RecallResult[]> {
+	if (options.rerank && topK > 0) {
+		// Never cache a projection: visibility, evidence and the user query can
+		// change even when an underlying semantic cache hit is reusable.
+		const { rerank, ...search } = options;
+		const candidates = await recallEnhanced(beam, query, topK + Math.min(topK * 2, 16), {
+			...search,
+			updateRecallCounts: false,
+		});
+		const page = await rerank(candidates);
+		if (page.length > topK) page.length = topK;
+		if (options.updateRecallCounts !== false && page.length) {
+			withLoopPhase("mnemopi.recall", () =>
+				countRecallsKeepingCache(beam, page, search, beam.caches.queryCacheToken ?? null),
+			);
+		}
+		return page;
+	}
 	const polyphonic = polyphonicRecallEnabled(process.env, beam.config?.polyphonicRecall);
 	const cacheEnabled = isQueryCacheEnabled(options.useCache !== false, process.env, beam.config?.enhancedRecall);
 	if (!polyphonic && !cacheEnabled) return linearRecallEnhanced(beam, query, topK, options);

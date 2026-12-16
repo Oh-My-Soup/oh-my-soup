@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import * as path from "node:path";
 import type { BeliefClaim, BeliefLedger, BeliefObservation } from "@oh-my-soup/pi-mnemopi/core/beliefs";
+import { getLanguageFromPath } from "@oh-my-soup/pi-tui/lang-from-path";
 import { isRecord } from "@oh-my-soup/pi-utils";
 import { redactMemorySecrets } from "../memory-backend/redact";
 import type { MnemopiRememberInput, MnemopiRememberOptions } from "./state";
@@ -43,7 +44,7 @@ const UNCERTAIN =
 const NON_CURRENT = /\b(?:until|except|yesterday|tomorrow|today|previously|used to|last (?:week|month|year))\b/i;
 const NON_AUTHOR = /(?:^|[-_:])(?:assistant|system|llm|summary|consolidation)(?:$|[-_:])/i;
 const TEMPORARY =
-	/\b(?:for (?:this (?:session|run|task|turn)(?: only)?|now)|this session only|temporarily|just this once)\b/i;
+	/\b(?:for (?:(?:this|the current) (?:session|run|task|turn)(?: only)?|now)|this (?:session|run|task|turn) only|temporarily|just this once)\b/i;
 const CORRECTION =
 	/^(?:correction|actually|(?:i|we) (?:was|were) wrong|(?:the |my |our )?assumption (?:was wrong|failed))[:,! .-]+/i;
 const FAILED_ASSUMPTION = /^(?:i|we) (?:thought|assumed|expected) .+?[,;.]?\s+but\s+/i;
@@ -53,16 +54,23 @@ function nonAssertion(text: string): boolean {
 }
 
 /** Accept complete user turns only. Never substitute a mixed transcript for absent extractText. */
-function* turns(text: string, transcript: boolean): Generator<string> {
+export function* turns(text: string, transcript: boolean, expectedCount?: number): Generator<string> {
 	if (!/^\[role:/im.test(text)) {
 		if (!transcript && !/^\s*(?:assistant|system|tool|user):/im.test(text)) yield text;
 		return;
 	}
 	if (!transcript) return;
-	for (const part of text.split(/^\[role: /m)) {
-		const user = /^user\]\r?\n([\s\S]*?)\r?\n\[user:end\]\s*$/.exec(part);
-		if (user) yield user[1];
+	// Reject broken framing as a unit. A role marker inside an assistant
+	// response must not be interpreted as the start of another user turn.
+	const parts = text.split(/^\[role: /m);
+	if (parts[0] || (expectedCount !== undefined && parts.length !== expectedCount + 1)) return;
+	const users: string[] = [];
+	for (let i = 1; i < parts.length; i++) {
+		const frame = /^(user|assistant)\]\r?\n([\s\S]*?)\r?\n\[\1:end\]\s*$/.exec(parts[i]);
+		if (!frame || /^\[(?:user|assistant):end\]/m.test(frame[2])) return;
+		if (frame[1] === "user") users.push(frame[2]);
 	}
+	yield* users;
 }
 
 function preference(topic: string, value: string): BeliefClaim {
@@ -70,8 +78,53 @@ function preference(topic: string, value: string): BeliefClaim {
 	return { subject: "user", predicate, value, cardinality: "single" };
 }
 
+// Restrict imperative subjects to a named setting, not a pronoun, an
+// alternative, a policy clause or a sentence fragment ("enable X and Y").
+const AMBIGUOUS_SETTING =
+	/\b(?:it|that|this|them|all|and|or|but|not|never|only|to|for|in|by|when|while|after|before|then|again|now|later)\b/i;
+
+function settingCommand(text: string, correction: boolean): BeliefClaim | undefined {
+	const toggle = /^(enable|disable|turn on|turn off) (?:the )?([a-z][\w.-]*(?: [a-z][\w.-]*){0,2})$/i.exec(text);
+	if (toggle) {
+		const [, action, subject] = toggle;
+		if (AMBIGUOUS_SETTING.test(subject)) return;
+		const enabled = /^(?:enable|turn on)$/i.test(action);
+		// Resolve file-extension aliases only for format labels. Unrelated
+		// feature names that happen to be extensions must remain distinct.
+		const format = /^(?:render ([\w-]+)|([\w-]+) rendering)$/i.exec(subject);
+		const language = format && getLanguageFromPath(format[1] ?? format[2]);
+		return {
+			subject: language ? `${language} rendering` : subject,
+			predicate: "enabled",
+			value: String(enabled),
+			cardinality: "state",
+		};
+	}
+	const set = /^set (?:the )?([a-z][\w.-]*(?: [a-z][\w.-]*)?) to (.+)$/i.exec(text);
+	const command =
+		set ??
+		/^(?:make|set) (?:the )?([a-z][\w.-]*(?: [a-z][\w.-]*)?) (\d.*)$/i.exec(text) ??
+		/^(?:the )?([a-z][\w.-]*(?: [a-z][\w.-]*)?)(?: is now | *[:=] *)(\d.+)$/i.exec(text);
+	if (!command || AMBIGUOUS_SETTING.test(command[1])) return;
+	const [, name, raw] = command;
+	const duration =
+		/^\d+(?:\.\d+)? *(?:ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)$/i.test(raw);
+	if (!duration) {
+		if (set ? !/^(?!not\b)[\w./+-]+$/i.test(raw) : !correction || !/^\d+(?:\.\d+)?$/.test(raw)) return;
+	}
+	if (/^(?:true|false|enabled|disabled|on|off)$/i.test(raw)) {
+		const enabled = /^(?:true|enabled|on)$/i.test(raw);
+		return { subject: name, predicate: "enabled", value: String(enabled), cardinality: "state" };
+	}
+	// Match the same slots as FIELD=..., SERVICE_FIELD=... and "service field: ...".
+	const field = /^([a-z][\w.-]*?)[ ._-]([a-z][\w-]*)$/i.exec(name);
+	return { subject: field?.[1] ?? name, predicate: field?.[2] ?? "value", value: raw, cardinality: "state" };
+}
+
 /** Parse explicit syntax only. A noun's spelling never decides whether it identifies a release or a unique slot. */
 function assertion(text: string, correction = false): BeliefClaim | undefined {
+	const command = settingCommand(text, correction);
+	if (command) return command;
 	const preferred =
 		/^(?:my|the user's|user's) preferred ([a-z][\w-]*(?: [\w-]+)*) is (?:now )?(?!not\b)([\w.+-]+)$/i.exec(text);
 	if (preferred) return preference(preferred[1], preferred[2]);
@@ -135,12 +188,20 @@ function parseClaim(line: string): BeliefClaim | undefined {
 	const sessionOnly = TEMPORARY.test(text);
 	if (sessionOnly) text = text.replace(TEMPORARY, "").replace(/^[,: ]+|[, ]+$/g, "");
 	const correction = CORRECTION.test(text) || FAILED_ASSUMPTION.test(line.trim());
-	text = text.replace(CORRECTION, "");
+	text = text
+		.replace(CORRECTION, "")
+		.replace(/^please +/i, "")
+		.replace(/,? +(?:please|btw)$/i, "")
+		.replace(/ +in *(settings|preferences|config)$/i, " in $1")
+		.replace(/^turn (.+) (on|off)$/i, "turn $2 $1");
 	const qualifier =
 		/^(?:in|on|for|when) ([\w.-]+(?: [\w.-]+){0,3})[:,] +/i.exec(text) ??
-		/ (?:in|on|when) ([\w.-]+(?: [\w.-]+){0,3})$/i.exec(text);
+		/ (?:(?<!^turn )on|in|when) ([\w.-]+(?: [\w.-]+){0,3})$/i.exec(text);
 	if (qualifier) text = text.replace(qualifier[0], "");
-	const corrected = text.replace(/(?:, not | not (?=v?\d)| instead of )[\w.+-]+$/i, "");
+	const corrected = text.replace(
+		/(?:, not | not (?=v?\d)| instead of )[\w.+-]+(?: (?:milliseconds?|seconds?|secs?|minutes?|mins?|hours?|hrs?|days?))?$/i,
+		"",
+	);
 	const claim = assertion(corrected, correction || corrected !== text);
 	if (!claim) return;
 	if (qualifier) claim.condition = qualifier[1];
@@ -276,6 +337,7 @@ interface Origin {
 	cwd: string | null;
 	global: number;
 	scope: string;
+	messageCount: number | null;
 }
 
 /** The extractor also writes dates, metrics and bare version numbers to facts.
@@ -299,14 +361,17 @@ function grounded(claim: BeliefClaim, origin: Origin): boolean {
 	const transcript = origin.source === "coding-agent-transcript";
 	const subject = claim.subject.toLowerCase();
 	const value = claim.value.toLowerCase();
-	for (const turn of turns(origin.content, transcript)) {
+	for (const turn of turns(origin.content, transcript, origin.messageCount ?? undefined)) {
 		if (nonAssertion(turn) || TEMPORARY.test(turn)) continue;
 		if (/\b(?:assumed|thought|expected|not|instead|was|were|no longer|when|while|in|for|on)\b/i.test(turn)) continue;
 		const text = turn.toLowerCase();
 		if (subject !== "user" && subject !== "project" && !text.includes(subject)) continue;
 		if (claim.predicate === "enabled") {
-			const state = assertion(turn.trim().replace(/[.!]$/, ""));
-			if (state?.subject.toLowerCase() === subject && state.value === value) return true;
+			const state = parseClaim(turn);
+			if (state?.predicate === "enabled" && state.subject.toLowerCase() === subject && state.value === value) {
+				return true;
+			}
+			continue;
 		}
 		// Vim isn't evidence for "vi", and pnpm isn't evidence for "npm".
 		for (let i = text.indexOf(value); i >= 0; i = text.indexOf(value, i + 1)) {
@@ -316,6 +381,58 @@ function grounded(claim: BeliefClaim, origin: Origin): boolean {
 		}
 	}
 	return false;
+}
+
+interface LegacyTranscript {
+	cursor: number;
+	id: string | null;
+	content: string | null;
+	cwd: string | null;
+	sessionId: string | null;
+	messageCount: number | null;
+}
+
+/** Older OMS episodes predate the turn parser. Read one page, newest first,
+ * and only trust complete frames with the original writer's provenance.
+ * No re-embedding, model calls, writes to memories, or duplication of facts. */
+function backfillTranscripts(ledger: BeliefLedger, db: Database, bank: string): void {
+	db.run("CREATE TABLE IF NOT EXISTS belief_transcript_cursor (bank TEXT PRIMARY KEY, before_row INTEGER NOT NULL)");
+	const before = db
+		.query<{ before_row: number }, [string]>("SELECT before_row FROM belief_transcript_cursor WHERE bank = ?")
+		.get(bank)?.before_row;
+	if (before === 0) return;
+	// Page before filtering so a bank with no legacy episodes does not
+	// require a table scan. The left join preserves the seek position.
+	const rows = db
+		.query<LegacyTranscript, [number, string]>(`
+		SELECT page.cursor, id, content, json_extract(metadata_json, '$.cwd') AS cwd,
+			json_extract(metadata_json, '$.session_id') AS sessionId,
+			json_extract(metadata_json, '$.message_count') AS messageCount
+		FROM (SELECT rowid AS cursor FROM working_memory WHERE rowid < ? ORDER BY rowid DESC LIMIT 32) page
+		LEFT JOIN working_memory w ON w.rowid = page.cursor
+			AND session_id = ? AND source = 'coding-agent-transcript'
+			AND scope = 'bank' AND trust_tier = 'STATED' AND veracity = 'unknown'
+			AND superseded_by IS NULL AND (valid_until IS NULL OR julianday(valid_until) > julianday('now'))
+			AND json_valid(metadata_json) AND json_type(metadata_json, '$.user_turn') IS NULL
+			AND json_type(metadata_json, '$.source_id') = 'text' AND json_type(metadata_json, '$.belief') IS NULL
+			AND json_extract(metadata_json, '$.message_count') BETWEEN 1 AND 64
+			AND length(CAST(content AS BLOB)) <= 65536
+		ORDER BY page.cursor DESC
+	`)
+		.all(before ?? Number.MAX_SAFE_INTEGER, bank);
+	for (const row of rows) {
+		if (!row.id || !row.content || !row.messageCount) continue;
+		if (typeof row.cwd !== "string" || !path.isAbsolute(row.cwd)) continue;
+		if (typeof row.sessionId !== "string" || !row.sessionId || ledger.isRetiredSource(row.id)) continue;
+		const project = path.resolve(row.cwd);
+		for (const text of turns(row.content, true, row.messageCount)) {
+			observeWrite(ledger, row.id, redactMemorySecrets(text), { source: "user" }, row.sessionId, project);
+		}
+	}
+	db.run("INSERT OR REPLACE INTO belief_transcript_cursor (bank, before_row) VALUES (?, ?)", [
+		bank,
+		rows.length === 32 ? rows[31].cursor : 0,
+	]);
 }
 
 interface Cursor {
@@ -334,6 +451,7 @@ export function syncExtracted(ledger: BeliefLedger, db: Database, bank: string, 
 		bank TEXT PRIMARY KEY, kg INTEGER NOT NULL, fact INTEGER NOT NULL, fact_id TEXT
 	)`);
 	db.transaction(() => {
+		backfillTranscripts(ledger, db, bank);
 		const cursor = db
 			.query<Cursor, [string]>(`
 			SELECT kg, CASE WHEN fact_id = (SELECT fact_id FROM facts WHERE rowid = fact)
@@ -357,6 +475,7 @@ export function syncExtracted(ledger: BeliefLedger, db: Database, bank: string, 
 		const source = db.query<Origin, [string, string]>(`
 			SELECT content, COALESCE(source, '') AS source, scope,
 				COALESCE(json_extract(metadata_json, '$.session_id'), session_id) AS sessionId,
+				json_extract(metadata_json, '$.message_count') AS messageCount,
 				json_extract(metadata_json, '$.cwd') AS cwd, json_type(metadata_json, '$.beliefGlobal') = 'true' AS global
 			FROM working_memory WHERE id = ? AND session_id = ? AND superseded_by IS NULL
 				AND (valid_until IS NULL OR julianday(valid_until) > julianday('now'))

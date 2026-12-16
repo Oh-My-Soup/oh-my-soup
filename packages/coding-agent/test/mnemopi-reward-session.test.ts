@@ -174,11 +174,11 @@ describe("reward attribution at the journal/verification boundary", () => {
 		expect(ledger.stats("shadow").outcomes).toBe(0);
 	});
 
-	it("learns once per check kind without multiplying a batch or treating a build as trial evidence", async () => {
+	it("counts one observation per check kind but does not choose between lessons in a batch", async () => {
 		using db = new Database(":memory:");
-		const { session, right } = fixture(db);
+		const { session, left, right } = fixture(db);
 		const rewards = session();
-		deliver(rewards, [right]);
+		deliver(rewards, [left, right]);
 		edit(rewards, old, helpful);
 		const sources = new Map([[file, helpful]]);
 		const build = { kind: "build", weight: 0.3, eligible: false } as const;
@@ -197,6 +197,33 @@ describe("reward attribution at the journal/verification boundary", () => {
 			memoryOutcomes: 1,
 			eligibleMemoryOutcomes: 0,
 		});
+	});
+
+	it("credits a single lesson once across verified files, never by dropping an already checked alternative", async () => {
+		using db = new Database(":memory:");
+		const { ledger, session, left, right } = fixture(db);
+		const rewards = session();
+		deliver(rewards, [left, right]);
+		const second = "src/worker.ts";
+		const sources = new Map([
+			[file, helpful],
+			[second, `return ${helpful};`],
+		]);
+		for (const [name, source] of sources) edit(rewards, old, source, name);
+		const test = { kind: "test", weight: 0.4, eligible: false } as const;
+		await rewards.beginObservation(sources, suite, test)!(false);
+		expect(ledger.predict([target(right)])[0]!.expected).toBeCloseTo(0.472);
+		const third = "src/reader.ts";
+		edit(rewards, old, alternate, third);
+		sources.set(third, alternate);
+		await rewards.beginObservation(sources, suite, test)!(true);
+		expect(rewards.stats()).toMatchObject({
+			outcomes: 2,
+			successes: 1,
+			memoryOutcomes: 1,
+			eligibleMemoryOutcomes: 0,
+		});
+		expect(ledger.predict([target(left)])[0]!.expected).toBe(0.5);
 	});
 
 	it("discards semantic credit when a lesson is forgotten while its vector match is pending", async () => {
@@ -278,6 +305,22 @@ describe("memory reward eligibility", () => {
 		expect(rewards.stats()).toMatchObject({ outcomes: 6, memoryOutcomes: 0 });
 	});
 
+	it("does not infer adoption from names, declarations, examples, formatting or conflicting new calls", () => {
+		using db = new Database(":memory:");
+		const { session, remember, right } = fixture(db);
+		const rewards = session();
+		const name = "resolveStorageAlias";
+		deliver(rewards, [remember("resolver", name, 0.9), right]);
+		verify(rewards, `import { ${name} } from "./paths";`, "import");
+		verify(rewards, `export function ${name}(path) { return path; }`, "declaration");
+		verify(rewards, `const doc = \`Example:\n${name}(path)\`;\n/*\n${name}(path)\n*/`, "example");
+		verify(rewards, `return pre${name}(path);`, "substring");
+		verify(rewards, `${helpful}; return ${name}(path);`, "strong-and-weak");
+		edit(rewards, "loadVerifiedValue ( )", helpful);
+		rewards.begin(file, helpful, "format", suite)!(true);
+		expect(rewards.stats()).toMatchObject({ outcomes: 6, memoryOutcomes: 0 });
+	});
+
 	it("revalidates the stored version before and after execution and forgets only that score", () => {
 		using db = new Database(":memory:");
 		const { session, right, rows, ledger } = fixture(db);
@@ -338,6 +381,20 @@ describe("memory reward eligibility", () => {
 });
 
 describe("bounded reward policy", () => {
+	it("discounts distinctive identifier reuse without consuming the session's first trial result", () => {
+		using db = new Database(":memory:");
+		const { assigned, ledger, remember, right, warm } = fixture(db);
+		warm();
+		const rewards = assigned("treatment", "indirect");
+		const lesson = remember("identifier", "resolveStorageAlias", 0.8);
+		deliver(rewards, [lesson, right]);
+		verify(rewards, "return resolveStorageAlias (path);", "indirect", false);
+		expect(ledger.predict([target(lesson)])[0]!.expected).toBeCloseTo(0.44);
+		expect(rewards.stats()).toMatchObject({ memoryOutcomes: 13, eligibleMemoryOutcomes: 12, treatment: 0 });
+		verify(rewards, helpful, "direct");
+		expect(rewards.stats()).toMatchObject({ memoryOutcomes: 14, eligibleMemoryOutcomes: 13, treatment: 1 });
+	});
+
 	it("reports counterfactual swaps only on full delivery in cold auto and shadow, never on mere ranking", () => {
 		using db = new Database(":memory:");
 		const { session, left, right, warm } = fixture(db);
