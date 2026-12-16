@@ -65,6 +65,7 @@ import { resolveEditMode } from "../utils/edit-mode";
 import {
 	extractPermissionLocations,
 	getPermissionIntent,
+	PERMISSION_ONCE_OPTIONS,
 	PERMISSION_OPTIONS,
 	PERMISSION_OPTIONS_BY_ID,
 	PERMISSION_REQUIRED_TOOLS,
@@ -1220,16 +1221,17 @@ export class SessionTools {
 	 * Bash follows its own approval resolution, including pattern allows, denials,
 	 * and critical overrides. The schema's implicit yolo default retains ACP's
 	 * client permission gate for unmatched bash commands; explicitly selecting
-	 * yolo opts out. Other tools keep their existing ACP gate behavior.
+	 * yolo opts out. A tool's explicit per-call prompt still wins in yolo.
 	 */
 	#wrapToolForAcpPermission<T extends AgentTool>(tool: T): T {
 		const bridge = this.#host.clientBridge();
 		// Match the capability+method gating pattern used by read/write/bash.
 		if (!bridge?.capabilities.requestPermission || !bridge.requestPermission) return tool;
 		if (PERMISSION_REQUIRED_TOOLS[tool.name] !== true) return tool;
-		// Default-config ACP sessions still ask for executable calls even though
-		// the schema defaults to yolo; explicit yolo is an intentional opt-in.
-		if (tool.name !== "bash" && this.#isExplicitAutoApproveMode()) {
+		const kernel = tool.name === "gpu_kernel";
+		const executable = tool.name === "bash" || kernel;
+		// Executable tools resolve their live approval decision on each invocation.
+		if (!executable && this.#isExplicitAutoApproveMode()) {
 			const userPolicies: Record<string, unknown> = cfgToolsApproval.get(this.#host.settings);
 			const toolPolicy = userPolicies[tool.name];
 			if (!toolPolicy || toolPolicy === "allow") return tool;
@@ -1247,7 +1249,7 @@ export class SessionTools {
 					const restrictions = approvalRestrictions(this.#host.settings, this.#host.sessionManager.getCwd());
 					// A restricted call is approved per call: a remembered ACP answer never covers it.
 					let cacheable = restrictedFolderReason(target, args, restrictions) === undefined;
-					if (target.name === "bash") {
+					if (executable) {
 						const explicitAutoApprove = this.#isExplicitAutoApproveMode();
 						const { approvalMode, userPolicies } = resolveApprovalFromContext({
 							autoApprove: this.#autoApprove,
@@ -1269,7 +1271,7 @@ export class SessionTools {
 						}
 						// A prompt forced by a critical command or an explicit pattern
 						// remains per-call, even after the client selects Always allow.
-						cacheable = !resolved.override;
+						cacheable = !kernel && !resolved.override;
 					}
 					const permissionIntent = getPermissionIntent(target.name, args);
 					if (!permissionIntent) {
@@ -1399,7 +1401,7 @@ export class SessionTools {
 									toolCallId,
 									toolName: target.name,
 									title: permissionIntent.title,
-									...(target.name === "bash" ? { kind: "execute" } : {}),
+									...(executable ? { kind: "execute" } : {}),
 									status: "pending",
 									rawInput: args,
 									...(commandContent ? { content: commandContent } : {}),
@@ -1409,7 +1411,7 @@ export class SessionTools {
 										permissionIntent.paths,
 									),
 								},
-								PERMISSION_OPTIONS,
+								kernel ? PERMISSION_ONCE_OPTIONS : PERMISSION_OPTIONS,
 								signal,
 								// The bridge cancels its pending wire dialog when the
 								// steer wins; the gate's own race above classifies the
@@ -1441,7 +1443,7 @@ export class SessionTools {
 						throw new ToolAbortError("Permission request cancelled");
 					}
 					const selectedOption = PERMISSION_OPTIONS_BY_ID.get(outcome.optionId);
-					if (!selectedOption) {
+					if (!selectedOption || (kernel && !PERMISSION_ONCE_OPTIONS.includes(selectedOption))) {
 						throw new ToolError(`Tool permission response used unknown option ID: ${outcome.optionId}`);
 					}
 					if (cacheable && selectedOption.kind === "allow_always") {

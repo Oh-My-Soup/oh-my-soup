@@ -358,8 +358,8 @@ export function approvalRestrictions(
  *  4. A call touching a folder in `restrictions` turns any non-deny result into
  *     a per-call prompt sourced `restriction` (see {@link restrictedFolderReason}).
  *
- * In yolo mode, override-based tool prompts are ignored; user `tools.approval`
- * settings remain authoritative.
+ * Yolo ignores an override alone, not an explicit tool policy. An explicit
+ * per-call prompt must also survive dispatch through a tier-approved device.
  */
 export function resolveApproval(
 	tool: ApprovalSubject,
@@ -446,7 +446,7 @@ function resolvePolicy(
 			return {
 				policy: decision.policy,
 				tier: decision.tier,
-				override: false,
+				override: decision.policy === "prompt" && decision.override,
 				source: "tool",
 				...(decision.policyKey ? { policyKey: decision.policyKey } : {}),
 				...(decision.reason ? { reason: decision.reason } : {}),

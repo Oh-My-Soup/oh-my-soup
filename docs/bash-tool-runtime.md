@@ -29,6 +29,7 @@ Set `bash.enabled: false` in settings to remove the model-facing `bash` tool fro
 - rejects `async: true` when `async.enabled` is false,
 - defaults finite-command `timeout` to 300 seconds; `0` explicitly disables the command deadline,
 - rejects `async: true` or any supplied `timeout` in named-service mode; readiness uses `ready.timeout`,
+- rejects a nonblank `environment` handle with a service, PTY, SSH target/remote cwd or ACP client terminal,
 - ignores `ready` without a nonblank `name`, adding a notice.
 
 There are no structured `head` or `tail` parameters. Command text is never rewritten for internal URLs. The embedded shell and its in-process coreutils resolve `scheme://` paths through an injected async filesystem (`InternalUrlFilesystem`) at the moment of each operation, so URLs built from variables, redirections, globs, `cd`, and a URL `cwd` all work. File-backed schemes operate on their backing files, and `ln -s` from one to a host path stores the backing file's path; rendered resources are read-only. An external program has no view of that filesystem, so the program path, every argument (`skill://example-skill/tool.py`, `--index=skill://example-skill/data`), and the working directory it is spawned with are translated to the files they alias. Translation covers whole arguments and `--option=URL` values only; a bare scheme root (`local://`), a root followed by words (`skill:// external command`), and URLs embedded in other text stay literal, as do schemes the filesystem does not route (`https://`, `s3://`) and arguments naming a scheme that aliases no file (`oms://`, `history://`). A URL the provider rejects (an unknown skill, a path escaping its root) fails the command with the provider's error. External programs cannot start in a scheme that aliases no file, nor in a read-only one (`skill://`, `artifact://`), since the child could write anywhere under its working directory; read-only is otherwise enforced only for builtins, so an external program handed a translated read-only path can still write it. `xargs`, `find -exec`/`-execdir`, and `ifne` run their commands through the shell's own dispatch in a subshell, so `… | xargs cat` reaches the in-process `cat` and its URL arguments. The finite-command routes also load configured direnv/devenv changes. SDK callers of the executor can supply an `env` overlay; the bash tool itself uses shell assignments for per-command variables.
@@ -150,7 +151,9 @@ Timeout, abort, shell exit, disconnect, credential replacement, or owner disposa
 
 Session-level bang-command executions pass the session ID captured when execution starts, preserving result ownership across a branch or session transition.
 
-Tool-call executions pass `sessionKey: this.session.getSessionId?.()`, when available, including calls that start in the foreground on the auto-background path, so variables, functions, and shell options carry over between calls. A managed job that starts in the background (`async: true`, or no foreground wait) uses a per-job `<session>:async:<jobId>` key instead, so it never holds the session's shell. In both surfaces, a session key isolates shell reuse per session; without one, reuse falls back to shell config/snapshot/env.
+Ordinary foreground tool calls use the session ID when available, including calls that start in the foreground on the auto-background path. Variables, functions and shell options carry over between calls. A managed job that starts in the background (`async: true`, or no foreground wait) uses a per-job `<session>:async:<jobId>` key instead. Without a session key, reuse falls back to shell config/snapshot/env.
+
+`environment` takes a handle such as `env://node` from the enabled built-in `environment` tool, not a variable map. The tool rechecks host prerequisites and merges the resolved overrides into the call environment. Even foreground calls use a disposable job key, so neither toolchain overrides nor shell state leak into the persistent session.
 Concurrent calls never share one `Shell`: the native session runs one command at a time and `Shell.abort()` kills every in-flight run on it. `executeBash()` tracks in-flight keys in `shellSessionsInUse`; while a key is busy, overlapping calls skip the cache and create a one-shot `Shell` (the same isolation as quarantined sessions), and `BashTool` says so in the call's result (`onSessionShellBusy`). A call that moves to the background keeps the session's shell until it finishes. Only the owning call releases the in-use flag or deletes the cached session in its `finally`.
 
 `exit`, errexit (`set -e`), and a stray top-level `return`/`break` end the command, not the native session; a timeout, cancellation, or failed run quarantines the session and the next call starts a fresh one.
@@ -271,6 +274,21 @@ Kitty direct-image and Sixel frames are extracted before text sanitization/trunc
 ### Shell output minimizer
 
 Non-PTY execution also passes shell-minimizer settings into the native `Shell` session. When the minimizer rewrites verbose output, the executor substitutes the minimized text only after the original capture has been saved as a separate `bash-original` artifact, referenced by a `[raw output: artifact://<id>]` footer, and returns `{ filter, inputBytes, outputBytes, artifactId }` as `BashResult.minimized`, which the tool result keeps as `details.meta.minimized` and the renderer shows as a `Minimized` footer fact. If saving returns no artifact ID, the lossless sink output is retained instead and no `minimized` is recorded.
+
+`raw: true` declines that substitution without changing the minimizer cache key. It also skips Spotlight and automatic digest presentation. The normal sink still sanitizes, merges streams, clips wide lines and applies spill and retention limits. Raw means unsummarized text, not a byte-for-byte transcript.
+
+### Automatic digest
+
+Only a matching model-scheduled `bash` call can request a [digest](tools/digest.md). This applies to completed local non-PTY commands, including managed job completions, not previews, services, SSH, client terminals, user `!` commands or direct executor calls. Spotlight takes precedence even when it keeps the existing text. The digest changes presentation, not exit status or error handling.
+
+- Native shaping and the shell minimizer must be enabled. Custom settings paths, `only`/`except` lists and legacy filters disable automatic grouping.
+- The command must be a single eligible invocation. Chains, pipelines, redirections, shell substitutions, common file/search/VCS commands, machine-format flags and structured-looking output are excluded. Builds, tests and log commands need at least three recognized records; other eligible commands also need at least half their records recognized.
+- The inline body must be at least 1 KiB. The original must fit both the configured capture limit and the digest limits (8 MiB, 200,000 lines). Timeouts, cancellation, missing status, images, trace diagnostics, artifact errors and elided bytes skip grouping.
+- The digest uses the original, not the minimizer's summary. It reuses a complete saved capture or saves and reads back an intact inline original. The report must save tokens and fit within 80% of the existing inline bytes and the spill threshold, allowing space for the raw link. Storage or native failures leave the existing view intact.
+
+The last automatic report for the same session, cwd, command, environment handle and overrides can supply a baseline (32-key conversation cache). Its unpruned Bash result must still be visible and its report and raw artifact must match their saved hashes. Otherwise the current report stands alone. This is not a snapshot of shell variables or workspace state.
+
+`[raw output: artifact://N]` points to the current capture. `[baseline: artifact://M]` identifies the source for resolved groups only. `details.meta.minimized.filter` is `digest` or `<filter>+digest`; the artifact ID always refers to the current original.
 
 ## Live tool updates and async jobs
 

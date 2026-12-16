@@ -6,6 +6,18 @@
 		"emitDeclarationOnly": false,
 		"allowImportingTsExtensions": true
 	},
-	"include": ["scripts", "packages/natives/scripts/gen-npm-packages.ts"],
+	"include": [
+		"scripts",
+		"packages/ai/scripts/build-agy-transport.ts",
+		"packages/ai/scripts/embed-agy-transport.ts",
+		"packages/coding-agent/scripts/camoufox-assets-plugin.ts",
+		"packages/coding-agent/scripts/compile-binary.ts",
+		"packages/coding-agent/scripts/generate-docs-index.ts",
+		"packages/coding-agent/scripts/json-parse-plugin.ts",
+		"packages/coding-agent/scripts/legacy-pi-virtual-module.ts",
+		"packages/natives/package.json",
+		"packages/natives/scripts/embed-native.ts",
+		"packages/natives/scripts/gen-npm-packages.ts"
+	],
 	"exclude": ["node_modules"]
 }

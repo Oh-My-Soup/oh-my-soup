@@ -18,11 +18,8 @@ import { stripGitRepoLocationEnv } from "@oh-my-soup/pi-utils/env";
 import type { Subprocess } from "bun";
 
 /**
- * Shared lifecycle scaffolding for the ONNX inference subprocess clients
- * (mnemopi embeddings, speech-to-text, tiny-model titles/completions, TTS).
- * Each runs `onnxruntime-node` inside a dedicated Bun child process so the NAPI
- * constructor/finalizer never executes in the main agent address space — those
- * destructors segfault Bun on shutdown (issues #1606 / #1607 / #3031).
+ * Shared lifecycle scaffolding for local inference subprocesses. Isolation
+ * keeps synchronous CPU and device work off the interactive event loop.
  *
  * Only the genuinely identical pieces live here: the worker-handle shape, the
  * spawn-command resolution, the parent-env snapshot, the `Bun.spawn` wiring,
@@ -100,7 +97,7 @@ export interface SpawnedSubprocess<Outbound> {
 
 /**
  * Bound on the tail of worker stderr surfaced with a crash. Sized to comfortably
- * hold a full ONNX Runtime/glibc traceback (a few KiB) without letting a chatty
+ * hold a full native traceback (a few KiB) without letting a chatty
  * native runtime OOM the parent on repeated warnings.
  */
 const STDERR_TAIL_LIMIT_BYTES = 16 * 1024;
@@ -222,13 +219,8 @@ export function workerEnvFromParent(overlay?: Record<string, string>): Record<st
 }
 
 /**
- * `LD_LIBRARY_PATH` overlay that lets a dlopen'd native addon find its C++
- * runtime. The ONNX addons installed on demand under `~/.oms/agent/cache/**`
- * are `process.dlopen`'d and need `libstdc++.so.6` / `libgcc_s.so.1`; because
- * each addon carries its own `DT_RUNPATH`, an RPATH on our executable cannot
- * satisfy them, so the path has to come from the environment. On distros where
- * those libraries are outside the loader's default search path (NixOS) the
- * packaged build exports `OMS_NATIVE_LIBRARY_PATH` (see `nix/package.nix`).
+ * On non-FHS systems the Slang and GPU libraries may need extra search
+ * paths for transitive dependencies the executable's RPATH cannot supply.
  * Appended last so an inherited `LD_LIBRARY_PATH` keeps precedence.
  * Pure for testability; see {@link inferenceWorkerEnv} for the spawn-time glue.
  */
@@ -244,7 +236,7 @@ export function nativeLibraryPathOverlay(
 }
 
 /**
- * Env for an ONNX inference worker: the parent env plus the native library
+ * Env for a local inference worker: the parent env plus the native library
  * path. Only these workers get it — the daemon broker spawns user PTY sessions
  * and eval kernels through {@link workerEnvFromParent}, and rewriting the
  * loader search path of arbitrary user commands risks a `GLIBCXX` mismatch.
@@ -481,10 +473,8 @@ async function drainStderrCapture(capture: StderrCapture, exitLabel: string, tai
 /**
  * Wrap a {@link SpawnedSubprocess} as a {@link WorkerHandle}. The `send`
  * strategy is injected so each client keeps its exact IPC-send behaviour (e.g.
- * `safeSend` vs an inline guarded `proc.send`). `terminate()` SIGKILLs: the
- * point of subprocess isolation is that the parent never runs
- * `onnxruntime-node`'s NAPI finalizer (it crashes Bun on Windows), so the OS
- * reclaims the model memory instead. The intentional-exit flag is flipped
+ * `safeSend` vs an inline guarded `proc.send`). `terminate()` uses SIGKILL
+ * even if the worker is stuck in a driver call. The intentional-exit flag is flipped
  * *before* the kill so `onExit` can tell it apart from a native crash.
  */
 export function createWorkerHandle<Inbound, Outbound>(

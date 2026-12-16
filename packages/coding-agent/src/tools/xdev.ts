@@ -472,10 +472,13 @@ export async function dispatchXdevTool(
 		} catch {
 			tier = undefined;
 		}
-		// PR creation renders only its operation and repository. Keep the body
-		// in the validated execution input, not a second copy in result details.
-		const renderArgs =
-			name === "github" && validated.op === "pr_create" ? { op: validated.op, repo: validated.repo } : validated;
+		// Don't duplicate large request bodies or numeric buffers in result details.
+		let renderArgs = validated;
+		if (name === "github" && validated.op === "pr_create") {
+			renderArgs = { op: validated.op, repo: validated.repo };
+		} else if (name === "gpu" || name === "gpu_kernel") {
+			renderArgs = { op: name === "gpu" ? validated.op : "kernel", device: validated.device };
+		}
 		xdev = { ...xdev, args: renderArgs, tier };
 		if ("mcpReadOnlyHint" in canonical && canonical.mcpReadOnlyHint === true) xdev.readOnlyHint = true;
 		const innerOnUpdate: AgentToolUpdateCallback | undefined = onUpdate

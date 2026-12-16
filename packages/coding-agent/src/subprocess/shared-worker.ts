@@ -40,7 +40,7 @@ export interface SpawnedWorker {
 
 /** How to start one shared worker. */
 export interface SharedWorkerLaunch {
-	/** Names the worker in errors, e.g. `tiny onnx worker for lfm2.5-230m`. */
+	/** Names the worker in errors, e.g. `tiny native worker for lfm2.5-230m`. */
 	label: string;
 	/** Launch identity echoed in `pong`; a live worker answering with another tag is told to shut down and replaced. */
 	tag: string;
@@ -76,7 +76,7 @@ class LineChannel {
 /**
  * Wrap a live worker connection. An unexpected close surfaces as an error
  * whose message starts with {@link WORKER_CONNECTION_CLOSED}, followed by the
- * tail of the worker's log so a native crash (`onnxruntime` load failure,
+ * tail of the worker's log so a startup error (driver failure,
  * missing model file) reaches the caller instead of a bare "closed".
  */
 function createSocketWorkerHandle<Req, Res>(channel: LineChannel, logPath: string): RefCountedWorkerHandle<Req, Res> {

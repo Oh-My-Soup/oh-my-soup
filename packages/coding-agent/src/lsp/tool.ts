@@ -20,6 +20,7 @@ import { clampTimeout, resolveLspTimeouts, TOOL_TIMEOUTS } from "../tools/tool-t
 import {
 	applyWorkspaceEditWithLsp,
 	clearInitializationFailure,
+	currentDiagnosticDocument,
 	ensureWorkspaceFolders,
 	getActiveClients,
 	getOrCreateClient,
@@ -39,6 +40,7 @@ import {
 } from "./client";
 import { getLinterClient } from "./clients";
 import { configCache, getConfig, getServersForFile } from "./config";
+import { beginDiagnosticCheck } from "./diagnostic-evidence";
 import {
 	BATCH_DIAGNOSTICS_WAIT_TIMEOUT_MS,
 	formatLocationWithContext,
@@ -77,6 +79,7 @@ import {
 	type CodeActionContext,
 	type Command,
 	type Diagnostic,
+	type DiagnosticCoverage,
 	type DocumentSymbol,
 	type Hover,
 	type Location,
@@ -307,7 +310,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		if (action === "diagnostics") {
 			if (file === "*") {
 				// `*` => run workspace diagnostics across all configured servers
-				const result = await runWorkspaceDiagnostics(this.session.cwd, signal).catch(err => {
+				const result = await runWorkspaceDiagnostics(this.session.cwd, signal, this.session).catch(err => {
 					rethrowAbort(err);
 					throw err;
 				});
@@ -355,6 +358,9 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			const allServerNames = new Set<string>();
 			let totalServerAttempts = 0;
 			let totalServerFailures = 0;
+			// Keep each file's verdict separate, but don't settle a partial or interrupted glob.
+			const coverage: DiagnosticCoverage = { incomplete: truncatedGlobTargets };
+			const outcomes: Array<{ finish: (passed: boolean) => Promise<void>; passed: boolean }> = [];
 			if (truncatedGlobTargets) {
 				results.push(
 					`${theme.status.warning} Pattern matched more than ${MAX_GLOB_DIAGNOSTIC_TARGETS} files; showing first ${MAX_GLOB_DIAGNOSTIC_TARGETS}. Narrow the glob or use workspace diagnostics.`,
@@ -366,10 +372,14 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				const resolved = resolveToCwd(target, this.session.cwd);
 				const servers = getServersForFile(config, resolved);
 				if (servers.length === 0) {
+					coverage.incomplete = true;
 					results.push(`${theme.status.error} ${target}: No language server found`);
 					continue;
 				}
 
+				const finish = coverage.incomplete
+					? undefined
+					: await beginDiagnosticCheck(this.session, "lsp", { paths: [resolved] }, signal);
 				const uri = fileToUri(resolved);
 				const relPath = formatPathRelativeToCwd(resolved, this.session.cwd);
 				const allDiagnostics: Diagnostic[] = [];
@@ -386,7 +396,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						throwIfAborted(signal);
 						if (serverConfig.createClient) {
 							const linterClient = getLinterClient(serverName, serverConfig, this.session.cwd);
-							const diagnostics = await linterClient.lint(resolved, signal);
+							const diagnostics = await linterClient.lint(resolved, signal, coverage);
 							allDiagnostics.push(...diagnostics);
 							succeededServers++;
 							continue;
@@ -441,6 +451,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 										signal,
 										minVersion,
 										expectedDocumentVersion,
+										coverage,
 										// Decided per pull, not above: a server can register pulls after this call began.
 										afterProjectLoad: isProjectAwareLspServer(serverConfig),
 									});
@@ -448,6 +459,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							unreportedServers.push(serverName);
 							continue;
 						}
+						if (!currentDiagnosticDocument(client, uri, expectedDocumentVersion)) coverage.incomplete = true;
 						allDiagnostics.push(...diagnostics);
 						succeededServers++;
 					} catch (err) {
@@ -461,6 +473,11 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							error: err instanceof Error ? err.message : String(err),
 						});
 					}
+				}
+
+				if (succeededServers !== servers.length) coverage.incomplete = true;
+				if (finish && !coverage.incomplete) {
+					outcomes.push({ finish, passed: !allDiagnostics.some(d => (d.severity ?? 1) === 1) });
 				}
 
 				// Deduplicate diagnostics
@@ -500,18 +517,11 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				}
 				lines.push(...notes);
 
-				if (!detailed) {
-					return {
-						content: [{ type: "text", text: lines.join("\n") }],
-						// Unverified is not failed: success unless every server errored.
-						details: {
-							action,
-							serverName: Array.from(allServerNames).join(", "),
-							success: succeededServers > 0 || unreportedServers.length > 0,
-						},
-					};
-				}
 				results.push(...lines);
+			}
+
+			if (!coverage.incomplete && !signal.aborted) {
+				await Promise.all(outcomes.map(outcome => outcome.finish(outcome.passed)));
 			}
 
 			const allServersFailed = totalServerAttempts > 0 && totalServerFailures === totalServerAttempts;

@@ -44,6 +44,8 @@ const TEST_TIMEOUT_MS = 120_000;
 const SCRIPT_ID = Bun.randomUUIDv7("hex");
 const HANG_TASK = `oms-test-scripted-hang-${SCRIPT_ID}`;
 const BG_JOB_TASK = `oms-test-scripted-bg-job-${SCRIPT_ID}`;
+const WRITE_TASK = `oms-test-scripted-write-${SCRIPT_ID}`;
+const WRITE_SOURCE = "export const routed = 42;\n";
 /** In the routed agent's system prompt only, so a request without it is never the run's own turn. */
 const AGENT_MARKER = `oms-test-agent-${SCRIPT_ID}`;
 
@@ -170,6 +172,8 @@ class FakeModelServer {
 			reply = { text: `tool said: ${messageText(last.content)}` };
 		} else if (runTurn && userText.includes(BG_JOB_TASK)) {
 			reply = { tool: "bash", args: { command: "echo bg-done", async: true } };
+		} else if (runTurn && userText.includes(WRITE_TASK)) {
+			reply = { tool: "write", args: { path: "routed.ts", content: WRITE_SOURCE } };
 		} else if (runTurn && userText.includes(HANG_TASK)) {
 			const held = Promise.withResolvers<void>();
 			this.#hangs.push(held.resolve);
@@ -353,6 +357,28 @@ async function rootSession(): Promise<AgentSession> {
 }
 
 describe("subagent runs routed into pooled workers", () => {
+	it(
+		"reports worker changes as digest pairs before returning the run, without exposing the channel in its result",
+		async () => {
+			const reports: string[][] = [];
+			const result = await runSubprocess(
+				runOptions("RoutedWrite", WRITE_TASK, {
+					toolNames: ["write"],
+					onDelegatedChange: (...args) => {
+						reports.push(args);
+					},
+				}),
+			);
+			expect(result.exitCode).toBe(0);
+			const file = path.join(cwd, "routed.ts");
+			const written = await Bun.file(file).text();
+			const digest = Bun.SHA256.hash(written.replaceAll("\r\n", "\n"), "hex");
+			expect(reports).toEqual([[file, Bun.SHA256.hash("", "hex"), digest, "RoutedWrite"]]);
+			expect(result.output).not.toContain(digest);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
 	it(
 		"warms a worker with a throwaway session sealed off from main, then runs subagents there",
 		async () => {

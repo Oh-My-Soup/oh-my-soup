@@ -3,7 +3,7 @@ import { type IpcConnection, IpcServer } from "@oh-my-soup/pi-natives";
 import { isRecord, logger, ptree } from "@oh-my-soup/pi-utils";
 import { encodeMessageFrame, MessageFramer } from "../../jsonrpc/message-framing";
 import { registerDaemonProjectPresence } from "../../launch/presence";
-import { endServiceThread, serveInThread } from "../../subprocess/service-thread";
+import { endServiceThread, isDirectServiceThread, serveInThread } from "../../subprocess/service-thread";
 import type { LspJsonRpcId, LspJsonRpcNotification, LspJsonRpcRequest, LspJsonRpcResponse } from "../types";
 import { uriToFile } from "../utils";
 import { advertisesWatchedFiles, WATCHED_FILES_METHOD, WatchedFilesForwarder } from "../watched-files";
@@ -743,4 +743,4 @@ export function startLspMuxThread(): void {
 	});
 }
 
-if (!Bun.isMainThread && Bun.main === import.meta.path) startLspMuxThread();
+if (isDirectServiceThread(import.meta.path)) startLspMuxThread();

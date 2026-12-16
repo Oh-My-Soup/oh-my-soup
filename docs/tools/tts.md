@@ -47,15 +47,24 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
 
 ## Modes / Variants
 
-- Local: Kokoro-82M on-device inference; always WAV/PCM16. Model weights may need downloading before local inference can run.
+- Local: `local/kokoro` runs Kokoro-82M in an OMS worker and produces 24 kHz mono PCM16 WAV.
 - xAI: Grok Voice cloud synthesis; MP3 or WAV.
 - OpenAI-compatible speech: selected cloud model and endpoint; MP3 or WAV.
-- Legacy `providers.tts` values (`local`, `xai`, `deepinfra`) migrate to speech-role selectors on settings load. `providers.tts` and `tts.localModel` are removed; local model selection now comes from the speech role.
+
+## Local setup
+
+Set `modelRoles.speech: local/kokoro` and `retry.fallbackChains.speech: []` to keep synthesis local even for MP3 requests. Use `oms setup speech` to prefetch the local speech and dictation assets before going offline.
+
+First use downloads about **333 MB** to `~/.oms/agent/cache/tiny-models/mlx-community/Kokoro-82M-bf16/` by default: `config.json`, the 327 MB F32 `kokoro-v1_0.safetensors` checkpoint and all 12 `voices/<id>.safetensors` files. Switching among these voices needs no further download. OMS also installs `phonemizer@1.2.1` on demand under `~/.oms/agent/cache/tts-runtime/phonemizer-1.2.1/` for text processing.
+
+`providers.tinyModelDevice` (`PI_TINY_DEVICE` per run) defaults to trying Slang/Vulkan for matrix projections, then using CPU if initialization fails. Set `vulkan` to require acceleration or `cpu` to disable it. Despite the checkpoint repository name, Kokoro does not use MLX; `mlx` behaves like `auto` for synthesis. `PI_STT_DEVICE` affects dictation only.
+
+`providers.tinyModelDtype` (`PI_TINY_DTYPE` per run) changes projection precision after loading, not the downloaded checkpoint or WAV format. Kokoro defaults to `q8` projections. See [device and precision](../local-models.md#device-and-precision) for available settings and GPU prerequisites.
 
 ## Side Effects
 
 - Filesystem: writes the destination, or a sibling `.wav` when the chain reaches local for a non-WAV destination.
-- Network: cloud synthesis calls the selected endpoint; local model loading may download/cache weights.
+- Network: cloud synthesis calls the selected endpoint; local setup downloads missing model and voice files and installs the phonemizer.
 - Session state: reads cwd, model registry, session id, speech-role settings, `tts.localVoice`, and `tts.localSpeed`.
 - Cancellation: cloud requests combine the caller signal with a 60-second timeout; local synthesis receives the caller signal.
 - Streaming: single-shot; no `onUpdate` progress.
@@ -65,7 +74,7 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
 - Text limit: `1..15_000` JavaScript string characters for every backend.
 - xAI defaults: voice `eve`, sample rate `24000`, MP3 bit rate `128000`.
 - Built-in xAI voices: `ara`, `eve`, `leo`, `rex`, `sal`; custom voice ids are accepted.
-- Default local model: `local/kokoro` (`onnx-community/Kokoro-82M-v1.0-ONNX`, q8).
+- Local rate: `tts.localSpeed` defaults to `1`, clamped to `0.5`–`2.5`. Assistant vocalization uses separate `speech.voice` and `speech.speed` settings.
 - Default local voice: `af_heart`; the settings catalog also includes `af_bella`, `af_nicole`, `af_aoede`, `af_kore`, `af_sarah`, `am_michael`, `am_fenrir`, `am_puck`, `bf_emma`, `bm_george`, and `bm_fable`.
 
 ## Errors

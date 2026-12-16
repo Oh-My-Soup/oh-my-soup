@@ -33,6 +33,7 @@ pub mod crash_handler;
 pub mod desktop;
 pub mod devicecheck;
 pub mod diff;
+pub mod digest;
 /// Directory change watching via `ReadDirectoryChangesW` (Windows).
 pub mod dir_watch;
 pub mod edit;

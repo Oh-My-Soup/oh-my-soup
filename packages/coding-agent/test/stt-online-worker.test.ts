@@ -1,15 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
-import * as fs from "node:fs/promises";
-import { MemoizedRuntime } from "../src/subprocess/worker-runtime";
+import * as path from "node:path";
+import * as checkpoint from "../src/inference/checkpoint";
 import type { SttTransport, SttWorkerInbound, SttWorkerOutbound } from "../src/stt/asr-protocol";
 import { startSttWorker } from "../src/stt/asr-worker";
 import * as registry from "../src/stt/models";
-import * as runtime from "../src/stt/sherpa-runtime";
+import type * as runtime from "../src/stt/recognizer-types";
+import * as transducer from "../src/stt/vulkan/recognizer";
+import * as whisper from "../src/stt/whisper";
 
 // A stateful native-API double: each positive sample introduces a token, -1
 // ends an utterance, and token 3 needs inputFinished before it becomes ready.
 // No recognition result is supplied directly to the worker under test.
-class OnlineStream implements runtime.SherpaOnlineStream {
+class OnlineStream implements runtime.OnlineStream {
 	pending: number[] = [];
 	words: string[] = [];
 	endpoint = false;
@@ -28,7 +30,7 @@ class OnlineStream implements runtime.SherpaOnlineStream {
 }
 
 const vocabulary = ["", "hello", "world", "tail"];
-class OnlineRecognizer implements runtime.SherpaOnlineRecognizer {
+class OnlineRecognizer implements runtime.OnlineRecognizer {
 	static instances: OnlineRecognizer[] = [];
 	streams: OnlineStream[] = [];
 	resetCalls = 0;
@@ -82,17 +84,25 @@ const offlineRecognizer = {
 		text: Array.from(stream.samples, sample => vocabulary[sample] ?? "").join(" "),
 	}),
 };
-const nativeRuntime: runtime.SherpaRuntime = {
-	OnlineRecognizer,
-	OfflineRecognizer: { createAsync: async () => offlineRecognizer },
-};
 const onlineSpec = registry.getSttModelSpec("nemotron-streaming-en-0.6b")!;
 const offlineSpec = registry.getSttModelSpec("parakeet-tdt-0.6b-v3")!;
+const whisperSpec = registry.getSttModelSpec("whisper-base")!;
 let nextKey = 0;
 let key: registry.SttModelKey;
 let offlineKey: registry.SttModelKey;
+let whisperKey: registry.SttModelKey;
 let previousSttDevice: string | undefined;
-const presentFile = await fs.stat(import.meta.path);
+
+function delayCheckpoint() {
+	const entered = Promise.withResolvers<void>();
+	const loaded = Promise.withResolvers<void>();
+	spyOn(checkpoint, "modelFile").mockImplementationOnce(async (repo, file) => {
+		entered.resolve();
+		await loaded.promise;
+		return path.join(repo, file);
+	});
+	return { entered: entered.promise, release: loaded.resolve };
+}
 
 function harness() {
 	const events: SttWorkerOutbound[] = [];
@@ -146,14 +156,19 @@ beforeEach(() => {
 	// production-only cache reset or dependency-injection API.
 	key = `online-worker-test-${++nextKey}` as registry.SttModelKey;
 	offlineKey = `offline-worker-test-${nextKey}` as registry.SttModelKey;
-	// Do not leave a fake native runtime cached for other test files.
-	spyOn(MemoizedRuntime.prototype, "load").mockImplementation(build => build());
-	spyOn(registry, "getSttModelSpec").mockImplementation(requested =>
-		requested === key ? onlineSpec : requested === offlineKey ? offlineSpec : undefined,
+	whisperKey = `whisper-worker-test-${nextKey}` as registry.SttModelKey;
+	spyOn(registry, "getSttModelSpec").mockImplementation(requested => {
+		if (requested === key) return onlineSpec;
+		if (requested === offlineKey) return offlineSpec;
+		if (requested === whisperKey) return whisperSpec;
+		return undefined;
+	});
+	spyOn(checkpoint, "modelFile").mockImplementation(async (repo, file) => path.join(repo, file));
+	spyOn(transducer, "openSpeechRecognizer").mockImplementation(async (_files, online, device) =>
+		online
+			? { mode: "online" as const, recognizer: new OnlineRecognizer(), device: device! }
+			: { mode: "offline" as const, recognizer: offlineRecognizer, device: device! },
 	);
-	spyOn(runtime, "loadSherpaRuntime").mockResolvedValue(nativeRuntime);
-	spyOn(fs, "mkdir").mockResolvedValue(undefined);
-	spyOn(fs, "stat").mockResolvedValue(presentFile);
 	OnlineRecognizer.instances.length = 0;
 });
 
@@ -209,20 +224,15 @@ describe("native online STT worker", () => {
 	});
 
 	it("buffers startup audio and Stop while model files are loading", async () => {
-		const entered = Promise.withResolvers<void>();
-		const loaded = Promise.withResolvers<undefined>();
-		spyOn(fs, "mkdir").mockImplementationOnce(() => {
-			entered.resolve();
-			return loaded.promise;
-		});
+		const { entered, release } = delayCheckpoint();
 		const h = harness();
 		h.send({ type: "stream_start", id: "loading", modelKey: key });
-		await entered.promise;
+		await entered;
 		h.send({ type: "stream_audio", id: "loading", audio: Float32Array.of(1) });
 		h.send({ type: "stream_audio", id: "loading", audio: Float32Array.of(2, 3) });
 		h.send({ type: "stream_stop", id: "loading" });
 		expect(transcriptEvents(h.events)).toEqual([]);
-		loaded.resolve(undefined);
+		release();
 		expect(await h.waitFor("stream_done", "loading")).toEqual({
 			type: "stream_done",
 			id: "loading",
@@ -231,19 +241,14 @@ describe("native online STT worker", () => {
 	});
 
 	it("suppresses all callbacks after startup cancellation and keeps the loaded model warm", async () => {
-		const entered = Promise.withResolvers<void>();
-		const loaded = Promise.withResolvers<undefined>();
-		spyOn(fs, "mkdir").mockImplementationOnce(() => {
-			entered.resolve();
-			return loaded.promise;
-		});
+		const { entered, release } = delayCheckpoint();
 		const h = harness();
 		h.send({ type: "stream_start", id: "cancelled", modelKey: key });
-		await entered.promise;
+		await entered;
 		h.send({ type: "stream_audio", id: "cancelled", audio: Float32Array.of(1) });
 		h.send({ type: "stream_cancel", id: "cancelled" });
 		const callbacksAtCancel = h.events.length;
-		loaded.resolve(undefined);
+		release();
 		await nextTurn();
 		expect(h.events).toHaveLength(callbacksAtCancel);
 		expect(OnlineRecognizer.instances[0]!.streams).toHaveLength(0);
@@ -269,14 +274,14 @@ describe("native online STT worker", () => {
 	});
 
 	it("reports startup failure without waiting for audio and suppresses cancelled failure", async () => {
-		spyOn(fs, "mkdir").mockRejectedValueOnce(new Error("model cache unavailable"));
+		spyOn(checkpoint, "modelFile").mockRejectedValueOnce(new Error("model cache unavailable"));
 		const h = harness();
 		h.send({ type: "stream_start", id: "failed", modelKey: key });
 		expect(await h.waitFor("error", "failed")).toMatchObject({
 			error: expect.stringContaining("model cache unavailable"),
 		});
-		const failedLoad = Promise.withResolvers<undefined>();
-		spyOn(fs, "mkdir").mockImplementationOnce(() => failedLoad.promise);
+		const failedLoad = Promise.withResolvers<string>();
+		spyOn(checkpoint, "modelFile").mockImplementationOnce(() => failedLoad.promise);
 		h.send({ type: "stream_start", id: "failed-cancel", modelKey: key });
 		await nextTurn();
 		h.send({ type: "stream_cancel", id: "failed-cancel" });
@@ -284,6 +289,25 @@ describe("native online STT worker", () => {
 		failedLoad.reject(new Error("cancelled cache failure"));
 		await nextTurn();
 		expect(h.events).toHaveLength(count);
+	});
+
+	it("shares a failed native checkpoint load and announces readiness only for the successful retry", async () => {
+		const open = spyOn(transducer, "openSpeechRecognizer").mockRejectedValueOnce(new Error("invalid checkpoint"));
+		const h = harness();
+		h.send({ type: "download", id: "first", modelKey: key });
+		h.send({ type: "download", id: "waiting", modelKey: key });
+		for (const id of ["first", "waiting"]) {
+			expect(await h.waitFor("error", id)).toMatchObject({ error: expect.stringContaining("invalid checkpoint") });
+		}
+		expect(open).toHaveBeenCalledTimes(1);
+		expect(h.events.some(event => event.type === "downloaded")).toBe(false);
+
+		h.send({ type: "transcribe", id: "retry", modelKey: key, audio: Float32Array.of(1) });
+		expect(await h.waitFor("transcription", "retry")).toMatchObject({ text: "hello" });
+		expect(open).toHaveBeenCalledTimes(2);
+		expect(h.events.filter(event => event.type === "progress" && event.event.status === "ready")).toMatchObject([
+			{ id: "retry", event: { modelKey: key } },
+		]);
 	});
 
 	it("propagates native decode errors through the existing error protocol", async () => {
@@ -301,6 +325,35 @@ describe("native online STT worker", () => {
 		expect(h.events.some(event => event.type === "stream_done")).toBe(false);
 	});
 
+	it("loads the native Whisper checkpoint once, forwards progress and passes the source language", async () => {
+		const transcribe = mock(async (audio: Float32Array, language?: string) => `${language}: ${audio.length}`);
+		const open = spyOn(whisper, "openWhisper").mockImplementation(async (_repo, device, _dtype, progress) => {
+			progress?.({ status: "progress", file: "model.safetensors", loaded: 5, total: 10 });
+			return { device, transcribe, close: mock() };
+		});
+		const h = harness();
+		h.send({ type: "download", id: "warm-whisper", modelKey: whisperKey });
+		await h.waitFor("downloaded", "warm-whisper");
+		expect(open).toHaveBeenCalledWith("openai/whisper-base", "cpu", expect.any(String), expect.any(Function));
+		expect(h.events.filter(event => event.type === "progress")).toMatchObject([
+			{
+				id: "warm-whisper",
+				event: { modelKey: whisperKey, status: "progress", file: "model.safetensors", loaded: 5, total: 10 },
+			},
+			{ id: "warm-whisper", event: { modelKey: whisperKey, status: "ready" } },
+		]);
+		const audio = Float32Array.of(1, 2);
+		const beforeTranscription = h.events.length;
+		h.send({ type: "transcribe", id: "whisper", modelKey: whisperKey, audio, language: "fr" });
+		expect(await h.waitFor("transcription", "whisper")).toMatchObject({ text: "fr: 2" });
+		expect(h.events.slice(beforeTranscription).filter(event => event.type === "progress")).toMatchObject([
+			{ id: "whisper", event: { modelKey: whisperKey, status: "ready" } },
+		]);
+		expect(transcribe).toHaveBeenCalledWith(audio, "fr");
+		expect(open).toHaveBeenCalledTimes(1);
+		expect(transducer.openSpeechRecognizer).not.toHaveBeenCalled();
+	});
+
 	it("supports online batch transcription and leaves offline decodeAsync intact", async () => {
 		const offlineDecode = spyOn(offlineRecognizer, "decodeAsync");
 		const h = harness();
@@ -311,6 +364,16 @@ describe("native online STT worker", () => {
 			text: "hello world tail",
 		});
 		expect(OnlineRecognizer.instances[0]!.streams[0]!.finishCalls).toBe(1);
+		expect(transducer.openSpeechRecognizer).toHaveBeenCalledWith(
+			{
+				encoder: path.join(onlineSpec.repo, "encoder.int8.onnx"),
+				decoder: path.join(onlineSpec.repo, "decoder.int8.onnx"),
+				joiner: path.join(onlineSpec.repo, "joiner.int8.onnx"),
+				tokens: path.join(onlineSpec.repo, "tokens.txt"),
+			},
+			true,
+			"cpu",
+		);
 		expect(offlineDecode).not.toHaveBeenCalled();
 		h.send({ type: "transcribe", id: "batch-offline", modelKey: offlineKey, audio: Float32Array.of(1, 2) });
 		expect(await h.waitFor("transcription", "batch-offline")).toEqual({

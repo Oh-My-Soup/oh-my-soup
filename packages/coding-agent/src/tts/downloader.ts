@@ -1,8 +1,7 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getTinyModelsCacheDir } from "@oh-my-soup/pi-utils";
-import { getTtsLocalModelSpec } from "./models";
-import { isTtsRuntimeCached } from "./runtime";
+import { getTtsLocalModelSpec, KOKORO_WEIGHTS, kokoroVoiceFile } from "./models";
+import { phonemizerEntry } from "./runtime";
 import { ttsClient } from "./tts-client";
 
 export interface TtsDownloadProgress {
@@ -11,31 +10,19 @@ export interface TtsDownloadProgress {
 	percent?: number;
 }
 
-/**
- * Whether the selected local TTS model and the side Kokoro runtime are already
- * present. transformers.js stores `main`-revision files at
- * `<cacheDir>/<repo>/...`, so any `.onnx` weight under the repo dir means the
- * model weights can load without a network fetch; the Kokoro package runtime is
- * version-keyed separately and must also exist before setup can report ready.
- */
+/** Setup is complete only when every selectable voice works offline. */
 export async function isTtsModelCached(modelKey: string): Promise<boolean> {
 	const spec = getTtsLocalModelSpec(modelKey);
-	if (!spec) return false;
-	const repoDir = path.join(getTinyModelsCacheDir(), ...spec.repo.split("/"));
-	try {
-		const entries = await fs.readdir(repoDir, { recursive: true });
-		const hasWeights = entries.some(entry => typeof entry === "string" && entry.endsWith(".onnx"));
-		return hasWeights && (await isTtsRuntimeCached());
-	} catch {
-		return false;
-	}
+	if (!spec || !phonemizerEntry()) return false;
+	const dir = path.join(getTinyModelsCacheDir(), spec.repo);
+	const files = ["config.json", KOKORO_WEIGHTS, ...spec.voices.map(voice => kokoroVoiceFile(voice.id))];
+	const cached = await Promise.all(files.map(file => Bun.file(path.join(dir, file)).exists()));
+	return cached.every(Boolean);
 }
 
 /**
- * Ensure the selected local TTS model is downloaded into the transformers.js
- * cache (and warm in the worker), streaming integer-percent Hub progress. The
- * worker resolves the request once every model file is cached. Returns `false`
- * if the worker is unavailable or the download failed.
+ * Cache all speech assets and warm the worker, reporting progress for each file.
+ * A `done` event completes just one download; only `ready` completes the model.
  */
 export async function downloadTtsModel(
 	modelKey: string,
@@ -48,17 +35,19 @@ export async function downloadTtsModel(
 	return ttsClient.downloadModel(spec.key, {
 		signal,
 		onProgress: event => {
-			if (event.status === "ready" || event.status === "done") {
+			if (event.status === "ready") {
 				onProgress?.({ stage: `${spec.label} ready`, percent: 100 });
 				return;
 			}
+			if (event.status === "done") return;
 			const percent =
 				typeof event.total === "number" && event.total > 0 && typeof event.loaded === "number"
 					? Math.round((event.loaded / event.total) * 100)
 					: typeof event.progress === "number"
 						? Math.round(event.progress)
 						: undefined;
-			onProgress?.({ stage: `Downloading ${spec.label}`, percent });
+			const stage = event.file ? `Downloading ${spec.label}: ${event.file}` : `Installing ${event.name}`;
+			onProgress?.({ stage, percent });
 		},
 	});
 }

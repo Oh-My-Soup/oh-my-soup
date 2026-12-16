@@ -5,6 +5,8 @@ import { isRecord, logger, untilAborted, toError } from "@oh-my-soup/pi-utils";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
 import { throwIfAborted } from "../tools/tool-errors";
 import {
+	currentDiagnosticDocument,
+	documentSignature,
 	getOrCreateClient,
 	LspRequestTimeoutError,
 	LspResponseError,
@@ -19,6 +21,7 @@ import { resolveFormatOptions } from "./format-options";
 import { isProjectAwareLspServer } from "./servers";
 import type {
 	Diagnostic,
+	DiagnosticCoverage,
 	Location,
 	LocationLink,
 	LspClient,
@@ -216,6 +219,7 @@ interface WaitForDiagnosticsOptions {
 	signal?: AbortSignal;
 	minVersion?: number;
 	expectedDocumentVersion?: number;
+	coverage?: DiagnosticCoverage;
 	/**
 	 * Quiescence window (ms). typescript-language-server never echoes the document
 	 * version (issue #983) and emits diagnostics from several sources at different
@@ -349,6 +353,13 @@ export async function waitForDiagnostics(
 	let pulled: Diagnostic[] | undefined;
 	let pullFailure: unknown;
 	let settledRef: PublishedDiagnostics | undefined;
+	const reportPublish = (report: PublishedDiagnostics) => {
+		if (options.coverage && report.version !== null && report.version !== expectedDocumentVersion) {
+			// A settled mismatched publish may be worth displaying, but is not about this edit.
+			options.coverage.incomplete = true;
+		}
+		return report.diagnostics;
+	};
 	let settledAt = 0;
 	while (Date.now() < deadline) {
 		throwIfAborted(signal);
@@ -384,7 +395,7 @@ export async function waitForDiagnostics(
 				now - settledAt >= settleMs &&
 				!isProvisionalColdPublish(client, uri, published, expectedDocumentVersion, now)
 			) {
-				return published.diagnostics;
+				return reportPublish(published);
 			}
 		}
 
@@ -430,7 +441,7 @@ export async function waitForDiagnostics(
 			now - settledAt >= settleMs &&
 			!isProvisionalColdPublish(client, uri, published, expectedDocumentVersion, now)
 		) {
-			return published.diagnostics;
+			return reportPublish(published);
 		}
 	}
 	if (pullResultPromise) {
@@ -440,6 +451,8 @@ export async function waitForDiagnostics(
 	}
 	throwIfAborted(signal);
 	if (pulled === undefined) {
+		// The display fallback can merge cached diagnostics after a failed or timed-out pull.
+		if (options.coverage) options.coverage.incomplete = true;
 		// The push fallback stands in for the pull only when a publish arrived after the
 		// caller's `minVersion`; an older push never vouches for the current document.
 		if (versionOk && supportsDocumentDiagnostics(client)) {
@@ -484,6 +497,14 @@ export async function waitForDiagnostics(
 	const canMergePush =
 		publishedRecord !== undefined &&
 		(publishedRecord.version === null || docVersion === undefined || publishedRecord.version >= docVersion);
+	if (
+		options.coverage &&
+		canMergePush &&
+		publishedRecord.version !== expectedDocumentVersion &&
+		publishedRecord.diagnostics.length > 0
+	) {
+		options.coverage.incomplete = true;
+	}
 	const combined = canMergePush ? mergeDiagnosticLists(pulled, publishedRecord.diagnostics) : pulled;
 	client.diagnostics.set(uri, {
 		diagnostics: combined,
@@ -549,6 +570,8 @@ interface GetDiagnosticsForFileOptions {
 	signal?: AbortSignal;
 	minVersions?: ServerVersionMap;
 	expectedDocumentVersions?: ServerVersionMap;
+	/** Observe a complete outcome before deduplication, truncation or formatter decoration. */
+	evidence?: { content: string; report(errored: boolean): void };
 	/** Per-server wait budget (ms). Defaults to {@link SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS}. */
 	timeoutMs?: number;
 	/**
@@ -626,6 +649,8 @@ export async function getDiagnosticsForFile(
 	const relPath = formatPathRelativeToCwd(absolutePath, cwd);
 	const allDiagnostics: Diagnostic[] = [];
 	const serverNames: string[] = [];
+	const coverage: DiagnosticCoverage | undefined = options.evidence ? {} : undefined;
+	let expectedHash: number | bigint | undefined;
 
 	// Wait for diagnostics from all servers in parallel. Each server's whole
 	// pipeline is wrapped in a hard wall-clock bound: the caller's signal is
@@ -644,7 +669,7 @@ export async function getDiagnosticsForFile(
 				// Use custom linter client if configured
 				if (serverConfig.createClient) {
 					const linterClient = getLinterClient(serverName, serverConfig, cwd);
-					const diagnostics = await linterClient.lint(absolutePath, boundSignal);
+					const diagnostics = await linterClient.lint(absolutePath, boundSignal, coverage);
 					return { serverName, serverConfig, diagnostics };
 				}
 
@@ -659,8 +684,19 @@ export async function getDiagnosticsForFile(
 					signal: boundSignal,
 					minVersion,
 					expectedDocumentVersion,
+					coverage,
 					afterProjectLoad: isProjectAwareLspServer(serverConfig),
 				});
+				if (coverage && options.evidence) {
+					const open = currentDiagnosticDocument(client, uri, expectedDocumentVersion);
+					if (
+						minVersion === undefined ||
+						!open ||
+						open.syncedHash !== (expectedHash ??= documentSignature(options.evidence.content))
+					) {
+						coverage.incomplete = true;
+					}
+				}
 				return { serverName, serverConfig, diagnostics };
 			});
 		}),
@@ -688,6 +724,13 @@ export async function getDiagnosticsForFile(
 
 	if (serverNames.length === 0 && unreported.length === 0) {
 		return undefined;
+	}
+	if (options.evidence && !coverage?.incomplete && !signal?.aborted && serverNames.length === servers.length) {
+		try {
+			options.evidence.report(allDiagnostics.some(d => (d.severity ?? 1) === 1));
+		} catch {
+			// A diagnostic consumer must not change the result of a write.
+		}
 	}
 	const server = [...serverNames, ...unreported].join(", ");
 	const unreportedField = unreported.length > 0 ? unreported : undefined;

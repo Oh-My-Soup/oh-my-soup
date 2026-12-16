@@ -2,7 +2,7 @@
  * SwiftLint CLI-based linter client.
  * Parses SwiftLint's JSON reporter output into LSP Diagnostic format.
  */
-import type { Diagnostic, DiagnosticSeverity, LinterClient, ServerConfig } from "../../lsp/types";
+import type { Diagnostic, DiagnosticCoverage, DiagnosticSeverity, LinterClient, ServerConfig } from "../../lsp/types";
 
 /** Shape of a single violation from `swiftlint lint --reporter json`. */
 interface SwiftLintViolation {
@@ -31,7 +31,7 @@ async function runSwiftLint(
 	cwd: string,
 	resolvedCommand?: string,
 	signal?: AbortSignal,
-): Promise<{ stdout: string; stderr: string; success: boolean }> {
+): Promise<{ stdout: string; stderr: string; success: boolean; exitCode?: number }> {
 	const command = resolvedCommand ?? "swiftlint";
 
 	try {
@@ -44,11 +44,11 @@ async function runSwiftLint(
 		});
 
 		const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-		await proc.exited;
+		const exitCode = await proc.exited;
 		signal?.throwIfAborted();
 
 		// swiftlint exits non-zero when violations found — that's not a failure
-		return { stdout, stderr, success: stdout.length > 0 };
+		return { stdout, stderr, success: stdout.length > 0, exitCode };
 	} catch (err) {
 		if (signal?.aborted) throw err;
 		return { stdout: "", stderr: String(err), success: false };
@@ -75,7 +75,7 @@ export class SwiftLintClient implements LinterClient {
 		return content;
 	}
 
-	async lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]> {
+	async lint(filePath: string, signal?: AbortSignal, coverage?: DiagnosticCoverage): Promise<Diagnostic[]> {
 		const result = await runSwiftLint(
 			["lint", "--quiet", "--reporter", "json", filePath],
 			this.cwd,
@@ -84,17 +84,21 @@ export class SwiftLintClient implements LinterClient {
 		);
 
 		if (!result.success) {
+			if (coverage) coverage.incomplete = true;
 			return [];
 		}
 
-		return this.#parseJsonOutput(result.stdout);
+		const diagnostics = this.#parseJsonOutput(result.stdout, coverage);
+		if (coverage && result.exitCode !== 0 && !diagnostics.some(d => d.severity === 1)) coverage.incomplete = true;
+		return diagnostics;
 	}
 
-	#parseJsonOutput(jsonOutput: string): Diagnostic[] {
+	#parseJsonOutput(jsonOutput: string, coverage?: DiagnosticCoverage): Diagnostic[] {
 		const diagnostics: Diagnostic[] = [];
 
 		try {
 			const violations: SwiftLintViolation[] = JSON.parse(jsonOutput);
+			if (coverage && !Array.isArray(violations)) coverage.incomplete = true;
 
 			for (const v of violations) {
 				// SwiftLint lines/characters are 1-based; LSP is 0-based
@@ -113,6 +117,7 @@ export class SwiftLintClient implements LinterClient {
 				});
 			}
 		} catch {
+			if (coverage) coverage.incomplete = true;
 			// JSON parse failed, return empty
 		}
 

@@ -17,9 +17,6 @@ const obsoleteHtmlExportAssetPattern =
 const camoufoxAssetPattern =
 	/^(?:territoryInfo-[^.]+\.xml|webgl_data-[^.]+\.db|(?:headers-order|browser-helper-file)-[^.]+\.json|(?:input|header|fingerprint)-network-definition-[^.]+\.zip)$/;
 
-// Native/platform dependencies and on-demand model runtimes stay outside the bundle.
-const ALWAYS_EXTERNAL = ["@oh-my-soup/pi-natives", "@huggingface/transformers", "fastembed", "onnxruntime-node"];
-
 /**
  * Embeds `@oh-my-soup/pi-natives/THIRD-PARTY-NOTICES.txt` even though the natives package is external. An external
  * text import would be hoisted to a top-level import of `dist/cli.js`, reading the installed addon's notices on every
@@ -34,14 +31,9 @@ const inlineNativeNoticesPlugin: Bun.BunPlugin = {
 	},
 };
 
-// Heavy, lazily-used third-party leaf deps. Each is a declared `dependency`, so the
-// published package resolves it from node_modules at runtime; bundling only embeds a
-// redundant copy that bloats dist/cli.js. NEVER add a patched dependency here — the
-// bundle is where a root `patchedDependencies` patch is baked in, so an externalized
-// import would load the unpatched npm package in users' installs (currently
-// @ark/schema is patched, so it — and arktype, which pulls @ark/schema — stay
-// bundled).
-const RUNTIME_EXTERNAL = ["puppeteer-core", "@babel/parser"];
+// The platform addon and heavy lazy dependencies resolve from the installed
+// package. Keep patched dependencies bundled so users get the workspace patches.
+const RUNTIME_EXTERNAL = ["@oh-my-soup/pi-natives", "puppeteer-core", "@babel/parser"];
 
 async function runCommand(command: string[]): Promise<void> {
 	const proc = Bun.spawn(command, {
@@ -120,7 +112,7 @@ export async function bundleDist(outDir: string = defaultOutDir): Promise<void> 
 				await createLegacyPiVirtualModulePlugin(),
 				inlineNativeNoticesPlugin,
 			],
-			external: [...ALWAYS_EXTERNAL, ...RUNTIME_EXTERNAL],
+			external: RUNTIME_EXTERNAL,
 			define: {
 				"process.env.PI_BUNDLED": JSON.stringify("true"),
 				"process.env.PI_DOCS_EMBED": JSON.stringify(docsPayload.payload),

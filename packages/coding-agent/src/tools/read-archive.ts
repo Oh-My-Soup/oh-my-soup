@@ -79,7 +79,12 @@ async function openArchiveCached(absolutePath: string): Promise<ArchiveReader> {
 	const checkedAtMs = Date.now();
 	// A vanished or unreadable archive is reported by the opener, as it always has been.
 	const stat = await fs.stat(absolutePath, { bigint: true }).catch(() => null);
-	if (!stat) return openArchive(absolutePath);
+	// Check before a hit too: a clock correction can put a previously settled
+	// stamp back inside the granule where a rewrite can leave it unchanged.
+	if (!stat || !isStatOutsideRacyWindow(stat, checkedAtMs)) {
+		archiveReaderCache.delete(absolutePath);
+		return openArchive(absolutePath);
+	}
 	const cached = archiveReaderCache.get(absolutePath);
 	if (
 		cached &&
@@ -91,7 +96,7 @@ async function openArchiveCached(absolutePath: string): Promise<ArchiveReader> {
 		return cached.reader;
 	}
 	const reader = await openArchive(absolutePath);
-	if (!CACHEABLE_ARCHIVE_FORMATS[reader.format] || !isStatOutsideRacyWindow(stat, checkedAtMs)) {
+	if (!CACHEABLE_ARCHIVE_FORMATS[reader.format]) {
 		archiveReaderCache.delete(absolutePath);
 		return reader;
 	}

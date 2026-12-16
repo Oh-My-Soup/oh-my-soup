@@ -51,6 +51,9 @@ The first-turn recall is part of the transcript's history and is stored in the s
 | `mnemopi.scoping`             | `per-project`      | Memory visibility mode: `global` = one shared bank, `per-project` = isolated project memory, `per-project-tagged` = project-local writes plus global recall visibility.                                                                                                                                       |
 | `mnemopi.autoRecall`          | `true`             | Recall memory on the first turn of a session.                                                                                                                                                                                                                                                                 |
 | `mnemopi.autoRetain`          | `true`             | Retain completed turns automatically.                                                                                                                                                                                                                                                                         |
+| `mnemopi.contradictionMode` | `active` | `active` applies evidence to recall, `shadow` counts proposed changes without filtering, `off` skips belief tracking and uses ordinary recall. |
+| `mnemopi.escalateContradictions` | `true` | Allow one higher-reasoning review for an uncertain conflict in managed `smol` mode. Disable to avoid the additional review call. |
+| `mnemopi.rewardMode` | `shadow` | Learn from tests, builds, typechecks and diagnostics matched to recent changes. `off` skips learning; `auto` permits controlled recall trials. |
 | `mnemopi.polyphonicRecall`    | `false`            | Fuse the standard ranking by reciprocal rank with vector, graph, fact and temporal voices, so memories linked in the episodic graph (by `mnemopi.proactiveLinking` or consolidation) or through consolidated extracted facts surface without a keyword match. `MNEMOPI_POLYPHONIC_RECALL` overrides when set. |
 | `mnemopi.enhancedRecall`      | `false`            | Cache recall results per query for up to 5 minutes. Entries are keyed on every recall option (limit, facts, channel, time, bank), similar queries only reuse entries with identical options, and any write to the bank drops the cache. `MNEMOPI_ENHANCED_RECALL` overrides when set.                         |
 | `mnemopi.proactiveLinking`    | `false`            | Ingest new memories into the episodic graph and link them to related entities/memories as they are stored; `MNEMOPI_PROACTIVE_LINKING` overrides when set.                                                                                                                                                    |
@@ -84,6 +87,51 @@ Under `global` and `per-project-tagged`, the `retain` and `learn` tools also acc
 
 Non-global modes also recall legacy sibling banks whose working-memory rows all carry the current absolute cwd in `metadata.cwd`; mixed-cwd, empty, corrupt, or unreadable banks are excluded. Startup probes at most 64 additional bank directories. New writes still use the current project bank.
 The combined project-plus-global behavior lives in the wrapper. The `@oh-my-soup/pi-mnemopi` package itself still exposes banks and constructor options directly, including `bank` for selecting a bank name. Project-local banks other than the shared bank are stored as sibling bank databases managed by Mnemopi's `BankManager`.
+
+## Contradiction-aware recall
+
+In `/settings` → **Memory** → **Mnemopi Contradiction Mode**, choose `active`, `shadow` or `off`. This setting does not select a memory backend. To keep Mnemopi but disable contradiction handling:
+
+```yaml
+memory:
+   backend: mnemopi
+mnemopi:
+   contradictionMode: "off"
+```
+
+OMS keeps observations separately from the original memories. It recognizes explicit syntax such as `Cache is disabled` and `Correction: Node version is 22` without a model. With an LLM configured, eligible new assertions also get background semantic analysis. This can cost an additional model call beyond normal fact extraction. A transcript contributes user text, not assistant answers. For precise claims, use [structured retain](tools/retain.md#revisable-facts).
+
+The configured embedding encoder ranks up to 48 recent observations in the same scope. Local embeddings use [Slang with CPU fallback](#optional-local-gpu-embeddings) in automatic mode. When vectors are unavailable or disabled, word overlap and recency select candidates. The memory model compares up to six candidates and classifies independent facts, confirmations, contradictions and corrections. Property names are open-ended. Similarity alone never authorizes a change.
+
+When a grounded conflicting pair is uncertain, managed mode can ask the configured `slow` role or use more reasoning on the same model. The reviewer must stay on the same provider and endpoint and address the same pair. Both passes share a 15-second judgment deadline. Missing models, ambiguous reviews and ungrounded answers leave the semantic change unapplied. `llmMode: none` disables these model calls; `contradictionMode: off` also disables the structural belief layer. Shadow runs the analysis, including eligible review calls, without changing recall.
+
+Analysis is best-effort and ordered per bank. The queue holds at most 16 inputs including the running comparison. Inputs over 4,096 characters, overflow and shutdown-only retention skip semantic work; the original memory is still retained. Recall does not wait for pending judgments. `/memory enqueue` drains them alongside normal fact extraction.
+
+Claims compete only within the same bank, project, subject, single-valued property and condition. A temporary exception has its own session scope. Even in a shared bank, project observations are distinct from explicit global observations. Different values for open-ended relationships such as `uses` can coexist. An explicit user correction outranks repeated weaker evidence. A new user assignment can change mutable state such as a version; unresolved alternatives are marked `[Disputed]`. Independent confirmation raises confidence, but rereading the same file revision isn't independent evidence.
+
+Active recall checks the sources behind facts and summaries, including cached results. It can substitute the current claim for an old hit, omit stale evidence, or show surviving claims instead of a mixed source. `memory://` still shows the original record. On resume, a delivered recall block remains history; changes to its memories are reported separately. Turning the feature off does not erase the ledger or stored memories.
+
+`/memory stats` reports observation counts per bank, not counts of distinct values. Maximum surprise combines prior confidence, disagreement and source reliability; it is not a probability that the new value is true. Session counters record stale claims, suppressed results and disputed hits. In `shadow` these describe what active mode would do; ordinary results still reach the model.
+
+## Reward learning
+
+In `/settings` → **Memory** → **Reward Learning**, choose `shadow` (default), `auto` or `off`. This learns how often edits pass checks, not whether a fact is true. It changes no permissions and never picks or skips a check. `/memory stats` breaks down observations by check type, shows how many memory links qualify for trials, and reports signed prediction error, proposed and applied swaps, trial results and rollbacks.
+
+After an `edit`, `write` or `ast_edit`, run the usual local checks. Recognized Bash commands, fresh LSP diagnostics (including deferred reports), and [verify](tools/verify.md) can all contribute. A matching check after an observed failure trains the repair estimate. A failed verification baseline is a reproduction, not a penalty. Shared subagent writes and applied isolated patches train delegation estimates only after an independent check in the owner session, never from the child's answer. Tool and strategy estimates are grouped by language and are informational only.
+
+The learner checks file identity and ignores stale, interrupted, replayed, ambiguous or unrecognizable results. Ordinary commands observe a given revision at most once per check type. An incomplete verification plan can supply individual recognized checks without counting as a passing gate. A test suite covering several edits contributes a single observation, not one win per file.
+
+Filtered Bun runs count only executed cases, not the cases filtered out. When a JS/TS test does not directly import an edit, the learner can also follow a workspace package export or one relative import through an unchanged caller. It checks those files again after execution. These indirect links carry weight 0.5 before the multi-file discount and never qualify for recall trials.
+
+Only an intact, project-scoped lesson from `learn` or `retain` delivered before the change can receive memory credit. A newly introduced distinctive code span is direct evidence, including a verbatim call such as `cache.evictExpiredEntries()` in plain prose. Recalling the same lesson again does not erase its original delivery. Otherwise, an already loaded local encoder can compare the added code with the removed code and the delivered lessons. The winning match must be strong, clearly separated from alternatives, and more similar to the new code than the code it replaces. Learning never downloads a model or sends changes to a remote embedding service. Ambiguous matches, belief-bearing rows, global lessons, transcript replays, clipped previews and delegated edits receive no memory credit.
+
+Pending associations expire after 15 minutes and do not survive session changes. Reward tables keep digests, fixed labels, estimates, weights and counts, not source text, prompts or command output. The most recent 2,048 attempts and 512 estimates are kept per bank and project. Turning learning off ignores previous scores; clearing memory deletes them.
+
+Predictions start at 0.5. Each estimate moves by 20% of the signed prediction error multiplied by evidence weight and attribution confidence. Complete focused verification has weight 1; a single test directly importing one changed file has weight 0.9. Broader tests carry less weight. Typechecks, builds and diagnostics start at 0.4, 0.3 and 0.2 respectively. Multi-file evidence is discounted by the square root of the file count. A semantic memory association multiplies its update by 0.85. Estimates stay within [0, 1] and decay toward 0.5 with a 30-day half-life.
+
+- **Shadow** records proposed swaps without changing recall.
+- **Auto** starts in shadow. Only eligible memory-linked tests with combined confidence of at least 0.75 count toward warmup and trials. After at least 12 such outcomes across four sessions in 30 days, new eligible sessions enter a trial: 25% can swap one adjacent pair of lessons within 0.03 retrieval score; the rest keep the original order. This happens after ordinary filtering and cannot restore an excluded memory.
+- Only the first qualifying pair-linked result per session contributes to the comparison. A lead of at least 10 percentage points with non-overlapping 95% Wilson intervals and at least 20 outcomes per group raises the share to 75%. Each group uses up to 64 recent outcomes. If the reranked group loses on the latest eight per group, the trial expires after 30 days, or active evidence becomes insufficient, learning returns to shadow and needs fresh evidence.
 
 ## Recall previews and full-row reads
 
@@ -199,13 +247,15 @@ new Mnemopi({
 
 ### Optional local GPU embeddings
 
-[Slang](https://shader-slang.org/) runs local embeddings on a GPU using the existing FastEmbed cache and model IDs. Supported BERT-family ONNX graphs need named FP16 or FP32 weights, as in BGE v1.5 and MiniLM. This does not change remote embeddings or the `memory` LLM.
+OMS runs local BERT-family embeddings on a [Slang](https://shader-slang.org/) GPU backend or its native CPU encoder. Both read named FP16 or FP32 weights directly from ONNX files and reuse the existing FastEmbed model IDs and cache layout (`~/.oms/cache/fastembed/`). Missing weights and tokenizer files download on demand. Switching devices does not change the model, remote embeddings or the `memory` LLM.
 
-Install the Slang SDK and put `slangc` on `PATH` or set `SLANG_DIR` to the SDK root. OMS loads the SDK's compiler library directly from TypeScript. It does not run `slangc`, require a C++ bridge or start Python. The shader source ships with OMS, including AOT builds.
+For GPU inference, set `SLANG_DIR` to the Slang SDK root or put `slangc` on `PATH`. The parent OMS process resolves the compiler library under `bin` on Windows or `lib`/`lib64` elsewhere and passes its absolute path to the embedding worker thread. The worker loads the library directly; it does not run `slangc` or need its own SDK search path. The shader source ships with OMS, including AOT builds.
 
-With `MNEMOPI_EMBEDDING_BACKEND` unset or `auto`, Vulkan is the default native backend on Windows and Linux. OMS tries CUDA first if it finds `nvcc` on `PATH` or NVRTC under `CUDA_PATH`, `CUDA_HOME` or `/usr/local/cuda`. An unavailable CUDA device falls back to Vulkan. If Vulkan cannot run the model, OMS tries Direct3D 12 on Windows x64, then WebGPU, then FastEmbed on CPU. GPU execution requires half-precision support. WebGPU uses the host's implementation or installs Dawn on demand. Without the Slang compiler, OMS uses FastEmbed.
+With `MNEMOPI_EMBEDDING_BACKEND` unset or `auto`, OMS goes straight to CPU if it cannot find the compiler library. Otherwise, on Windows and Linux it tries CUDA when it finds `nvcc` on `PATH` or NVRTC under `CUDA_PATH`, `CUDA_HOME` or `/usr/local/cuda`, then Vulkan, then Direct3D 12 (Windows x64). WebGPU is the last GPU option on these systems and the only one on other platforms. GPU execution requires half-precision support. WebGPU uses the host's implementation or installs Dawn on demand. If no GPU backend works, OMS falls back to the native CPU encoder.
 
-Set `MNEMOPI_EMBEDDING_BACKEND=slang` to require a working GPU path, `dx12` to require native Direct3D 12, or `fastembed` to force CPU inference.
+Set `MNEMOPI_EMBEDDING_BACKEND=slang` to require GPU inference or `cpu` to skip GPU setup. Only the OMS host accepts `dx12` to require native Direct3D 12.
+
+The [standalone Mnemopi package](../packages/mnemopi/README.md#configuration) uses the same Slang SDK discovery but runs in-process and supports only Vulkan for GPU inference. In `auto` mode it falls back to CPU if the compiler or device is unavailable or GPU execution fails. Its default model is `BAAI/bge-small-en-v1.5` (384 dimensions); OMS defaults to `BAAI/bge-base-en-v1.5` (768 dimensions).
 
 Direct3D 12 compiles the Slang kernels to DXIL and dispatches them directly, without WebGPU. It requires Shader Model 6.2 with native 16-bit operations. Install the Windows SDK or put a matching `dxcompiler.dll` and `dxil.dll` beside the Slang compiler or `dxc.exe` on `PATH`.
 
@@ -220,7 +270,7 @@ CUDA reuses compiled PTX across launches and models at `~/.oms/cache/fastembed-r
 - Subagents do not own separate Mnemopi retain loops; they alias the parent state when a parent Mnemopi state exists, and otherwise remain inert.
 - At primary backend startup, eligible working-memory rows are promoted across owned banks before the first write can TTL-trim them. Promotion failures are logged without disabling the backend.
 - Backend startup is best-effort. If database/model initialization fails, the session continues with Mnemopi inert and logs a warning; memory tools then report that the backend is not initialized.
-- Sessions in the same OMS process share a local encoder per model, cache directory and backend selection. Separate OMS processes load separate models. Slang runs on a dedicated thread; FastEmbed runs in an isolated child because the native ONNX Runtime finalizer can crash Bun on Windows. Workers are released after 15 minutes idle. A steady-state request that exceeds two minutes fails and the next request starts a fresh worker.
+- Sessions in the same OMS process share a local encoder per model, cache directory and backend selection. Separate OMS processes load separate models. Slang runs on a dedicated thread; the native CPU encoder runs in a child process to keep inference off the agent's event loop. Workers are released after `gpu.idleMinutes` (default 15) without work. A steady-state request that exceeds two minutes fails and the next request starts a fresh worker.
 
 ## Shutdown and durability
 

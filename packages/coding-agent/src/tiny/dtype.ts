@@ -1,6 +1,6 @@
 import { $env } from "@oh-my-soup/pi-utils";
 
-/** ONNX quantization / precision for local tiny models (transformers.js `dtype`). */
+/** Weight precision and quantization for native linear projections. */
 export type TinyModelDtype =
 	| "auto"
 	| "fp32"
@@ -58,7 +58,7 @@ export function resolveTinyModelDtypeOverride(
 	return normalizeTinyModelDtype(value);
 }
 
-/** Sentinel `providers.tinyModelDtype` value meaning "use each model's shipped dtype". */
+/** Sentinel `providers.tinyModelDtype` value meaning "use each model's default dtype". */
 export const TINY_MODEL_DTYPE_DEFAULT = "default";
 
 /** Accepted values for the `providers.tinyModelDtype` setting (validation + UI). */
@@ -81,20 +81,20 @@ export const TINY_MODEL_DTYPE_SETTING_VALUES = [
 
 /** Submenu metadata for the `providers.tinyModelDtype` setting. */
 export const TINY_MODEL_DTYPE_SETTING_OPTIONS = [
-	{ value: "default", label: "Default", description: "Each model's shipped dtype (currently q4)" },
-	{ value: "q4", label: "q4", description: "4-bit weights; smallest and fastest" },
-	{ value: "q4f16", label: "q4f16", description: "4-bit weights with fp16 activations" },
-	{ value: "q8", label: "q8", description: "8-bit quantization" },
-	{ value: "fp16", label: "fp16", description: "16-bit float; higher fidelity, larger" },
-	{ value: "fp32", label: "fp32", description: "Full precision; largest and slowest" },
-	{ value: "int8", label: "int8", description: "Signed 8-bit integer" },
-	{ value: "uint8", label: "uint8", description: "Unsigned 8-bit integer" },
-	{ value: "bnb4", label: "bnb4", description: "bitsandbytes 4-bit" },
+	{ value: "default", label: "Default", description: "Use each model's default precision" },
+	{ value: "q4", label: "q4", description: "4-bit weights" },
+	{ value: "q4f16", label: "q4f16", description: "4-bit weights with fp16-rounded inputs" },
+	{ value: "q8", label: "q8", description: "Groupwise 8-bit quantization" },
+	{ value: "fp16", label: "fp16", description: "Half-precision weights" },
+	{ value: "fp32", label: "fp32", description: "Full-precision weights" },
+	{ value: "int8", label: "int8", description: "Groupwise 8-bit quantization (signed)" },
+	{ value: "uint8", label: "uint8", description: "Groupwise 8-bit quantization (unsigned)" },
+	{ value: "bnb4", label: "bnb4", description: "4-bit NormalFloat (NF4) weights" },
 	{ value: "q2", label: "q2", description: "2-bit weights" },
-	{ value: "q2f16", label: "q2f16", description: "2-bit weights with fp16 activations" },
+	{ value: "q2f16", label: "q2f16", description: "2-bit weights with fp16-rounded inputs" },
 	{ value: "q1", label: "q1", description: "1-bit weights" },
-	{ value: "q1f16", label: "q1f16", description: "1-bit weights with fp16 activations" },
-	{ value: "auto", label: "Auto", description: "Let transformers.js choose per device" },
+	{ value: "q1f16", label: "q1f16", description: "1-bit weights with fp16-rounded inputs" },
+	{ value: "auto", label: "Auto", description: "Use the native engine's default precision (fp16)" },
 ] as const satisfies ReadonlyArray<{
 	value: (typeof TINY_MODEL_DTYPE_SETTING_VALUES)[number];
 	label: string;
@@ -104,7 +104,7 @@ export const TINY_MODEL_DTYPE_SETTING_OPTIONS = [
 /**
  * Map a `providers.tinyModelDtype` setting value onto a `PI_TINY_DTYPE` env value
  * for the worker. Returns `undefined` for the default sentinel so the worker keeps
- * each model's shipped dtype; the worker still validates the forwarded value via
+ * each model's default dtype; the worker still validates the forwarded value via
  * {@link normalizeTinyModelDtype}.
  */
 export function tinyModelDtypeSettingToEnv(value: string | undefined): string | undefined {

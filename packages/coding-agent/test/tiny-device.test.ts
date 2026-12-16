@@ -3,31 +3,32 @@ import {
 	normalizeTinyModelDevice,
 	resolveTinyModelDevicePreference,
 	TINY_MODEL_DEVICE_DEFAULT,
-	type TinyOnnxDevice,
+	TINY_MODEL_DEVICE_SETTING_OPTIONS,
+	TINY_MODEL_DEVICE_SETTING_VALUES,
 	tinyMlxSupported,
-	tinyModelDeviceLoadOrder,
 	tinyModelDeviceSettingToEnv,
 } from "@oh-my-soup/pi-coding-agent/tiny/device";
 
 describe("tiny model device selection", () => {
-	it("defaults to CPU-only inference on every platform", () => {
-		const preference = resolveTinyModelDevicePreference(undefined);
-
-		expect(preference.device).toBe("cpu");
-		expect(tinyModelDeviceLoadOrder(preference)).toEqual(["cpu"]);
+	it("defaults to automatic GPU selection when unset or blank", () => {
+		const previous = Bun.env.PI_TINY_DEVICE;
+		try {
+			delete Bun.env.PI_TINY_DEVICE;
+			expect(resolveTinyModelDevicePreference()).toEqual({ device: "auto", raw: undefined });
+			Bun.env.PI_TINY_DEVICE = " CPU ";
+			expect(resolveTinyModelDevicePreference()).toEqual({ device: "cpu", raw: " CPU " });
+			expect(resolveTinyModelDevicePreference("  ")).toEqual({ device: "auto", raw: "  " });
+		} finally {
+			if (previous === undefined) delete Bun.env.PI_TINY_DEVICE;
+			else Bun.env.PI_TINY_DEVICE = previous;
+		}
 	});
 
-	it("routes mlx and its metal alias to the MLX backend while ONNX workers stay CPU-only", () => {
-		expect(normalizeTinyModelDevice("metal")).toBe("mlx");
-		expect(normalizeTinyModelDevice("MLX")).toBe("mlx");
-		// STT/TTS only speak ONNX: `mlx` must never reach transformers.js as a device.
-		expect(tinyModelDeviceLoadOrder(resolveTinyModelDevicePreference("mlx"))).toEqual(["cpu"]);
-		expect(tinyModelDeviceLoadOrder(resolveTinyModelDevicePreference("metal"))).toEqual(["cpu"]);
-	});
-
-	it("keeps webgpu off the macOS worker but usable elsewhere", () => {
-		const expectedOrder: readonly TinyOnnxDevice[] = process.platform === "darwin" ? ["cpu"] : ["webgpu", "cpu"];
-		expect(tinyModelDeviceLoadOrder(resolveTinyModelDevicePreference("webgpu"))).toEqual(expectedOrder);
+	it("distinguishes required Vulkan, CPU and MLX from automatic selection", () => {
+		for (const device of ["auto", "vulkan", "cpu", "mlx"] as const) {
+			const raw = ` ${device.toUpperCase()} `;
+			expect(resolveTinyModelDevicePreference(raw)).toEqual({ device, raw });
+		}
 	});
 
 	it("only offers MLX on Apple silicon", () => {
@@ -36,22 +37,27 @@ describe("tiny model device selection", () => {
 		expect(tinyMlxSupported("linux", "arm64")).toBe(false);
 	});
 
-	it("keeps explicit CPU runs CPU-only", () => {
-		const preference = resolveTinyModelDevicePreference(" cpu ");
-
-		expect(preference.device).toBe("cpu");
-		expect(tinyModelDeviceLoadOrder(preference)).toEqual(["cpu"]);
-	});
-
-	it("rejects unknown ONNX execution providers", () => {
-		expect(() => resolveTinyModelDevicePreference("neural-magic")).toThrow("Unsupported PI_TINY_DEVICE");
+	it("rejects retired aliases and unsupported providers", () => {
+		for (const device of ["gpu", "metal", "webgpu", "cuda", "neural-magic"]) {
+			expect(() => resolveTinyModelDevicePreference(device)).toThrow("Unsupported PI_TINY_DEVICE");
+		}
 	});
 });
 
 describe("tiny model device setting → PI_TINY_DEVICE mapping", () => {
-	it("returns undefined for the default sentinel so the worker keeps its CPU default", () => {
+	it("omits the override for the default setting", () => {
 		expect(tinyModelDeviceSettingToEnv(TINY_MODEL_DEVICE_DEFAULT)).toBeUndefined();
 		expect(tinyModelDeviceSettingToEnv(undefined)).toBeUndefined();
 		expect(tinyModelDeviceSettingToEnv("")).toBeUndefined();
+	});
+
+	it("offers only supported devices and forwards each explicit setting unchanged", () => {
+		expect(TINY_MODEL_DEVICE_SETTING_VALUES).toEqual(["default", "auto", "vulkan", "cpu", "mlx"]);
+		const options = TINY_MODEL_DEVICE_SETTING_OPTIONS.map(option => option.value);
+		expect<readonly string[]>(options).toEqual(TINY_MODEL_DEVICE_SETTING_VALUES);
+		for (const value of TINY_MODEL_DEVICE_SETTING_VALUES) {
+			if (value === TINY_MODEL_DEVICE_DEFAULT) continue;
+			expect(normalizeTinyModelDevice(tinyModelDeviceSettingToEnv(value))).toBe(value);
+		}
 	});
 });

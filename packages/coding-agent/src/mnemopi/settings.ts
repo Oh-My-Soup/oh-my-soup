@@ -117,6 +117,63 @@ export const cfgMnemopiAutoRetain = register({
 	},
 });
 
+export const cfgMnemopiContradictionMode = register({
+	id: "mnemopi.contradictionMode",
+	type: "enum",
+	values: ["off", "shadow", "active"] as const,
+	default: "active",
+	ui: {
+		tab: "memory",
+		group: "Mnemopi",
+		label: "Mnemopi Contradiction Mode",
+		description: "Track confirmations and contradictions in each memory bank",
+		condition: "mnemopiActive",
+		options: [
+			{ value: "off", label: "Off", description: "Skip belief tracking and leave recall unchanged" },
+			{ value: "shadow", label: "Shadow", description: "Record decisions in stats without changing recall" },
+			{
+				value: "active",
+				label: "Active",
+				description: "Apply belief decisions during recall without rewriting memories",
+			},
+		],
+	},
+});
+
+export const cfgMnemopiEscalateContradictions = register({
+	id: "mnemopi.escalateContradictions",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "memory",
+		group: "Mnemopi",
+		label: "Escalate Uncertain Contradictions",
+		description:
+			"Allow one extra review with the configured SLOW model or higher reasoning on the same model. Managed LLM only; stays on the same provider and endpoint.",
+		condition: "mnemopiActive",
+	},
+});
+
+export const cfgMnemopiRewardMode = register({
+	id: "mnemopi.rewardMode",
+	type: "enum",
+	values: ["off", "shadow", "auto"] as const,
+	default: "shadow",
+	ui: {
+		tab: "memory",
+		group: "Mnemopi",
+		label: "Reward Learning",
+		description:
+			"Learn from tests, builds and diagnostics on recent edits. Only Auto can reorder memories. See /memory stats.",
+		condition: "mnemopiActive",
+		options: [
+			{ value: "off", label: "Off", description: "Stop learning and ignore existing scores" },
+			{ value: "shadow", label: "Shadow", description: "Learn and count proposed swaps without changing recall" },
+			{ value: "auto", label: "Auto", description: "Trial close swaps; roll back if results worsen" },
+		],
+	},
+});
+
 export const cfgMnemopiPolyphonicRecall = register({
 	id: "mnemopi.polyphonicRecall",
 	type: "boolean",

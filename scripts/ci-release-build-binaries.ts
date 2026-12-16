@@ -2,7 +2,7 @@
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { COMPILED_EXTERNAL_DEPENDENCIES, compileCodingAgent } from "../packages/coding-agent/scripts/compile-binary";
+import { compileCodingAgent } from "../packages/coding-agent/scripts/compile-binary";
 
 interface BinaryTarget {
 	id: string;
@@ -50,7 +50,7 @@ const targets: BinaryTarget[] = [
 		id: "linux-musl-x64",
 		platform: "linux",
 		arch: "x64",
-		target: "bun-linux-x64-musl-baseline",
+		target: "bun-linux-x64-baseline-musl",
 		outfile: "packages/coding-agent/binaries/oms-linux-musl-x64",
 	},
 	{
@@ -130,9 +130,7 @@ async function runCommand(command: string[], cwd: string): Promise<void> {
 async function buildBinary(target: BinaryTarget): Promise<void> {
 	console.log(`Building ${target.outfile}...`);
 	if (isDryRun) {
-		console.log(
-			`DRY RUN Bun.build target=${target.target} outfile=${target.outfile} external=${COMPILED_EXTERNAL_DEPENDENCIES.join(",")}`,
-		);
+		console.log(`DRY RUN Bun.build target=${target.target} outfile=${target.outfile}`);
 		return;
 	}
 
@@ -165,11 +163,9 @@ async function buildBinary(target: BinaryTarget): Promise<void> {
 async function generateBundle(): Promise<void> {
 	if (isDryRun) {
 		console.log("DRY RUN bun run gen:stats");
-		console.log("DRY RUN bun run gen:export-viewer");
 		return;
 	}
 	await runCommand(["bun", "run", "gen:stats"], repoRoot);
-	await runCommand(["bun", "run", "gen:export-viewer"], repoRoot);
 }
 
 async function resetArtifacts(): Promise<void> {

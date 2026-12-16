@@ -86,21 +86,18 @@ function streamRows(
 	};
 }
 
-// Fastembed model ids `fastembedModelName` resolves the test model names to. Typed as
-// `StandardEmbeddingModel` here (same inlined-string cast `fastembedModelName` uses)
-// instead of value-importing fastembed's `EmbeddingModel` enum, whose module eagerly
-// loads the onnxruntime-node native addon.
-const FAST_BGE_SMALL_EN_V15 = "fast-bge-small-en-v1.5" as StandardEmbeddingModel;
-const FAST_MULTILINGUAL_E5_LARGE = "fast-multilingual-e5-large" as StandardEmbeddingModel;
+const FAST_BGE_SMALL_EN_V15: StandardEmbeddingModel = "fast-bge-small-en-v1.5";
+const FAST_MULTILINGUAL_E5_LARGE: StandardEmbeddingModel = "fast-multilingual-e5-large";
 const MULTILINGUAL_SCOPE = { embeddings: { model: "intfloat/multilingual-e5-large" } } as const;
 
-/** Local fastembed only: no test-runtime short-circuit, no API endpoint or keys. */
+/** Local encoder only: no test-runtime short-circuit, API endpoint or keys. */
 const LOCAL_EMBEDDING_ENV = {
 	NODE_ENV: undefined,
 	BUN_ENV: undefined,
 	MNEMOPI_NO_EMBEDDINGS: undefined,
 	MNEMOPI_EMBEDDING_MODEL: "BAAI/bge-small-en-v1.5",
 	MNEMOPI_EMBEDDING_API_URL: undefined,
+	MNEMOPI_EMBEDDING_API_KEY: undefined,
 	OPENROUTER_BASE_URL: undefined,
 	OPENROUTER_API_KEY: undefined,
 	OPENAI_API_KEY: undefined,
@@ -217,7 +214,6 @@ describe("optional embeddings", () => {
 	it("flattens async batches into one matrix", async () => {
 		await withEnv({ MNEMOPI_NO_EMBEDDINGS: undefined }, async () => {
 			setEmbeddingProviderForTests({
-				// fastembed-shaped: an async generator yielding batches of rows.
 				embed: async function* (texts) {
 					for (let i = 0; i < texts.length; i += 2) {
 						yield texts.slice(i, i + 2).map(text => [text.length, text.charCodeAt(0) || 0]);

@@ -26,6 +26,8 @@ import type { DaemonCompletionNotification } from "../launch/protocol";
 import { LspTool } from "../lsp";
 import type { MCPManagerApi, MCPToolScope } from "../mcp";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
+import type { DelegatedChangeReporter } from "../mnemopi/delegated-change";
+import type { RewardSession } from "../mnemopi/reward-session";
 import type { MnemopiSessionState } from "../mnemopi/state";
 import type { PlanModeState } from "../plan-mode/state";
 import type { CallContext, SpotlightSession } from "../spotlight/types";
@@ -64,13 +66,19 @@ import { FridaTool } from "./frida";
 import { resolveEvalBackends } from "./eval-backends";
 import { GithubTool } from "./gh";
 import { GlobTool } from "./glob";
+import { GpuKernelTool, GpuTool } from "./gpu";
 import { GrepTool } from "./grep";
 import { IdaTool } from "./ida";
+import { BenchTool } from "./insight/bench";
+import { ChangesTool } from "./insight/changes";
 import { ContractTool } from "./insight/contract";
+import { DigestTool } from "./insight/digest";
+import { EnvironmentTool } from "./insight/environment";
 import { ImpactTool } from "./insight/impact";
 import { ContextTool } from "./insight/incremental";
 import { ProbeTool } from "./insight/probe";
 import { SliceTool } from "./insight/slice";
+import { SurveyTool } from "./insight/survey";
 import { VerifyTool } from "./insight/verify";
 import { isIrcEnabled } from "../irc/messaging";
 import { FindTool, isFindEnabled } from "./jfind";
@@ -104,6 +112,8 @@ import {
 	cfgDebugEnabled,
 	cfgGithubEnabled,
 	cfgGlobEnabled,
+	cfgGpuEnabled,
+	cfgGpuProgrammable,
 	cfgGrepEnabled,
 	cfgLaunchEnabled,
 	cfgSecurityEnabled,
@@ -154,15 +164,21 @@ export * from "./file-mutation-queue";
 export * from "./file-write-fallback";
 export * from "./gh";
 export * from "./glob";
+export * from "./gpu";
 export * from "./grep";
 export * from "./jfind";
 export type { AgentActivitySnapshot, CoordinationDetails, JobSnapshot } from "@oh-my-soup/pi-tui/tools/wait";
 export * from "./image-gen";
+export * from "./insight/bench";
+export * from "./insight/changes";
 export * from "./insight/contract";
+export * from "./insight/digest";
+export * from "./insight/environment";
 export * from "./insight/impact";
 export * from "./insight/incremental";
 export * from "./insight/probe";
 export * from "./insight/slice";
+export * from "./insight/survey";
 export * from "./insight/verify";
 export * from "./learn";
 export * from "./manage-skill";
@@ -649,8 +665,11 @@ export interface ToolSession {
 	 * Journal a file write made by this agent's edit tools (full contents; `null` = file absent),
 	 * so selective commits (`/commit`, the eval `commit` namespace) can attribute its lines.
 	 * `beforeMtimeMs` is the file's mtime before the write. Never throws.
+	 * For isolated patches, `mergeOwner` binds learning to the session that dispatched the work.
 	 */
-	recordFileChange?(change: FileChangeReport): void;
+	recordFileChange?(change: FileChangeReport, mergeOwner?: RewardSession): void;
+	/** Only shared-workspace children inherit this live digest channel. */
+	readonly onDelegatedChange?: DelegatedChangeReporter;
 	/** Get the active OpenTelemetry config so subagent dispatch can forward
 	 *  the parent's tracer/hooks with the subagent's own identity stamped. */
 	getTelemetry?: () => AgentTelemetryConfig | undefined;
@@ -682,6 +701,8 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	frida: FridaTool.createIf,
 	github: GithubTool.createIf,
 	glob: s => new GlobTool(s, { rootPathAlias: true }),
+	gpu: s => (cfgGpuEnabled.get(s.settings) ? new GpuTool(s) : null),
+	gpu_kernel: GpuKernelTool.createIf,
 	grep: s => new GrepTool(s),
 	find: s => new FindTool(s),
 	slice: s => new SliceTool(s),
@@ -690,6 +711,11 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	context: s => new ContextTool(s),
 	contract: s => new ContractTool(s),
 	probe: s => new ProbeTool(s),
+	digest: s => new DigestTool(s),
+	survey: s => new SurveyTool(s),
+	changes: s => new ChangesTool(s),
+	bench: s => new BenchTool(s),
+	environment: s => new EnvironmentTool(s),
 	lsp: LspTool.createIf,
 	checkpoint: CheckpointTool.createIf,
 	rewind: RewindTool.createIf,
@@ -888,6 +914,8 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 				cfgTodoEnabled.get(session.settings)
 			);
 		if (name === "glob") return cfgGlobEnabled.get(session.settings);
+		if (name === "gpu") return cfgGpuEnabled.get(session.settings);
+		if (name === "gpu_kernel") return cfgGpuEnabled.get(session.settings) && cfgGpuProgrammable.get(session.settings);
 		if (name === "grep") return cfgGrepEnabled.get(session.settings);
 		if (name === "find") return isFindEnabled(session);
 		if (name === "github") return cfgGithubEnabled.get(session.settings);

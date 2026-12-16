@@ -13,7 +13,7 @@ export interface TinyWorkerServerOptions {
 	): Promise<void>;
 }
 
-/** The ONNX worker's endpoint: answers `ping`/`shutdown` inline and serializes `load`/`chat` through one queue. */
+/** Answer `ping`/`shutdown` inline and serialize `load`/`chat` through one queue. */
 export class TinyWorkerServer {
 	#options: TinyWorkerServerOptions;
 	#queue = Promise.resolve();

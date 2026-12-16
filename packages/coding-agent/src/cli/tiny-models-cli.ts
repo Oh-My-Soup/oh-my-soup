@@ -14,7 +14,7 @@ import {
 	SMOLLM_TOTAL_BYTES,
 	smolLmWeightsReady,
 } from "../predict/smollm-weights";
-import { shutdownTinyTitleClient, tinyTitleClient, tinyWorkerUsesMlx } from "../tiny/title-client";
+import { shutdownTinyTitleClient, tinyTitleClient } from "../tiny/title-client";
 
 /** CLI key for the word-completion model (`spelling.autocomplete` `auto`/`smollm`). */
 const SMOLLM_KEY = "smollm";
@@ -54,29 +54,18 @@ function writeLine(text = ""): void {
 	process.stdout.write(`${text}\n`);
 }
 
-const ACTIONABLE_DOWNLOAD_ERROR_LINE = /PI_TINY_|CUDA|cuDNN|cudnn|libcudnn|tiny-title-runtime|onnxruntime-node/i;
-
+/** Keep multiline worker diagnostics in terminal output, without the stack frames. */
 function downloadErrorSummary(error: string | undefined): string | undefined {
-	const lines =
-		error
-			?.split(/\r?\n/)
-			.map(line => line.trim().replace(/^Error:\s*/, ""))
-			.filter(line => line.length > 0) ?? [];
-	const first = lines[0];
-	if (!first) return undefined;
-	const details = lines.slice(1).filter(line => ACTIONABLE_DOWNLOAD_ERROR_LINE.test(line));
-	if (details.length === 0) return first;
-	return [first, ...details].join("\n");
+	return error
+		?.split(/\r?\n/)
+		.map(line => line.trim().replace(/^Error:\s*/, ""))
+		.filter(line => line && !line.startsWith("at "))
+		.join("\n");
 }
 
-export function resolveModels(model: string | undefined, mlx = tinyWorkerUsesMlx()): TinyLocalModelKey[] {
+export function resolveModels(model: string | undefined): TinyLocalModelKey[] {
 	if (!model) return [DEFAULT_TINY_TITLE_LOCAL_MODEL_KEY];
-	// `all` is a prefetch convenience: skip models the active backend refuses before
-	// load, so the bulk download stays green when every *usable* model succeeds.
-	if (model === "all")
-		return TINY_LOCAL_MODELS.filter(
-			spec => mlx || !("onnxUnsupportedReason" in spec) || !spec.onnxUnsupportedReason,
-		).map(spec => spec.key);
+	if (model === "all") return TINY_LOCAL_MODELS.map(spec => spec.key);
 	if (!isTinyLocalModelKey(model)) {
 		const values = TINY_LOCAL_MODELS.map(spec => spec.key).join(", ");
 		throw new Error(`Unknown tiny local model: ${model}. Expected one of: ${values}, ${SMOLLM_KEY}, all`);
@@ -115,8 +104,14 @@ function makeProgressReporter(label: string, json: boolean | undefined): Progres
 	}
 	let lastWidth = 0;
 	let lastProgress = -1;
+	let lastFile: string | undefined;
 	const render = (event: CliProgress): void => {
-		const progress = event.progress ?? lastProgress;
+		// A completed file must not suppress progress for the next checkpoint shard.
+		if (event.file && event.file !== lastFile) {
+			lastFile = event.file;
+			lastProgress = -1;
+		}
+		const progress = event.ready ? 100 : (event.progress ?? lastProgress);
 		if (progress >= 0 && progress < lastProgress + 1 && !event.ready) return;
 		if (progress >= 0) lastProgress = progress;
 		const ratio = progress >= 0 ? Math.max(0, Math.min(1, progress / 100)) : 0;
@@ -151,7 +146,7 @@ async function downloadOne(modelKey: TinyLocalModelKey, json: boolean | undefine
 		},
 	});
 	progress.finish(result.ok);
-	const error = downloadErrorSummary(result.error);
+	const error = json ? undefined : downloadErrorSummary(result.error);
 	if (!json && !process.stdout.isTTY) {
 		writeLine(result.ok ? `Downloaded ${label}.` : `Failed to download ${label}${error ? `: ${error}` : ""}.`);
 	} else if (!json && !result.ok && error) {

@@ -273,6 +273,7 @@ function resolveRuntimeOptions(options: MnemopiOptions): ResolvedMnemopiRuntimeO
 				model: llmModel,
 				maxTokens: llmMaxTokens,
 				complete: llmComplete,
+				review: llmEnabled ? nestedLlm?.review : undefined,
 				extractionPrompt: llmExtractionPrompt,
 				consolidationPrompt: llmConsolidationPrompt,
 			};

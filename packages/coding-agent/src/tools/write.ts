@@ -47,6 +47,7 @@ import { readSnapshot } from "../commit/selective/journal";
 import { createLspWritethrough, type WritethroughCallback, writethroughNoop } from "../lsp";
 
 import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
+import { WriteDiagnosticEvidence } from "../lsp/diagnostic-evidence";
 import { getLspBatchRequest } from "../lsp/batch";
 import { getDiagnosticsLedger } from "../lsp/diagnostics-ledger";
 
@@ -654,7 +655,10 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 	}
 
 	/** Resolves the LSP writethrough from the current `lsp.*` settings so changes apply to the next write. */
-	#lspWritethrough(): { writethrough: WritethroughCallback; deferred: DeferredDiagnostics | undefined } {
+	#lspWritethrough(evidence?: WriteDiagnosticEvidence): {
+		writethrough: WritethroughCallback;
+		deferred: DeferredDiagnostics | undefined;
+	} {
 		if (!(this.session.enableLsp ?? true) || !cfgLspEnabled.get(this.session.settings)) {
 			return { writethrough: writethroughNoop, deferred: undefined };
 		}
@@ -664,6 +668,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const writethrough = createLspWritethrough(this.session.cwd, {
 			enableFormat: cfgLspFormatOnWrite.get(settings),
 			enableDiagnostics,
+			evidence: enableDiagnostics ? evidence : undefined,
 			transformDiagnostics: dedup
 				? (path, result) => getDiagnosticsLedger(this.session).reduce(path, result)
 				: undefined,
@@ -1208,7 +1213,8 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				};
 			}
 
-			const { writethrough, deferred } = this.#lspWritethrough();
+			const evidence = before ? WriteDiagnosticEvidence.begin(this.session, signal) : undefined;
+			const { writethrough, deferred } = this.#lspWritethrough(evidence);
 			// Linters read a shebang's execute bits (Ruff's EXE001), so they are set once the final
 			// bytes land, before the writethrough collects diagnostics for them.
 			let madeExecutable = false;
@@ -1228,6 +1234,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			}
 			const finalContent = diagnostics.finalContent;
 			journal(finalContent);
+			evidence?.journaled();
 
 			const header = maybeWriteSnapshotHeader(this.session, absolutePath, finalContent, displayPath);
 			const finalBytes = finalContent === writeContent ? writeBytes : Buffer.byteLength(finalContent, "utf8");

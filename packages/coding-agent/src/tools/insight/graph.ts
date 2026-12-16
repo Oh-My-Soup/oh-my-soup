@@ -1,14 +1,16 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { FileType, listWorkspace } from "@oh-my-soup/pi-natives";
+import { isRecord } from "@oh-my-soup/pi-utils";
 import { isStatOutsideRacyWindow } from "@oh-my-soup/pi-utils/fs-stat";
 import { EXCLUDED_LOCK_FILES } from "../../commit/agentic/lock-files";
 import { normalizeToLF } from "../../edit/normalize";
 import type { ToolSession } from "../index";
-import { eligibleFile } from "../jfind/tree";
+import { eligibleFile, secret } from "../jfind/tree";
 import { getReadTextFileBridge } from "../read-summary";
 import { throwIfAborted, ToolError } from "../tool-errors";
 import { getToolConversationState, type ToolConversationState } from "../tool-state";
+import { EvidenceCache } from "./evidence";
 import { ImportResolver, type ImportScan, scanImports } from "./imports";
 
 export interface SourceFile {
@@ -43,9 +45,16 @@ const SENSITIVE =
 const TEST = /(?:^|\/)(?:__tests__|tests?|specs?)\/|(?:^|[./_-])(?:tests?|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$/;
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
+interface CachedScan extends ImportScan {
+	/** All admitted paths and manifests, never just the importing file's digest. */
+	universe?: string;
+	targets?: readonly (string | null)[];
+}
+
 interface Parsed {
 	text: string;
-	scan?: ImportScan;
+	scan?: CachedScan;
+	key?: string;
 }
 
 interface Input {
@@ -64,14 +73,84 @@ interface Candidate {
 
 interface Snapshot {
 	root: string;
+	scope?: string;
 	inputs: Map<string, Input>;
 	graph: SourceGraph;
 }
 
 const snapshots = new WeakMap<ToolConversationState, Snapshot>();
+const evidence = new WeakMap<SourceFile, { cache: EvidenceCache; key: string }>();
+
+/** Only files admitted and read by this graph can acquire a shared symbol key. */
+export function sourceEvidence(file: SourceFile): { cache: EvidenceCache; key: string } | undefined {
+	return evidence.get(file);
+}
+
+// A JS import can contain an arbitrary literal (including data URLs or credentials).
+// Cache ordinary module names only; uncommon specifiers still resolve normally.
+export function cacheableSpecifier(value: unknown): value is string {
+	return typeof value === "string" && value.length <= 1024 && /^(?:mod |node:)?(?:[\w@./$*#-]|::)+$/u.test(value);
+}
+
+function cachedScan(value: unknown): CachedScan | undefined {
+	if (!isRecord(value)) return;
+	const { specifiers, incomplete, universe, targets } = value;
+	if (
+		typeof incomplete !== "boolean" ||
+		!Array.isArray(specifiers) ||
+		specifiers.length > 1024 ||
+		!specifiers.every(cacheableSpecifier)
+	)
+		return;
+	if (!specifiers.length) return { specifiers, incomplete };
+	if (
+		typeof universe !== "string" ||
+		!Array.isArray(targets) ||
+		targets.length !== specifiers.length ||
+		!targets.every(target => target === null || typeof target === "string")
+	)
+		return;
+	return { specifiers, incomplete, universe, targets };
+}
+
+function resolveModules(
+	file: string,
+	input: Parsed,
+	parsed: ReadonlyMap<string, Parsed>,
+	resolver: ImportResolver,
+	universe: string | undefined,
+	cache: EvidenceCache | undefined,
+): Map<string, string> | undefined {
+	const scan = input.scan;
+	if (!scan?.specifiers.length) return;
+	const { specifiers, targets } = scan;
+	if (targets && scan.universe === universe && targets.every(t => t === null || (t !== file && parsed.has(t)))) {
+		const modules = new Map<string, string>();
+		for (const [i, target] of targets.entries()) {
+			if (target) modules.set(specifiers[i]!.replace(/^mod /, ""), target);
+		}
+		return modules;
+	}
+	const modules = resolver.resolve(file, specifiers);
+	if (cache && input.key && specifiers.every(cacheableSpecifier)) {
+		cache.write(input.key, {
+			specifiers,
+			incomplete: scan.incomplete,
+			universe,
+			targets: specifiers.map(spec => modules.get(spec.replace(/^mod /, "")) ?? null),
+		});
+	}
+	return modules;
+}
+
+/** Inspection admission is independent of source extensions, size and build exclusions. */
+export function safeSourcePath(file: string): boolean {
+	if (!file || /[\\:\p{Cc}\p{Cf}]|(?:^|\/)\.{0,2}(?:\/|$)/u.test(file) || SENSITIVE.test(file)) return false;
+	return !file.split("/").some(part => secret(part.toLowerCase()));
+}
 
 function candidateKind(file: string): Candidate["kind"] | undefined {
-	if (file.startsWith("/") || /[\\:\0\r\n]|(?:^|\/)\.{1,2}(?:\/|$)/.test(file) || SENSITIVE.test(file)) return;
+	if (!safeSourcePath(file)) return;
 	const name = path.posix.basename(file);
 	if (EXCLUDED_LOCK_FILES.has(name)) return "lock";
 	// Empty modules (notably Python package initializers) still resolve imports.
@@ -83,12 +162,13 @@ function candidateKind(file: string): Candidate["kind"] | undefined {
 async function readInput(
 	root: string,
 	file: Candidate,
+	cache: EvidenceCache | undefined,
 	prior?: Input,
 	signal?: AbortSignal,
 ): Promise<Input | undefined> {
 	const absolute = path.join(root, file.path);
 	const stat = await fs.lstat(absolute, { bigint: true });
-	if (!stat.isFile() || stat.size !== BigInt(file.size)) return;
+	if (!stat.isFile() || stat.nlink !== 1n || stat.size !== BigInt(file.size)) return;
 	const stamp = isStatOutsideRacyWindow(stat)
 		? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
 		: undefined;
@@ -102,7 +182,14 @@ async function readInput(
 	let bytes: Buffer;
 	try {
 		const opened = await handle.stat({ bigint: true });
-		if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size) return;
+		if (
+			!opened.isFile() ||
+			opened.nlink !== 1n ||
+			opened.dev !== stat.dev ||
+			opened.ino !== stat.ino ||
+			opened.size !== stat.size
+		)
+			return;
 		throwIfAborted(signal);
 		bytes = Buffer.allocUnsafe(file.size);
 		let offset = 0;
@@ -120,8 +207,14 @@ async function readInput(
 	if (prior?.digest === digest) return { ...prior, stamp };
 	if (bytes.includes(0)) return;
 	const text = normalizeToLF(decoder.decode(bytes));
-	const scan = file.kind === "source" ? await scanImports(file.path, text, signal) : undefined;
-	return { digest, stamp, parsed: { text, scan } };
+	if (file.kind !== "source") return { digest, stamp, parsed: { text } };
+	const key = cache?.key(`scan/${file.path}`, digest);
+	let scan = key && cache ? cachedScan(cache.read(key)) : undefined;
+	if (!scan) {
+		scan = await scanImports(file.path, text, signal);
+		if (key && !scan.specifiers.length) cache?.write(key, scan);
+	}
+	return { digest, stamp, parsed: { text, scan, key } };
 }
 
 function link(
@@ -130,6 +223,8 @@ function link(
 	gaps: string[],
 	revision: string,
 	revisionIncomplete: boolean,
+	cache: EvidenceCache | undefined,
+	universe: string | undefined,
 	signal?: AbortSignal,
 ): SourceGraph {
 	const files = new Map<string, SourceFile>();
@@ -147,7 +242,7 @@ function link(
 			if (remaining < 0) source = undefined;
 		}
 		if (!source) {
-			const modules = remaining >= 0 && specifiers?.length ? resolver.resolve(file, specifiers) : undefined;
+			const modules = remaining >= 0 ? resolveModules(file, input, parsed, resolver, universe, cache) : undefined;
 			source = {
 				path: file,
 				text: input.text,
@@ -155,6 +250,7 @@ function link(
 				imports: modules?.size ? [...new Set(modules.values())] : [],
 			};
 			if (modules?.size) source.modules = modules;
+			if (cache && input.key) evidence.set(source, { cache, key: input.key });
 		}
 		files.set(file, source);
 		if (specifiers && /\.[cm]?[jt]sx?$/.test(file)) {
@@ -188,8 +284,9 @@ export async function sourceGraph(session: ToolSession, signal?: AbortSignal): P
 	}
 	const state = getToolConversationState(session);
 	const root = await fs.realpath(session.cwd);
+	using cache = EvidenceCache.forSession(session, root);
 	const previous = snapshots.get(state);
-	const prior = previous?.root === root ? previous : undefined;
+	const prior = previous?.root === root && previous.scope === cache?.scope ? previous : undefined;
 	const listing = await listWorkspace({
 		path: root,
 		maxDepth: MAX_DEPTH,
@@ -236,7 +333,7 @@ export async function sourceGraph(session: ToolSession, signal?: AbortSignal): P
 			throwIfAborted(signal);
 			const file = candidates[next++]!;
 			try {
-				file.input = await readInput(root, file, prior?.inputs.get(file.path), signal);
+				file.input = await readInput(root, file, cache, prior?.inputs.get(file.path), signal);
 			} catch {
 				throwIfAborted(signal);
 				// A disappearing, inaccessible or non-UTF8 file is not evidence.
@@ -251,6 +348,7 @@ export async function sourceGraph(session: ToolSession, signal?: AbortSignal): P
 
 	// listWorkspace emits lexical path order, independent of read completion.
 	const hash = new Bun.CryptoHasher("sha256");
+	const universe = cache && new Bun.CryptoHasher("sha256");
 	const inputs = new Map<string, Input>();
 	const parsed = new Map<string, Parsed>();
 	let incomplete = 0;
@@ -261,6 +359,8 @@ export async function sourceGraph(session: ToolSession, signal?: AbortSignal): P
 		hash.update(file).update("\0").update(input.digest);
 		if (!input.parsed) continue;
 		parsed.set(file, input.parsed);
+		universe?.update(file).update("\0");
+		if (!input.parsed.scan) universe?.update(input.digest);
 		if (input.parsed.scan?.incomplete) incomplete++;
 		const old = prior?.inputs.get(file);
 		if (!old || (!input.parsed.scan && old.digest !== input.digest)) relink = true;
@@ -271,8 +371,17 @@ export async function sourceGraph(session: ToolSession, signal?: AbortSignal): P
 	const graph =
 		prior?.graph.revision === revision
 			? prior.graph
-			: link(parsed, relink ? undefined : prior, gaps, revision, revisionIncomplete, signal);
-	snapshots.set(state, { root, inputs, graph });
+			: link(
+					parsed,
+					relink ? undefined : prior,
+					gaps,
+					revision,
+					revisionIncomplete,
+					cache,
+					universe?.digest("hex"),
+					signal,
+				);
+	snapshots.set(state, { root, scope: cache?.scope, inputs, graph });
 	return graph;
 }
 

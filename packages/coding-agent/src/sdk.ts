@@ -173,6 +173,7 @@ import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } fr
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
+import { reportDelegatedChange, rewardOwner } from "./mnemopi/delegated-change";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
 import mcpXdevGuidanceTemplate from "./prompts/system/mcp-xdev-guidance.md" with { type: "text" };
@@ -375,6 +376,7 @@ import { VibeSessionRegistry } from "./vibe/runtime";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
 import { shutdownTinyTitleClient } from "./tiny/title-client";
 import { shutdownMnemopiEmbedClient } from "./mnemopi/embed-client";
+import { gpuClient } from "./gpu/client";
 import { buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
 
 import {
@@ -952,6 +954,8 @@ export interface CreateAgentSessionOptions {
 	parentHindsightSessionState?: HindsightSessionStateApi;
 	/** Parent Mnemopi state: subagents alias it; a top-level fork (`/tan`) inherits its delivered recall. */
 	parentMnemopiSessionState?: MnemopiSessionStateApi;
+	/** Live shared-workspace mutation reports, independent of commit attribution. */
+	onDelegatedChange?: ToolSession["onDelegatedChange"];
 	/** Pre-allocated agent identity for IRC routing. Default: "Main" for top-level, parentTaskPrefix-derived for sub. */
 	agentId?: string;
 	/** Display name for the agent in IRC. Default: "main" or "sub". */
@@ -2681,6 +2685,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// mutation (any tool) bumped it in the meantime.
 		const fileMutationVersions = new Map<string, number>();
 		const disposeCallbacks = new Set<() => void>();
+		const delegatedSessionId =
+			isSubagentSession && options.onDelegatedChange ? sessionManager.getSessionId() : undefined;
 		const activeToolNames = new Set<string>();
 		const toolRegistry = new Map<string, Tool & Pick<ToolDefinition, "defaultInactive">>();
 		const setActiveToolNames = (names: Iterable<string>): void => {
@@ -2831,7 +2837,32 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return next;
 			},
 			getFileMutationVersion: path => fileMutationVersions.get(path) ?? 0,
-			recordFileChange: change => {
+			get onDelegatedChange() {
+				if (
+					delegatedSessionId &&
+					sessionManager.getSessionId() === delegatedSessionId &&
+					sessionManager.getCwd() === cwd &&
+					!session?.isDisposed &&
+					!session?.clientBridge &&
+					!toolSession.seanceSourceArtifactsDir
+				)
+					return options.onDelegatedChange;
+				return undefined;
+			},
+			recordFileChange(change, mergeOwner) {
+				if (!session?.clientBridge && !toolSession.seanceSourceArtifactsDir) {
+					// Bind the actual write, not a successful tool response or an editable disk journal.
+					try {
+						if (isSubagentSession) reportDelegatedChange(this, change);
+						else {
+							const owner = rewardOwner(this);
+							if (!change.agent || owner === mergeOwner) owner?.recordChange(change);
+						}
+					} catch {
+						// Learning must never interrupt an applied change or its commit attribution.
+						logger.debug("Mnemopi: skipped reward attribution for a file change");
+					}
+				}
 				const journal = changeJournal();
 				// Session artifacts (local:// plans, outputs) are never commit material.
 				if (!journal || change.path.startsWith(`${journal.dir}${path.sep}`)) return;
@@ -5421,6 +5452,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// (defaulting to read/grep/glob).
 		const createAdvisorToolSession = (): ToolSession => ({
 			...toolSession,
+			onDelegatedChange: undefined,
 			state: new ToolConversationState(),
 			// The primary may carry a dormant xd:// write transport. Advisors use
 			// their own configured tool slate, so a selected write is always full.
@@ -6037,14 +6069,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 					await originalDispose(disposeOptions);
 				} finally {
-					// Only the process owner may release shared inference workers, after
+					// Only the process owner may release shared compute workers, after
 					// consolidation. A helper finishing must not cancel another session's requests.
 					if (bindsProcessState && !modelClientsReleased) {
 						modelClientsReleased = true;
 						try {
-							await Promise.all([shutdownTinyTitleClient(), shutdownMnemopiEmbedClient()]);
+							await Promise.all([
+								shutdownTinyTitleClient(),
+								shutdownMnemopiEmbedClient(),
+								gpuClient.terminate(),
+							]);
 						} catch (error) {
-							logger.warn("Session dispose: model client shutdown failed", { error: String(error) });
+							logger.warn("Session dispose: compute worker shutdown failed", { error: String(error) });
 						}
 					}
 					unregisterUnlessParked();

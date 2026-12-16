@@ -1,6 +1,6 @@
-/** The Slang thread and isolated FastEmbed subprocess share the model request protocol. */
+/** The Slang thread and isolated CPU subprocess share the model request protocol. */
 
-/** Identifier of the fastembed model the worker should load (e.g. `fast-bge-base-en-v1.5`). */
+/** Local embedding model ID (e.g. `fast-bge-base-en-v1.5`). */
 export type MnemopiEmbedModelId = string;
 
 export type MnemopiEmbedWorkerInbound =
@@ -16,7 +16,11 @@ export type MnemopiEmbedWorkerOutbound =
 	| { type: "error"; id: string; error: string; gpuUnavailable?: boolean }
 	| { type: "log"; level: "debug" | "warn" | "error"; msg: string; meta?: Record<string, unknown> };
 
-/** Only Slang gets a graceful close; the native ORT child must be SIGKILLed (#3031). */
+/** Bound at spawn by the parent. A transport-only probe needs no installed SDK. */
+export interface SlangWorkerData {
+	library: string | undefined;
+}
+
 export type SlangWorkerInbound = MnemopiEmbedWorkerInbound | { type: "shutdown"; id: string };
 export type SlangWorkerOutbound =
 	| MnemopiEmbedWorkerOutbound

@@ -28,18 +28,19 @@ for publishing declarations and JavaScript, which `bun check` does not emit.
 Use `bun run check` for the full typecheck/lint gate.
 
 After changing export HTML/CSS/JS, web themes, or the shared tool/trace renderers
-under `packages/tool-views/src/`, run `bun run gen:export-viewer` and include
-`src/export/html/viewer.generated.json` with the change. This manifest contains
+under `packages/tool-views/src/`, run `bun run gen:export-viewer --write` with
+Bun 1.4.4. From the repository root with another version, use
+`bunx bun@1.4.4 packages/tool-views/scripts/build-export-viewer.ts --write`.
+Include `src/export/html/viewer.generated.json` with the change. It contains
 the complete viewer source plus its content-addressed filename, SHA-256 integrity
-and byte size. The same JS is emitted in ignored `export-assets/`; CI verifies
-the committed manifest (`--check`, also implied by `CI=true`). In a
-shell that sets `CI=true`, such as oms's bash tool, use
-`bun run gen:export-viewer --write` to update the metadata.
+and byte size. Generation also emits the JS in ignored `export-assets/`.
+CI rebuilds with the pinned minifier and runs `--check` against the committed
+bytes. Installs, packing and binary builds use the manifest unchanged.
 
 Source, npm and compiled-binary exports inline the same viewer, including
 Markdown, Highlight.js, tool cards, traces, styles and default themes. No viewer
-CDN or publishing step is required: `bun gen:export-viewer` followed by `/export`
-exercises local changes, and the HTML works offline. The share-page generator
+CDN or publishing step is required: `/export` exercises the checked-in viewer
+and the HTML works offline. The share-page generator
 (`bun scripts/generate-share-viewer.ts <output.html>`) uses this same bundle;
 only fetching the encrypted session blob needs a network connection.
 

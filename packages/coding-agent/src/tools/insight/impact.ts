@@ -129,7 +129,7 @@ function* fileEvidence(
 }
 
 /** Stop materializing evidence at the first omitted row. Count the final joined text too. */
-function fit(rows: Iterable<string>, budget: number): string {
+export function fit(rows: Iterable<string>, budget: number): string {
 	const kept: string[] = [];
 	let tokens = 0;
 	let partial = false;

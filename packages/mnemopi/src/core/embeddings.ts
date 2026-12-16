@@ -1,6 +1,4 @@
-import { mkdirSync } from "node:fs";
 import * as fsp from "node:fs/promises";
-import * as nodePath from "node:path";
 import { type ApiKey, getOpenRouterHeaders, withAuth } from "@oh-my-soup/pi-ai";
 import { ProviderHttpError } from "@oh-my-soup/pi-ai/error";
 import { hostMatchesUrl } from "@oh-my-soup/pi-catalog/hosts";
@@ -10,18 +8,22 @@ import {
 	extractHttpStatusFromError,
 	fetchWithRetry,
 	getFastembedCacheDir,
+	isEnoent,
 	logger,
 	withLoopPhase,
 } from "@oh-my-soup/pi-utils";
 import { LRUCache } from "@oh-my-soup/pi-utils/lru";
-import type { EmbeddingModel } from "fastembed";
-import { loadFastembed, withEmbedSessionBudget } from "./fastembed-runtime";
+import { openCpuEncoder } from "./encoder-cpu";
+import { type EmbeddingModelId, ensureEmbeddingModel } from "./fastembed-model-cache";
+import { OnnxDecodeError } from "./onnx-reader";
 import {
 	type EmbeddingOutput,
 	getMnemopiRuntimeOptions,
 	mnemopiDebugEnabled,
 	resolveEmbeddingProvider,
 } from "./runtime-options";
+import { openSlangEncoder, SlangUnavailableError } from "./slang-encoder";
+import { slangLibraryPath } from "./slang-path";
 import { clipToWindow, DEFAULT_INPUT_CHARS } from "./text-window";
 
 export type { EmbeddingOutput } from "./runtime-options";
@@ -35,11 +37,12 @@ export interface EmbeddingProvider {
 	available?(): boolean | Promise<boolean>;
 }
 
-export type StandardEmbeddingModel = Exclude<EmbeddingModel, EmbeddingModel.CUSTOM>;
+export type StandardEmbeddingModel = EmbeddingModelId;
 
 export interface LocalEmbeddingModel {
 	embed(texts: string[], batchSize?: number): EmbeddingOutput;
 	queryEmbed?(query: string): Promise<number[]>;
+	close?(): void | Promise<void>;
 }
 
 export type LocalModelInitOptions = {
@@ -70,61 +73,108 @@ const queryCache = new LRUCache<string, Vector>({ max: QUERY_CACHE_MAX });
 const providerIds = new WeakMap<object, number>();
 let nextProviderId = 1;
 
-/**
- * Quarantine the exact ONNX file named by a "Protobuf parsing failed" init
- * error. A truncated cached model blocks local embeddings forever: the
- * downloader treats the existing file as complete, so every init re-parses
- * the same broken bytes. The extracted path is error-message CONTENT, so it
- * is only honored when it resolves inside the fastembed cache directory —
- * never rename an arbitrary file a dependency happens to mention. Atomic
- * rename; losing a concurrent-heal race (file already renamed/removed)
- * still returns true because a retry is safe either way.
- * @internal exported for tests
- */
-export async function quarantineCorruptModelFile(message: string, cacheDir?: string): Promise<boolean> {
-	const match = /Load model from (.+?\.onnx) failed:.*Protobuf parsing failed/i.exec(message);
-	if (!match) return false;
-	const modelFile = nodePath.resolve(match[1]);
-	const cacheRoot = nodePath.resolve(cacheDir ?? getFastembedCacheDir());
-	if (!modelFile.startsWith(cacheRoot + nodePath.sep)) return false;
-	try {
-		await fsp.rename(modelFile, `${modelFile}.corrupt-${Date.now()}`);
-		logger.warn("mnemopi: quarantined corrupt local embedding model; retrying init", { modelFile });
-	} catch {
-		// Concurrent heal or vanished file: the single retry stays safe. A
-		// rename that failed with the file still in place just makes the
-		// retry surface the original error again.
-	}
-	return true;
+/** The OMS CPU subprocess must not probe the GPU again after host-side fallback. */
+export function cpuLocalModelInitializer(options: LocalModelInitOptions): Promise<LocalEmbeddingModel> {
+	return loadLocalModel(options, openCpuEncoder);
 }
 
-/**
- * Shared local-model initializer: FlagEmbedding.init with a corrupt-cache heal.
- * A corrupt model blob (Protobuf parse failure) quarantines the file and
- * retries once; fastembed re-downloads any file missing from the model's
- * cache directory. Also the initializer the embed worker uses in its
- * subprocess; the in-process seam stays {@link setLocalModelInitializer}.
- *
- * The ONNX sessions fastembed builds here from the model cache carry the
- * embedding thread budget ({@link withEmbedSessionBudget}); it is off again by
- * the time this returns, and never touches a session built from anywhere else,
- * so a consumer sharing the same onnxruntime copy keeps its own defaults.
- */
 export async function defaultLocalModelInitializer(options: LocalModelInitOptions): Promise<LocalEmbeddingModel> {
-	const cacheDir = options.cacheDir ?? getFastembedCacheDir();
-	const initOptions = options.cacheDir === undefined ? { ...options, cacheDir } : options;
-	const { FlagEmbedding } = await loadFastembed();
-	return withEmbedSessionBudget(cacheDir, async () => {
+	const backend = process.env.MNEMOPI_EMBEDDING_BACKEND || "auto";
+	if (backend === "cpu") return cpuLocalModelInitializer(options);
+	if (backend === "dx12") {
+		throw new Error("MNEMOPI_EMBEDDING_BACKEND=dx12 requires the OMS host; standalone Mnemopi supports Vulkan only.");
+	}
+	if (backend !== "auto" && backend !== "slang") throw new Error(`Unknown MNEMOPI_EMBEDDING_BACKEND: ${backend}`);
+	const library = slangLibraryPath();
+	if (!library) {
+		if (backend === "auto") return cpuLocalModelInitializer(options);
+		throw new Error("Slang compiler not found. Set SLANG_DIR to the SDK root or put slangc on PATH.");
+	}
+
+	return loadLocalModel(options, async (modelPath, pooling) => {
 		try {
-			return await FlagEmbedding.init(initOptions);
+			return await openStandaloneGpu(library, modelPath, pooling, backend === "auto" ? options : undefined);
 		} catch (error) {
-			const message = error instanceof Error ? error.message : "";
-			if (/Protobuf parsing failed/i.test(message) && (await quarantineCorruptModelFile(message, cacheDir))) {
-				return FlagEmbedding.init(initOptions);
-			}
-			throw error;
+			// A missing or corrupt checkpoint needs repair, not a second decoder.
+			if (backend === "slang" || error instanceof OnnxDecodeError || isEnoent(error)) throw error;
+			logger.warn("mnemopi: Slang init failed; using CPU", { model: options.model, error: String(error) });
+			return openCpuEncoder(modelPath, pooling);
 		}
 	});
+}
+
+async function openStandaloneGpu(
+	library: string,
+	modelPath: string,
+	pooling: "cls" | "mean",
+	fallback: LocalModelInitOptions | undefined,
+): Promise<LocalEmbeddingModel> {
+	const encoder = await openSlangEncoder(library, modelPath, pooling);
+	let cpu: LocalEmbeddingModel | undefined;
+	let pending = Promise.resolve();
+	let closed = false;
+	return {
+		async *embed(texts, batchSize) {
+			if (closed) throw new Error("Slang encoder is closed");
+			// A runner owns one set of scratch buffers. Serialize device use and
+			// fallback, but never hold the queue while a consumer reads its rows.
+			const result = pending.then(async () => {
+				if (cpu) return cpu;
+				try {
+					return await encoder.embed(texts, batchSize);
+				} catch (error) {
+					if (!fallback || !(error instanceof SlangUnavailableError)) throw error;
+					logger.warn("mnemopi: Slang device unavailable; using CPU", {
+						model: fallback.model,
+						error: error.message,
+					});
+					cpu = await cpuLocalModelInitializer(fallback);
+					return cpu;
+				}
+			});
+			pending = result.then(
+				() => undefined,
+				() => undefined,
+			);
+			const rows = await result;
+			if (Array.isArray(rows)) yield rows;
+			else yield* rows.embed(texts, batchSize);
+		},
+		async close() {
+			if (closed) return;
+			closed = true;
+			await pending;
+			encoder.close();
+		},
+	};
+}
+
+/** Load the local encoder, repairing a missing or undecodable graph at most once. */
+async function loadLocalModel(
+	options: LocalModelInitOptions,
+	open: typeof openCpuEncoder,
+): Promise<LocalEmbeddingModel> {
+	const cacheDir = options.cacheDir ?? getFastembedCacheDir();
+	const source = await ensureEmbeddingModel(options.model, cacheDir);
+	try {
+		return await open(source.modelPath, source.pooling);
+	} catch (error) {
+		if (error instanceof OnnxDecodeError) {
+			// Use the resolved cache path, never a path extracted from decoder input or diagnostics.
+			const modelFile = source.modelPath;
+			try {
+				if (!(await fsp.lstat(source.directory)).isDirectory()) throw error;
+				await fsp.rename(modelFile, `${modelFile}.corrupt-${Date.now()}`);
+				logger.warn("mnemopi: quarantined corrupt local embedding model; retrying init", { modelFile });
+			} catch (renameError) {
+				if (!isEnoent(renameError)) throw renameError;
+			}
+		} else if (!isEnoent(error)) {
+			throw error;
+		}
+	}
+	const repaired = await ensureEmbeddingModel(options.model, cacheDir);
+	return open(repaired.modelPath, repaired.pooling);
 }
 
 function activeEmbeddingOptions() {
@@ -153,7 +203,8 @@ function queryCacheKey(text: string): string {
 	}
 	const model = defaultModel();
 	const apiUrl = active?.apiUrl ?? "";
-	return `${providerId}::${model}::${apiUrl}::${text}`;
+	// A batch with one cache miss may be a private source fragment, not a search query.
+	return `${providerId}::${model}::${apiUrl}::${Bun.SHA256.hash(text, "hex")}`;
 }
 
 function inTestRuntime(): boolean {
@@ -252,7 +303,7 @@ function defaultModel(): string {
  * Resolve the embedding model name for the currently active runtime scope.
  *
  * Reads (in order): the active provider's `model` from `withMnemopiRuntimeOptions`,
- * the `MNEMOPI_EMBEDDING_MODEL` env var, then the bundled fastembed default. Stored
+ * the `MNEMOPI_EMBEDDING_MODEL` env var, then the bundled default. Stored
  * alongside each row in `memory_embeddings.model` so migrations can re-embed when
  * the active model changes.
  */
@@ -303,7 +354,7 @@ export function embeddingDimFor(modelName: string): number {
 	return MODEL_DIMS[modelName] ?? 384;
 }
 
-/** Drain an embedding stream (a custom provider or fastembed) into a `Float32Array` matrix. */
+/** Drain an embedding stream into a `Float32Array` matrix. */
 async function collectMatrix(batches: EmbeddingOutput): Promise<EmbeddingMatrix> {
 	const rows: Vector[] = [];
 	for await (const batch of batches) {
@@ -316,7 +367,7 @@ async function collectMatrix(batches: EmbeddingOutput): Promise<EmbeddingMatrix>
 	return rows;
 }
 
-const KNOWN_MODEL_NAMES: Record<string, string> = {
+const KNOWN_MODEL_NAMES: Record<string, StandardEmbeddingModel> = {
 	"BAAI/bge-small-en-v1.5": "fast-bge-small-en-v1.5",
 	"BAAI/bge-base-en-v1.5": "fast-bge-base-en-v1.5",
 	"BAAI/bge-small-en": "fast-bge-small-en",
@@ -325,13 +376,9 @@ const KNOWN_MODEL_NAMES: Record<string, string> = {
 	"intfloat/multilingual-e5-large": "fast-multilingual-e5-large",
 	"sentence-transformers/all-MiniLM-L6-v2": "fast-all-MiniLM-L6-v2",
 };
-/** The bundled fastembed model id for a model name, or `null` when fastembed has no local model for it. */
+/** The local cache ID for a configured model name, or `null` for an unsupported model. */
 export function fastembedModelName(modelName: string): StandardEmbeddingModel | null {
-	// Fastembed `EmbeddingModel` enum string values, inlined so resolving a model name
-	// (and `available()`) never imports `fastembed` — its module eagerly loads the
-	// `onnxruntime-node` native addon, which segfaults in some runtimes.
-	const id = KNOWN_MODEL_NAMES[modelName];
-	return id === undefined ? null : (id as StandardEmbeddingModel);
+	return Object.hasOwn(KNOWN_MODEL_NAMES, modelName) ? KNOWN_MODEL_NAMES[modelName] : null;
 }
 
 async function getLocalModel(): Promise<LocalEmbeddingModel | null> {
@@ -351,7 +398,6 @@ async function getLocalModel(): Promise<LocalEmbeddingModel | null> {
 	}
 
 	const cacheDir = getFastembedCacheDir();
-	mkdirSync(cacheDir, { recursive: true });
 	const loading = localModelInitializer({
 		model: modelName,
 		cacheDir,
@@ -508,16 +554,24 @@ export const setEmbeddingProvider = setEmbeddingProviderForTests;
 
 export function setLocalModelInitializerForTests(initializer: LocalModelInitializer | null | undefined): void {
 	localModelInitializer = initializer ?? defaultLocalModelInitializer;
+	// Include loads that have not settled yet: a reset can race GPU startup.
+	for (const loading of localModelPromises.values()) {
+		void loading
+			.then(
+				model => model.close?.(),
+				() => undefined,
+			)
+			.catch(error => logger.warn("mnemopi: local encoder cleanup failed", { error: String(error) }));
+	}
 	localModelPromises.clear();
 	readyLocalModels.clear();
 	queryCache.clear();
 }
 
 /**
- * Override the function used to construct the local fastembed model the next
- * time `embed()` is called. Lets a host (e.g. the agent CLI) keep
- * `onnxruntime-node` out of its own address space by routing every fastembed
- * load + inference through a dedicated subprocess. Same wipe semantics as the
+ * Override the function used to construct the local model the next time `embed()`
+ * is called. Hosts can route loading and inference through a dedicated worker
+ * to avoid blocking the main event loop. Same wipe semantics as the
  * `*ForTests` form: clears the cached model promise and the query cache so
  * subsequent embeds run through the new initializer immediately.
  */
@@ -525,11 +579,8 @@ export const setLocalModelInitializer = setLocalModelInitializerForTests;
 
 export function resetEmbeddingProviderForTests(): void {
 	providerOverride = null;
-	localModelPromises.clear();
-	readyLocalModels.clear();
-	localModelInitializer = defaultLocalModelInitializer;
+	setLocalModelInitializerForTests(null);
 	apiCallCount = 0;
-	queryCache.clear();
 }
 
 export const resetEmbeddingStateForTests = resetEmbeddingProviderForTests;
@@ -608,8 +659,8 @@ export async function embed(texts: readonly string[]): Promise<EmbeddingMatrix |
 	if (isApiModel(defaultModel())) {
 		return embedApi(texts);
 	}
-	if (texts.length === 1) {
-		const key = queryCacheKey(texts[0] ?? "");
+	const key = texts.length === 1 ? queryCacheKey(texts[0] ?? "") : undefined;
+	if (key !== undefined) {
 		const cached = queryCache.get(key);
 		if (cached !== undefined) {
 			return [cached];
@@ -621,10 +672,10 @@ export async function embed(texts: readonly string[]): Promise<EmbeddingMatrix |
 	}
 	try {
 		const vectors = await withLoopPhase("mnemopi.embed", () => collectMatrix(model.embed([...texts])));
-		if (vectors.length === 1) {
+		if (key !== undefined && vectors.length === 1) {
 			const vector = vectors[0];
 			if (vector !== undefined) {
-				queryCache.set(queryCacheKey(texts[0] ?? ""), vector);
+				queryCache.set(key, vector);
 			}
 		}
 		return vectors;

@@ -3,13 +3,13 @@
  *
  * The Kokoro TTS worker crash-loops with `exit code 7`, but every worker
  * subprocess was spawned with `stderr: "ignore"` — so the native crash message
- * (ONNX Runtime traceback, glibc assertion, segfault details) was discarded
+ * (device failure, glibc assertion, segfault details) was discarded
  * and the parent only ever logged `tts subprocess exited with code 7`, with no
  * way to diagnose what actually blew up.
  *
- * The fix pipes stderr without starting a live read while the worker is idle;
- * after `onExit`, it drains the pipe, keeps the last 16 KiB in a bounded ring,
- * and appends that tail to the `Error` surfaced to `onError` handlers. These
+ * The fix captures stderr in a file without starting a live read while the worker
+ * is idle. After `onExit`, it reads the last 16 KiB and appends that tail to
+ * the `Error` surfaced to `onError` handlers. These
  * tests pin that contract so the exit-code-7 crash (and the next one) actually
  * shows up in `~/.oms/logs/oms.log` without regressing idle-worker shutdown.
  */
@@ -84,9 +84,9 @@ afterEach(() => {
 describe("issue #4324 — worker subprocess stderr survives to the exit error", () => {
 	it("surfaces stderr in the onExit error when the worker exits non-zero", async () => {
 		const stderr =
-			"onnxruntime[Native]: Non-zero status code returned while executing Add node.\n" +
+			"Vulkan: failed to submit inference commands.\n" +
 			"terminate called after throwing an instance of 'std::runtime_error'\n" +
-			"  what():  cudaMemcpy failed\n";
+			"  what():  vkQueueSubmit failed: VK_ERROR_DEVICE_LOST\n";
 		const worker = fakeWorkerSpawn();
 		const sub = createWorkerSubprocess<FakeWorkerOutbound>({ spawnCommand, env: {}, exitLabel: "tts subprocess" });
 		const error = firstWorkerError(sub);
@@ -96,14 +96,14 @@ describe("issue #4324 — worker subprocess stderr survives to the exit error", 
 		// The exit-code prefix is preserved so existing log parsers keep working.
 		expect(err.message).toStartWith("tts subprocess exited with code 7");
 		// The actual native crash reason must now be part of the error.
-		expect(err.message).toContain("onnxruntime[Native]");
-		expect(err.message).toContain("cudaMemcpy failed");
+		expect(err.message).toContain("Vulkan: failed to submit inference commands");
+		expect(err.message).toContain("vkQueueSubmit failed: VK_ERROR_DEVICE_LOST");
 	});
 
 	it("truncates a large stderr to the last ~16 KiB so a chatty runtime can't blow the parent up", async () => {
 		// Write well past the 16 KiB tail limit. A recognisable trailer must
 		// still land at the end so the diagnostic tail is what survives.
-		const trailer = "FATAL: onnxruntime session run failed\n";
+		const trailer = "FATAL: Kokoro synthesis failed\n";
 		const worker = fakeWorkerSpawn();
 		const sub = createWorkerSubprocess<FakeWorkerOutbound>({ spawnCommand, env: {}, exitLabel: "tts subprocess" });
 		const error = firstWorkerError(sub);
@@ -111,13 +111,13 @@ describe("issue #4324 — worker subprocess stderr survives to the exit error", 
 		worker.exit(7, null);
 		const err = await error;
 		// Trailer wins.
-		expect(err.message).toContain("FATAL: onnxruntime session run failed");
+		expect(err.message).toContain(trailer.trimEnd());
 		// Truncation happened — we did not append the whole 64 KiB.
 		expect(err.message.length).toBeLessThan(20_000);
 	});
 
 	it("does not surface intentional terminate() SIGKILLs as worker errors", async () => {
-		// Regression guard: piping stderr must not change the semantics of an
+		// Regression guard: capturing stderr must not change the semantics of an
 		// intentional teardown. The wrapper's `terminate()` flips
 		// `intentionalExit` then SIGKILLs — the error channel must stay quiet.
 		fakeWorkerSpawn();

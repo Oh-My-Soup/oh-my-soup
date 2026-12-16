@@ -11,19 +11,12 @@ export interface TtsLocalVoiceSpec {
 	label: string;
 }
 
-/**
- * A local (on-device, ONNX) text-to-speech model the worker can load. `repo` is
- * the Hugging Face model id loaded through `kokoro-js`
- * (`KokoroTTS.from_pretrained`), which runs on the same `@huggingface/transformers`
- * + `onnxruntime` runtime as the rest of the tiny-model stack and bundles the
- * misaki/espeak phonemizer Kokoro needs. `dtype` is the default ONNX precision
- * (overridable via `providers.tinyModelDtype`/`PI_TINY_DTYPE`).
- */
+/** An on-device speech model. `dtype` controls linear projections, not the checkpoint download. */
 export interface TtsLocalModelSpec {
 	key: string;
 	repo: string;
 	dtype: TinyModelDtype;
-	/** PCM sample rate the model emits; fallback only — the worker uses the value RawAudio reports. */
+	/** Mono PCM sample rate, in Hz. */
 	sampleRate: number;
 	label: string;
 	description: string;
@@ -55,20 +48,20 @@ export const KOKORO_VOICES: readonly TtsLocalVoiceSpec[] = [
 /** Default voice within the default model — Kokoro's flagship grade-A voice. */
 export const DEFAULT_TTS_VOICE = "af_heart";
 
-/**
- * Local TTS model registry. Kokoro-82M is the on-device SoTA tiny TTS (tops the
- * TTS Arena leaderboard); the `onnx-community` ONNX export runs through
- * `kokoro-js` on the shared transformers.js/onnxruntime worker. q8 keeps the
- * weights ~100 MB and CPU inference fast while preserving quality. One model
- * spans every voice/accent — language selection is a voice choice, not a
- * separate download.
- */
+export const KOKORO_SAMPLE_RATE = 24_000;
+export const KOKORO_WEIGHTS = "kokoro-v1_0.safetensors";
+
+export function kokoroVoiceFile(id: string): string {
+	return `voices/${id}.safetensors`;
+}
+
+/** The worker caches the checkpoint and the entire curated catalog for offline voice switching. */
 export const TTS_LOCAL_MODELS = [
 	{
 		key: "kokoro",
-		repo: "onnx-community/Kokoro-82M-v1.0-ONNX",
+		repo: "mlx-community/Kokoro-82M-bf16",
 		dtype: "q8",
-		sampleRate: 24_000,
+		sampleRate: KOKORO_SAMPLE_RATE,
 		label: "Kokoro-82M",
 		description: "Kokoro-82M neural TTS — SoTA on-device quality, multi-voice, fully local",
 		voices: KOKORO_VOICES,

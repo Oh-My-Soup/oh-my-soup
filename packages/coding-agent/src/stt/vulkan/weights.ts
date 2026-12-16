@@ -1,4 +1,4 @@
-import { decodeOnnx, type OnnxGraph, type OnnxNode, type OnnxTensor } from "../../mnemopi/onnx-reader";
+import { decodeOnnx, type OnnxGraph, type OnnxNode, type OnnxTensor } from "@oh-my-soup/pi-mnemopi/core/onnx-reader";
 
 // TensorProto.DataType values, also used by common.slang.
 const FLOAT = 1;

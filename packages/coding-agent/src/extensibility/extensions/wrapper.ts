@@ -461,6 +461,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							`A restricted folder (tools.restrictedFolders) asks in every approval mode.`,
 					);
 				}
+				if (resolved.source === "tool" && resolved.policy === "prompt" && resolved.override) {
+					throw new Error(
+						`Tool "${this.tool.name}" requires per-call approval but no interactive UI available.\n` +
+							`Reason: ${resolved.reason ?? "The tool requires explicit approval."}`,
+					);
+				}
 				throw new Error(
 					`Tool "${this.tool.name}" requires approval but no interactive UI available.\n` +
 						`Options:\n` +

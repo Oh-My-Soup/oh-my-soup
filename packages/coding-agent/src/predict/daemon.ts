@@ -14,16 +14,15 @@ import * as path from "node:path";
 import type { Database } from "bun:sqlite";
 import { type PredictedWord, TextPredictor } from "@oh-my-soup/pi-natives";
 import { getHistoryDbPath, getPredictStateDir, isEnoent, logger, VERSION } from "@oh-my-soup/pi-utils";
+import { GPU_IDLE_MS } from "../gpu/protocol";
 import { JsonLineServer } from "../subprocess/jsonl-server";
-import { endServiceThread, serveInThread } from "../subprocess/service-thread";
+import { endServiceThread, isDirectServiceThread, serveInThread } from "../subprocess/service-thread";
 import { openSqliteReadConnection } from "../tools/sqlite-reader";
 import { blendPredictions } from "./blend";
 import { readForeignPrompts } from "./foreign-history";
 import type { TextPredictMethod, TextPredictRequest, TextPredictResponse } from "./protocol";
 import { getSmolLmModelDir, smolLmWeightsReady } from "./smollm-weights";
 
-/** Exit after this long without a request; clients restart the daemon on demand. */
-const IDLE_EXIT_MS = 15 * 60_000;
 /**
  * Persist learned state once changes have been quiet this long. Each persist
  * rewrites the whole engine snapshot (~1 MB for ngram) plus `cursor.json`, so
@@ -214,23 +213,24 @@ class TextPredictDaemon {
 		// Shutdown drains busy work before the final snapshot and cursor write.
 		void this.#server.busy(() => this.#persistAll());
 	});
-	#server = new JsonLineServer<TextPredictRequest, TextPredictResponse>({
-		name: "text-predict",
-		cleanupLabel: "text-predict-daemon",
-		idleMs: IDLE_EXIT_MS,
-		onListening: this.#listening.resolve,
-		onExit: endServiceThread,
-		onRequest: (request, reply) =>
-			void this.#server.busy(() => this.#dispatch(request)).then(response => reply.send(response)),
-		beforeStop: () => this.#persistCadence.cancel(),
-		onStop: () => {
-			// A request draining after beforeStop can schedule another flush.
-			this.#persistCadence.cancel();
-			return this.#persistAll();
-		},
-	});
+	#server: JsonLineServer<TextPredictRequest, TextPredictResponse>;
 
-	constructor(agentDir: string) {
+	constructor(agentDir: string, idleMs: number) {
+		this.#server = new JsonLineServer<TextPredictRequest, TextPredictResponse>({
+			name: "text-predict",
+			cleanupLabel: "text-predict-daemon",
+			idleMs,
+			onListening: this.#listening.resolve,
+			onExit: endServiceThread,
+			onRequest: (request, reply) =>
+				void this.#server.busy(() => this.#dispatch(request)).then(response => reply.send(response)),
+			beforeStop: () => this.#persistCadence.cancel(),
+			onStop: () => {
+				// A request draining after beforeStop can schedule another flush.
+				this.#persistCadence.cancel();
+				return this.#persistAll();
+			},
+		});
 		this.#agentDir = agentDir;
 		this.#historyDbPath = getHistoryDbPath(agentDir);
 	}
@@ -386,7 +386,9 @@ class TextPredictDaemon {
 }
 
 export function startTextPredictThread(): void {
-	serveInThread(({ agentDir, endpoint }) => new TextPredictDaemon(agentDir).start(endpoint));
+	serveInThread(({ agentDir, endpoint, idleMs }) =>
+		new TextPredictDaemon(agentDir, Number(idleMs) || GPU_IDLE_MS).start(endpoint),
+	);
 }
 
-if (!Bun.isMainThread && Bun.main === import.meta.path) startTextPredictThread();
+if (isDirectServiceThread(import.meta.path)) startTextPredictThread();

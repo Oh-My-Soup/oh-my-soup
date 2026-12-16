@@ -1,4 +1,7 @@
-import { combine, register } from "../config/registry";
+import { setDiffGpuIdleMs } from "@oh-my-soup/pi-natives";
+import { combine, effect, register } from "../config/registry";
+import { configureGpuIdle } from "../gpu/idle";
+import { GPU_IDLE_MS } from "../gpu/protocol";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgBashEnabled } from "../exec/settings";
 import { cfgEditMode } from "../edit/settings";
@@ -1107,6 +1110,73 @@ export const cfgOutEnabled = register({
 	},
 });
 
+export const cfgGpuEnabled = register({
+	id: "gpu.enabled",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "GPU Compute",
+		description: "Enable numeric tools with GPU acceleration and CPU fallback.",
+	},
+});
+
+export const cfgGpuIdleMinutes = register({
+	id: "gpu.idleMinutes",
+	type: "number",
+	default: GPU_IDLE_MS / 60_000,
+	validate: raw => {
+		if (raw == null) return;
+		if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 || raw > 1440) {
+			throw new Error("gpu.idleMinutes must be a whole number from 1 to 1440.");
+		}
+	},
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "GPU Idle Timeout",
+		description:
+			"Release GPU resources after this many idle minutes (1–1440). Running jobs and live streams stay active.",
+		options: [1, 5, 10, 15, 30, 60, 120, 240, 1440].map(minutes => ({
+			value: String(minutes),
+			label: `${minutes} min`,
+		})),
+	},
+});
+
+effect(cfgGpuIdleMinutes, minutes => {
+	const ms = minutes * 60_000;
+	configureGpuIdle(ms);
+	setDiffGpuIdleMs(ms);
+});
+
+export const cfgGpuProgrammable = register({
+	id: "gpu.programmable",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Custom GPU Expressions",
+		description:
+			"Allow the gpu_kernel tool to run bounded numeric expressions. Requires GPU Compute. No raw shaders or file access.",
+	},
+});
+
+export const cfgGpuRequireApproval = register({
+	id: "gpu.requireApproval",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Require GPU Expression Approval",
+		description:
+			"Ask before every custom expression, including CPU fallback. Off follows normal exec permissions and may run without prompting. Explicit deny always wins.",
+	},
+});
+
 // Tool execution
 export const cfgToolsIntentTracing = register({
 	id: "tools.intentTracing",
@@ -1368,6 +1438,8 @@ export const cfgBuiltinToolGates = combine({
 	find: cfgFindEnabled,
 	github: cfgGithubEnabled,
 	glob: cfgGlobEnabled,
+	gpu: cfgGpuEnabled,
+	gpuProgrammable: cfgGpuProgrammable,
 	grep: cfgGrepEnabled,
 	ida: cfgIdaAvailable,
 	launch: cfgLaunchEnabled,

@@ -3,8 +3,14 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { acquireFileLock, type FileLockHandle, getFastembedRuntimeDir, isEnoent, logger } from "@oh-my-soup/pi-utils";
 import { writeFileAtomically } from "../utils/atomic-file";
-import { compileSlang } from "./slang-compiler";
-import { groupsY, type Kernel, kernels, type SlangPlan, type SlangRunner } from "./slang-plan";
+import { compileSlang } from "@oh-my-soup/pi-mnemopi/core/slang-compiler";
+import {
+	groupsY,
+	type Kernel,
+	kernels,
+	type SlangPlan,
+	type SlangRunner,
+} from "@oh-my-soup/pi-mnemopi/core/slang-plan";
 
 const symbols = {
 	cuInit: { args: ["u32"], returns: "i32" },

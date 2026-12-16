@@ -39,12 +39,12 @@ describe("ModelDownloadActivity", () => {
 
 		downloads.observe({ modelKey: "m", status: "progress", file: "config.json", loaded: 50, total: 50 });
 		now.mockReturnValue(2_000);
-		downloads.observe({ modelKey: "m", status: "download", name: "repo", file: "onnx/model.onnx" });
-		downloads.observe({ modelKey: "m", status: "progress", file: "onnx/model.onnx", loaded: 150, total: 950 });
+		downloads.observe({ modelKey: "m", status: "download", name: "repo", file: "model.safetensors" });
+		downloads.observe({ modelKey: "m", status: "progress", file: "model.safetensors", loaded: 150, total: 950 });
 		downloads.observe({ modelKey: "m", status: "ready" });
 
 		expect(recorder.activities).toMatchObject([
-			{ label: "LFM2.5 230M", detail: "model.onnx", loaded: 200, total: 1000, state: "running" },
+			{ label: "LFM2.5 230M", detail: "model.safetensors", loaded: 200, total: 1000, state: "running" },
 			{ label: "LFM2.5 230M", state: "done" },
 		]);
 	});
@@ -55,10 +55,10 @@ describe("ModelDownloadActivity", () => {
 		stop = recorder.stop;
 		const downloads = new ModelDownloadActivity(() => "Kokoro-82M");
 
-		downloads.observe({ modelKey: "m", status: "initiate", name: "kokoro-js@1.2.1" });
+		downloads.observe({ modelKey: "m", status: "initiate", name: "phonemizer@1.2.1" });
 		downloads.observe({ modelKey: "m", status: "error" }, "bun install exited 1");
 
-		expect(recorder.activities.at(0)?.detail).toBe("installing kokoro-js@1.2.1");
+		expect(recorder.activities.at(0)?.detail).toBe("installing phonemizer@1.2.1");
 		expect(recorder.activities.at(-1)).toMatchObject({ state: "failed", error: "bun install exited 1" });
 	});
 

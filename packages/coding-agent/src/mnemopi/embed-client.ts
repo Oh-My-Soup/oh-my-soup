@@ -1,8 +1,12 @@
 import * as path from "node:path";
+import { Worker } from "node:worker_threads";
 import { isFastembedModelCached } from "@oh-my-soup/pi-mnemopi/core/fastembed-model-cache";
+import { getMnemopiRuntimeOptions } from "@oh-my-soup/pi-mnemopi/core/runtime-options";
+import { slangLibraryPath } from "@oh-my-soup/pi-mnemopi/core/slang-path";
 import { getFastembedCacheDir, logger, toError, workerHostEntry } from "@oh-my-soup/pi-utils";
 import { SLANG_EMBED_WORKER_ARG } from "../cli/worker-selectors";
 import { trackDownload } from "../downloads/activity";
+import { GpuIdleTimer } from "../gpu/idle";
 import { wrapRefCountedSubprocess } from "../subprocess/model-worker-host";
 import {
 	createWorkerSubprocess,
@@ -17,10 +21,10 @@ import type {
 	MnemopiEmbedModelId,
 	MnemopiEmbedWorkerInbound,
 	MnemopiEmbedWorkerOutbound,
+	SlangWorkerData,
 	SlangWorkerInbound,
 	SlangWorkerOutbound,
 } from "./embed-protocol";
-import { slangLibraryPath } from "./slang-path";
 
 export type MnemopiEmbedWorkerHandle = RefCountedWorkerHandle<MnemopiEmbedWorkerInbound, MnemopiEmbedWorkerOutbound>;
 type WorkerFactory = (model: MnemopiEmbedModelId, cacheDir: string | undefined) => MnemopiEmbedWorkerHandle;
@@ -35,12 +39,14 @@ interface KeyedWorker {
 	key: string;
 	model: string;
 	cacheDir: string | undefined;
-	backend: "slang" | "dx12" | "fastembed" | "auto";
+	backend: "slang" | "dx12" | "cpu" | "auto";
+	library: string | undefined;
 	pending: Map<string, PendingRequest>;
 	handle?: MnemopiEmbedWorkerHandle;
 	unsubscribe?: () => void;
 	initialized?: Promise<EmbeddingModel | null>;
-	idleTimer?: Timer;
+	loaded?: boolean;
+	idleTimer: GpuIdleTimer;
 }
 
 /** Only exhausted GPU runners may replay a pending batch on CPU. */
@@ -49,12 +55,11 @@ class RetryOnCpu extends Error {}
 const EMBED_REQUEST_TIMEOUT_MS = 120_000;
 const SLANG_STARTUP_TIMEOUT_MS = 120_000;
 const SLANG_SHUTDOWN_TIMEOUT_MS = 5_000;
-const EMBED_IDLE_MS = 15 * 60_000;
 
-/** Only this child may load native onnxruntime; its Windows finalizer crashes Bun (#3031). */
+/** Keep blocking CPU inference off the agent's event loop. */
 export const MNEMOPI_EMBED_WORKER_ARG = "__oms_worker_mnemopi_embed";
 
-/** The child inherits HF_ENDPOINT, proxy settings and the runtime-install knobs. */
+/** The child inherits model download and proxy settings. */
 export function createMnemopiEmbedSubprocess(): SpawnedSubprocess<MnemopiEmbedWorkerOutbound> {
 	return createWorkerSubprocess<MnemopiEmbedWorkerOutbound>({
 		spawnCommand: resolveWorkerSpawnCmd(MNEMOPI_EMBED_WORKER_ARG),
@@ -64,17 +69,21 @@ export function createMnemopiEmbedSubprocess(): SpawnedSubprocess<MnemopiEmbedWo
 	});
 }
 
-function createFastembedWorker(): MnemopiEmbedWorkerHandle {
+function createCpuWorker(): MnemopiEmbedWorkerHandle {
 	return wrapRefCountedSubprocess(createMnemopiEmbedSubprocess(), "mnemopi-embed");
 }
 
 /** Start a dedicated thread. The GPU library loads only on the first model request. */
 export function createSlangEmbedWorker(): MnemopiEmbedWorkerHandle {
+	return spawnSlangEmbedWorker(slangLibraryPath());
+}
+
+function spawnSlangEmbedWorker(library: string | undefined): MnemopiEmbedWorkerHandle {
 	const entry = workerHostEntry();
-	const thread = entry
-		? new Worker(entry, { type: "module", argv: [SLANG_EMBED_WORKER_ARG] })
-		: new Worker(new URL("./slang-worker.ts", import.meta.url).href, { type: "module" });
-	thread.unref();
+	const thread = new Worker(entry ?? new URL("./slang-worker.ts", import.meta.url), {
+		argv: entry ? [SLANG_EMBED_WORKER_ARG] : [],
+		workerData: { library } satisfies SlangWorkerData,
+	});
 	const closed = Promise.withResolvers<void>();
 	const errors = new Set<(error: Error) => void>();
 	const messages = new Set<(message: MnemopiEmbedWorkerOutbound) => void>();
@@ -86,17 +95,14 @@ export function createSlangEmbedWorker(): MnemopiEmbedWorkerHandle {
 		clearTimeout(startup);
 		for (const handler of errors) handler(error);
 	};
-	thread.addEventListener("error", event =>
-		fail(event.error instanceof Error ? event.error : new Error(event.message)),
-	);
-	thread.addEventListener("messageerror", () => fail(new Error("Slang worker message could not be decoded")));
-	thread.addEventListener("close", event => {
+	thread.on("error", error => fail(toError(error)));
+	thread.on("messageerror", () => fail(new Error("Slang worker message could not be decoded")));
+	thread.once("exit", code => {
 		exited = true;
 		closed.resolve();
-		if (!stopped) fail(new Error(`Slang worker exited with code ${event.code}`));
+		if (!stopped) fail(new Error(`Slang worker exited with code ${code}`));
 	});
-	thread.addEventListener("message", (event: MessageEvent<SlangWorkerOutbound>) => {
-		const message = event.data;
+	thread.on("message", (message: SlangWorkerOutbound) => {
 		if (message.type === "stopped") {
 			stopped = true;
 			return;
@@ -111,6 +117,11 @@ export function createSlangEmbedWorker(): MnemopiEmbedWorkerHandle {
 		if (message.type !== "log" && message.type !== "pong") clearTimeout(startup);
 		for (const handler of messages) handler(message);
 	});
+	thread.unref();
+	const forceStop = () => {
+		thread.unref();
+		void thread.terminate().catch(error => logger.debug("mnemopi-embed: Slang termination failed", { error }));
+	};
 	return {
 		send: message => thread.postMessage(message),
 		onMessage(handler) {
@@ -130,16 +141,14 @@ export function createSlangEmbedWorker(): MnemopiEmbedWorkerHandle {
 			// Let the thread release its GPU resources before exiting. Never join
 			// indefinitely on a native call that has stopped servicing messages.
 			const timer = setTimeout(() => {
-				thread.unref();
-				thread.terminate();
+				forceStop();
 				closed.resolve();
 			}, SLANG_SHUTDOWN_TIMEOUT_MS);
 			try {
 				thread.postMessage({ type: "shutdown", id: "shutdown" } satisfies SlangWorkerInbound);
 				await closed.promise;
 			} catch (error) {
-				thread.unref();
-				thread.terminate();
+				forceStop();
 				throw error;
 			} finally {
 				clearTimeout(timer);
@@ -154,33 +163,38 @@ export class MnemopiEmbedClient {
 	#nextRequestId = 0;
 	#factory?: WorkerFactory;
 	#requestTimeoutMs: number;
-	#idleMs: number;
+	#idleMs?: number;
 
 	constructor(
 		factory?: WorkerFactory,
 		requestTimeoutMs = EMBED_REQUEST_TIMEOUT_MS,
-		idleMs = Number(process.env.OMS_MNEMOPI_EMBED_IDLE_MS) || EMBED_IDLE_MS,
+		idleMs: number | undefined = Number(process.env.OMS_MNEMOPI_EMBED_IDLE_MS) || undefined,
 	) {
 		this.#factory = factory;
 		this.#requestTimeoutMs = requestTimeoutMs;
 		this.#idleMs = idleMs;
 	}
 
-	#worker(model: string, cacheDir: string | undefined): KeyedWorker {
+	#worker(model: string, cacheDir: string | undefined, loadedOnly = false): KeyedWorker {
 		const backend = process.env.MNEMOPI_EMBEDDING_BACKEND || "auto";
-		if (backend !== "slang" && backend !== "dx12" && backend !== "auto" && backend !== "fastembed") {
+		if (backend !== "slang" && backend !== "dx12" && backend !== "auto" && backend !== "cpu") {
 			throw new Error(`Unknown MNEMOPI_EMBEDDING_BACKEND: ${backend}`);
 		}
 		const directory = path.resolve(cacheDir ?? getFastembedCacheDir());
 		const key = `${backend}\u0000${model}\u0000${directory}`;
 		const existing = this.#workers.get(key);
+		if (loadedOnly && !existing?.loaded) throw new Error("mnemopi embedding worker is not loaded");
 		if (existing) return existing;
+		// Compiled workers may not see the SDK on the parent process's search path.
+		const library = this.#factory || backend === "cpu" ? undefined : slangLibraryPath();
 		const worker: KeyedWorker = {
 			key,
 			model,
 			cacheDir: this.#factory ? cacheDir : directory,
-			backend: backend === "auto" && (this.#factory || !slangLibraryPath()) ? "fastembed" : backend,
+			backend: backend === "auto" && !library ? "cpu" : backend,
+			library,
 			pending: new Map(),
+			idleTimer: new GpuIdleTimer(),
 		};
 		this.#workers.set(key, worker);
 		return worker;
@@ -201,9 +215,9 @@ export class MnemopiEmbedClient {
 				await this.#init(worker);
 			} catch (error) {
 				if (worker.backend !== "auto" || this.#workers.get(worker.key) !== worker) throw error;
-				logger.warn("mnemopi-embed: Slang init failed; using FastEmbed", { model, error: toError(error).message });
+				logger.warn("mnemopi-embed: Slang init failed; using CPU", { model, error: toError(error).message });
 				await this.#disconnect(worker, toError(error));
-				worker.backend = "fastembed";
+				worker.backend = "cpu";
 				await this.#init(worker);
 			}
 			tracker?.done();
@@ -234,11 +248,14 @@ export class MnemopiEmbedClient {
 		batchSize: number | undefined,
 	): AsyncIterable<number[][]> {
 		// A cached wrapper survives idle eviction. Auto must reselect a backend on first use.
-		const worker = this.#worker(model, cacheDir);
+		// A replacement worker can download a missing or damaged checkpoint. A
+		// warm-only caller must use this live handle or abstain, even on GPU failure.
+		const loadedOnly = getMnemopiRuntimeOptions()?.embeddings?.allowLocalLoad?.() === false;
+		const worker = this.#worker(model, cacheDir, loadedOnly);
 		const timer = this.#deadline(worker);
 		let vectors: number[][];
 		try {
-			if (worker.backend === "auto" && !(await this.initialize(model, cacheDir))) {
+			if (!loadedOnly && worker.backend === "auto" && !(await this.initialize(model, cacheDir))) {
 				throw new Error(`Failed to initialize embedding model ${model}`);
 			}
 			const message = {
@@ -253,7 +270,7 @@ export class MnemopiEmbedClient {
 			try {
 				reply = await this.#request(worker, message);
 			} catch (error) {
-				if (!(error instanceof RetryOnCpu)) throw error;
+				if (loadedOnly || !(error instanceof RetryOnCpu)) throw error;
 				reply = await this.#request(worker, message);
 			}
 			if (reply.type !== "vectors") throw new Error(`Expected embedding vectors, got ${reply.type}`);
@@ -289,22 +306,23 @@ export class MnemopiEmbedClient {
 	#connect(worker: KeyedWorker): MnemopiEmbedWorkerHandle {
 		const handle = this.#factory
 			? this.#factory(worker.model, worker.cacheDir)
-			: worker.backend === "fastembed"
-				? createFastembedWorker()
-				: createSlangEmbedWorker();
+			: worker.backend === "cpu"
+				? createCpuWorker()
+				: spawnSlangEmbedWorker(worker.library);
 		const unsubscribeMessage = handle.onMessage(message => {
 			if (message.type === "log") return logWorkerMessage(message);
 			if (message.type === "error" && message.gpuUnavailable && worker.backend === "auto") {
 				// Every outstanding batch on this thread shares the failed device.
 				// Switch once, then let each caller replay its own batch on the same CPU child.
-				logger.warn("mnemopi-embed: GPU runners unavailable; using FastEmbed", {
+				logger.warn("mnemopi-embed: GPU runners unavailable; using CPU", {
 					model: worker.model,
 					error: message.error,
 				});
-				worker.backend = "fastembed";
+				worker.backend = "cpu";
 				void this.#disconnect(worker, new RetryOnCpu(message.error));
 				return;
 			}
+			if (message.type === "ready" || message.type === "vectors") worker.loaded = true;
 			const pending = worker.pending.get(message.id);
 			if (message.type === "error") pending?.reject(new Error(message.error));
 			else pending?.resolve(message);
@@ -327,7 +345,7 @@ export class MnemopiEmbedClient {
 		const pending = Promise.withResolvers<WorkerReply>();
 		// Headless recall must hold the event loop until the last request settles (#12067).
 		if (!worker.pending.size) {
-			clearTimeout(worker.idleTimer);
+			worker.idleTimer.clear();
 			handle.ref();
 		}
 		worker.pending.set(message.id, pending);
@@ -337,19 +355,16 @@ export class MnemopiEmbedClient {
 		} finally {
 			if (worker.pending.delete(message.id) && !worker.pending.size) {
 				handle.unref();
-				worker.idleTimer = setTimeout(
-					() => void this.#drop(worker, new Error("mnemopi embed worker idle")),
-					this.#idleMs,
-				);
-				worker.idleTimer.unref();
+				worker.idleTimer.arm(() => void this.#drop(worker, new Error("mnemopi embed worker idle")), this.#idleMs);
 			}
 		}
 	}
 
 	async #disconnect(worker: KeyedWorker, error: Error): Promise<void> {
-		clearTimeout(worker.idleTimer);
+		worker.idleTimer.clear();
 		const handle = worker.handle;
 		worker.handle = undefined;
+		worker.loaded = false;
 		worker.unsubscribe?.();
 		worker.unsubscribe = undefined;
 		for (const request of worker.pending.values()) request.reject(error);
@@ -375,13 +390,13 @@ export async function shutdownMnemopiEmbedClient(): Promise<void> {
 	await mnemopiEmbedClient.terminate();
 }
 
-/** Exercise both transports without requiring a GPU, model downloads or native ORT. */
+/** Exercise both transports without requiring a GPU or model downloads. */
 export async function smokeTestMnemopiEmbedWorker({
 	timeoutMs = SMOKE_TEST_TIMEOUT_MS,
 }: {
 	timeoutMs?: number;
 } = {}): Promise<void> {
-	for (const factory of [createFastembedWorker, createSlangEmbedWorker]) {
+	for (const factory of [createCpuWorker, createSlangEmbedWorker]) {
 		const client = new MnemopiEmbedClient(factory, timeoutMs);
 		try {
 			await client.ping("smoke");

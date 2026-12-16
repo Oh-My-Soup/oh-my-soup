@@ -1,11 +1,12 @@
 import { editInspect } from "@oh-my-soup/pi-natives";
-import { isRecord, stringProperty } from "@oh-my-soup/pi-utils";
+import { isRecord, sanitizeText, stringProperty } from "@oh-my-soup/pi-utils";
 import { resolveToCwd } from "../tools/path-utils";
 import type { ClientBridgePermissionOption } from "./client-bridge";
 
 /** Tools that require user permission before execution when an ACP client is connected. */
 export const PERMISSION_REQUIRED_TOOLS: Record<string, true> = {
 	bash: true,
+	gpu_kernel: true,
 	edit: true,
 	delete: true,
 	move: true,
@@ -18,6 +19,10 @@ export const PERMISSION_OPTIONS: ClientBridgePermissionOption[] = [
 	{ optionId: "reject_once", name: "Reject", kind: "reject_once" },
 	{ optionId: "reject_always", name: "Always reject", kind: "reject_always" },
 ];
+
+export const PERMISSION_ONCE_OPTIONS = PERMISSION_OPTIONS.filter(
+	option => option.kind === "allow_once" || option.kind === "reject_once",
+);
 
 /** Permission options indexed by their wire identifiers; unknown IDs miss and fail closed. */
 export const PERMISSION_OPTIONS_BY_ID = new Map(PERMISSION_OPTIONS.map(option => [option.optionId, option]));
@@ -53,6 +58,10 @@ export function getPermissionIntent(
 	if (toolName === "bash") {
 		const command = stringProperty(input, "command")?.slice(0, 80);
 		return { toolName, title: command || toolName, cacheKey: toolName };
+	}
+	if (toolName === "gpu_kernel") {
+		const expression = sanitizeText(stringProperty(input, "expression") ?? "").replace(/[\t\n]+/g, " ");
+		return { toolName, title: `Run GPU expression: ${expression}`, cacheKey: toolName };
 	}
 	if (toolName === "delete") {
 		const filePath = stringProperty(input, "path");

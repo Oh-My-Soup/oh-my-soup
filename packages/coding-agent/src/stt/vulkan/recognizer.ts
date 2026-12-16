@@ -1,7 +1,8 @@
-import type { SherpaSttModelSpec } from "../models";
-import type { SherpaOfflineRecognizer, SherpaOnlineRecognizer, SherpaOnlineStream } from "../sherpa-runtime";
+import type { TransducerSttModelSpec } from "../models";
+import type * as Recognizer from "../recognizer-types";
 import { commonKernels } from "./common";
 import commonSource from "./common.slang" with { type: "text" };
+import { openSpeechCpu } from "./cpu";
 import { Encoder, encoderKernels } from "./encoder";
 import encoderSource from "./encoder.slang" with { type: "text" };
 import { melFeatures, OnlineFeatures } from "./features";
@@ -98,7 +99,7 @@ class OfflineStream {
 	}
 }
 
-class OfflineRecognizer implements SherpaOfflineRecognizer {
+class OfflineRecognizer implements Recognizer.OfflineRecognizer {
 	constructor(readonly network: SpeechNetwork) {}
 
 	createStream(): OfflineStream {
@@ -124,7 +125,7 @@ class OfflineRecognizer implements SherpaOfflineRecognizer {
 	}
 }
 
-class OnlineStream implements SherpaOnlineStream {
+class OnlineStream implements Recognizer.OnlineStream {
 	readonly features = new OnlineFeatures();
 	snapshot?: Float32Array;
 	finished = false;
@@ -142,9 +143,9 @@ class OnlineStream implements SherpaOnlineStream {
 	}
 }
 
-class OnlineRecognizer implements SherpaOnlineRecognizer {
+class OnlineRecognizer implements Recognizer.OnlineRecognizer {
 	// The worker owns stream lifetimes. A cancelled session must not be kept
-	// alive just because its cache is still resident on the GPU.
+	// alive just because its cache is still resident on the device.
 	#resident: WeakRef<OnlineStream> | undefined;
 
 	constructor(readonly network: SpeechNetwork) {}
@@ -183,7 +184,7 @@ class OnlineRecognizer implements SherpaOnlineRecognizer {
 	}
 
 	isEndpoint(stream: OnlineStream): boolean {
-		// Sherpa's three default endpoint rules, in 10 ms feature frames.
+		// In 10 ms frames: 2.4 s silence, 1.2 s after speech, or 20 s total.
 		const silence = stream.trailingBlanks * SUBSAMPLING;
 		return silence >= 240 || (stream.frames > silence && silence >= 120) || stream.frames >= 2000;
 	}
@@ -197,14 +198,15 @@ class OnlineRecognizer implements SherpaOnlineRecognizer {
 	}
 }
 
-type SpeechRecognizer =
-	| { mode: "online"; recognizer: SherpaOnlineRecognizer; device: string }
-	| { mode: "offline"; recognizer: SherpaOfflineRecognizer; device: string };
+export type SpeechRecognizer =
+	| { mode: "online"; recognizer: Recognizer.OnlineRecognizer; device: string }
+	| { mode: "offline"; recognizer: Recognizer.OfflineRecognizer; device: string };
 
 /** Load the shipped NeMo transducer graphs once, retaining only device weights and tensor offsets. */
 export async function openSpeechRecognizer(
-	files: SherpaSttModelSpec["files"],
+	files: TransducerSttModelSpec["files"],
 	online: boolean,
+	device: "cpu" | "vulkan" = "vulkan",
 ): Promise<SpeechRecognizer> {
 	const maxFrames = online ? ONLINE_WINDOW : OFFLINE_FRAMES;
 	const maxRows = online ? ONLINE_SHIFT / SUBSAMPLING : Math.ceil(maxFrames / SUBSAMPLING);
@@ -219,13 +221,18 @@ export async function openSpeechRecognizer(
 	const encoder = new Encoder(weights, enc, online, maxRows);
 	const transducer = new Transducer(weights, decoder, joiner, online, maxRows);
 	const stateOffset = Math.max(16384, maxFrames * MEL_BINS);
-	const gpu = openSpeechGpu(
-		weights.finish(),
-		weights.scratchWords,
-		stateOffset + encoder.stateWords + transducer.stateWords,
-		[commonSource, subsampleSource, encoderSource, transducerSource].join("\n"),
-		[...commonKernels, ...subsampleKernels, ...encoderKernels, ...transducerKernels],
-	);
+	const ioWords = stateOffset + encoder.stateWords + transducer.stateWords;
+	const packed = weights.finish();
+	const gpu =
+		device === "cpu"
+			? openSpeechCpu(packed, weights.scratchWords, ioWords)
+			: openSpeechGpu(
+					packed,
+					weights.scratchWords,
+					ioWords,
+					[commonSource, subsampleSource, encoderSource, transducerSource].join("\n"),
+					[...commonKernels, ...subsampleKernels, ...encoderKernels, ...transducerKernels],
+				);
 	const network = new SpeechNetwork(gpu, subsample, encoder, transducer, symbols, stateOffset);
 	return online
 		? { mode: "online", recognizer: new OnlineRecognizer(network), device: gpu.name }

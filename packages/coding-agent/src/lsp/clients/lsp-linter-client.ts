@@ -6,7 +6,7 @@ import { untilAborted } from "@oh-my-soup/pi-utils";
 import { getOrCreateClient, notifySaved, sendRequest, syncContent } from "../../lsp/client";
 import { applyTextEditsToString } from "../../lsp/edits";
 import { resolveFormatOptions } from "../../lsp/format-options";
-import type { Diagnostic, LinterClient, LspClient, ServerConfig, TextEdit } from "../../lsp/types";
+import type { Diagnostic, DiagnosticCoverage, LinterClient, LspClient, ServerConfig, TextEdit } from "../../lsp/types";
 import { fileToUri } from "../../lsp/utils";
 
 /**
@@ -59,7 +59,10 @@ export class LspLinterClient implements LinterClient {
 		return applyTextEditsToString(content, edits);
 	}
 
-	async lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]> {
+	async lint(filePath: string, signal?: AbortSignal, coverage?: DiagnosticCoverage): Promise<Diagnostic[]> {
+		// This adapter can return a cached publish or an empty timeout fallback. Only the
+		// native LSP diagnostics pipeline synchronizes and verifies the document version.
+		if (coverage) coverage.incomplete = true;
 		const client = await this.#getClient(signal);
 		const uri = fileToUri(filePath);
 

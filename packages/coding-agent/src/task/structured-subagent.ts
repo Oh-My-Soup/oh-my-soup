@@ -32,6 +32,7 @@ import type { CustomTool } from "../extensibility/custom-tools/types";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
+import { captureDelegatedChanges, rewardOwner } from "../mnemopi/delegated-change";
 import { loadOverallPlanReference } from "../plan-mode/plan-handoff";
 import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" with { type: "text" };
 import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.md" with { type: "text" };
@@ -289,7 +290,15 @@ export class StructuredSubagentError extends Error {
 }
 
 const PLAN_MODE_TOOLS: readonly string[] = ["read", "grep", "glob", "web_search"];
-const OPTIONAL_PLAN_MODE_TOOLS: readonly string[] = ["ast_grep", "slice", "impact", "context"];
+const OPTIONAL_PLAN_MODE_TOOLS: readonly string[] = [
+	"ast_grep",
+	"slice",
+	"impact",
+	"context",
+	"digest",
+	"survey",
+	"changes",
+];
 
 function parentToolNames(session: ToolSession): string[] {
 	const names =
@@ -1004,6 +1013,7 @@ function buildExecutorOptions(
 		parentArtifactManager: preparedSession ? undefined : (session.getArtifactManager?.() ?? undefined),
 		parentHindsightSessionState: session.getHindsightSessionState?.(),
 		parentMnemopiSessionState: session.getMnemopiSessionState?.(),
+		onDelegatedChange: captureDelegatedChanges(session, policy),
 		onRelease:
 			preparedSession !== undefined && lease.temporary
 				? async () => {
@@ -1189,6 +1199,8 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		});
 		if (policy.preparedSession === undefined) await refreshSkillsForAutoload(request.session, policy.agent);
 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
+		// A long-running isolated child may finish after the parent switched conversations.
+		const mergeOwner = policy.isIsolated && !policy.preparedSession ? rewardOwner(request.session) : undefined;
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};
@@ -1258,7 +1270,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				result,
 				repoRoot: isolationContext.repoRoot,
 				mergeMode: policy.mergeMode,
-				recordFileChange: change => request.session.recordFileChange?.(change),
+				recordFileChange: change => request.session.recordFileChange?.(change, mergeOwner),
 				parentAgentId: request.session.getAgentId?.() ?? MAIN_AGENT_ID,
 			});
 			mergeSummary = outcome.summary;

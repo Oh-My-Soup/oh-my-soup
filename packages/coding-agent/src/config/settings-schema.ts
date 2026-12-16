@@ -2535,7 +2535,7 @@ export const SETTINGS_SCHEMA = {
 			group: "Speech",
 			label: "Speech Model",
 			description:
-				"Local on-device speech model. Parakeet TDT v3 (sherpa-onnx) is the SoTA default; Whisper base/small/large-v3-turbo tiers (transformers.js) trade size for multilingual coverage. Downloaded on first use.",
+				"Local speech recognition. Choose Parakeet or Whisper for multilingual dictation, or Nemotron for streaming English. Weights download on first use.",
 			options: STT_MODEL_OPTIONS,
 		},
 	},
@@ -6215,7 +6215,7 @@ export const SETTINGS_SCHEMA = {
 			group: "Tiny Model",
 			label: "Tiny Model Device",
 			description:
-				"Inference backend for local tiny models (titles + memory): an ONNX execution provider, or `mlx` to download MLX weights and run them through mlx-lm on Apple silicon. Default uses CPU-only ONNX. The PI_TINY_DEVICE env var overrides this.",
+				"Local inference tries Slang/Vulkan, then CPU. Choose MLX for Apple silicon text models. PI_TINY_DEVICE overrides this setting.",
 			options: TINY_MODEL_DEVICE_SETTING_OPTIONS,
 		},
 	},
@@ -6228,7 +6228,7 @@ export const SETTINGS_SCHEMA = {
 			group: "Tiny Model",
 			label: "Tiny Model Precision",
 			description:
-				"ONNX quantization/precision for local tiny models. Default uses each model's shipped dtype (q4); lower precision is faster, higher is more faithful. Ignored by the MLX backend (its repos are pre-quantized 4-bit). The PI_TINY_DTYPE env var overrides this.",
+				"Weight precision for local inference. Defaults to the model's recommended precision. PI_TINY_DTYPE overrides this setting. MLX uses pre-quantized weights.",
 			options: TINY_MODEL_DTYPE_SETTING_OPTIONS,
 		},
 	},

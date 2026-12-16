@@ -1,43 +1,16 @@
 /**
- * ONNX tiny-model worker: one process per local model, owning the model's
- * socket (see `title-protocol.ts`), serving every oms process on the machine,
- * and exiting on its own once idle. Entered from `cli.ts` via
- * {@link TINY_WORKER_ARG} with the socket/model/tag env set by
- * `title-client.ts`. Runs `onnxruntime-node` outside every oms process so its
- * NAPI finalizer never runs in a shared address space.
+ * Native tiny-model worker. One process per local model serves every oms
+ * client on the machine until idle. TinyWorkerServer serializes requests,
+ * so a single resident decoder can reuse its cache across generations.
  */
-import * as path from "node:path";
-import { getTinyModelsCacheDir, logger, setProcessName } from "@oh-my-soup/pi-utils";
-import type {
-	ProgressInfo,
-	TextGenerationPipeline,
-	TextGenerationStringOutput,
-	StoppingCriteria as TransformersStoppingCriteria,
-} from "../subprocess/transformers-types";
-import {
-	errorMessage,
-	errorText,
-	formatOnnxRuntimeCudaDiagnostics,
-	loadTransformersRuntime,
-	MemoizedRuntime,
-	sendProgress,
-	TRANSFORMERS_VERSION,
-	type TransformersRuntimeMetadata,
-} from "../subprocess/worker-runtime";
-import { renderTextChatTemplate } from "./completion-prompt";
-import {
-	resolveTinyModelDevicePreference,
-	type TinyModelDevicePreference,
-	type TinyOnnxDevice,
-	tinyModelDeviceLoadOrder,
-} from "./device";
-import { resolveTinyModelDtypeOverride, type TinyModelDtype } from "./dtype";
-import {
-	getTinyLocalModelSpec,
-	isTinyLocalModelKey,
-	type TinyLocalModelKey,
-	type TinyTitleLocalModelSpec,
-} from "./models";
+import { logger, setProcessName } from "@oh-my-soup/pi-utils";
+import { loadCheckpoint, modelFile, type ModelProgress } from "../inference/checkpoint";
+import { LinearEngine } from "../inference/linear";
+import { type ChatTokenizer, openChatTokenizer } from "./completion-prompt";
+import { openDecoder, type TinyDecoder } from "./decoder";
+import { MLX_DEVICE, resolveTinyModelDevicePreference } from "./device";
+import { resolveTinyModelDtypeOverride } from "./dtype";
+import { getTinyLocalModelSpec, isTinyLocalModelKey, type TinyTitleLocalModelSpec } from "./models";
 import {
 	TINY_WORKER_IDLE_MS,
 	TINY_WORKER_IDLE_MS_ENV,
@@ -45,213 +18,104 @@ import {
 	TINY_WORKER_SOCKET_ENV,
 	TINY_WORKER_TAG_ENV,
 	type TinyWorkerRequest,
-	type TinyWorkerResponse,
 } from "./title-protocol";
 import { TinyWorkerServer } from "./worker-server";
 
-const STOP_DECODE_WINDOW_TOKENS = 32;
-
-export interface TransformersRuntime extends TransformersRuntimeMetadata {
-	env: {
-		cacheDir?: string;
-		allowLocalModels?: boolean;
-		logLevel?: unknown;
-	};
-	LogLevel: {
-		ERROR: unknown;
-	};
-	StoppingCriteria: new () => TransformersStoppingCriteria;
-	pipeline: (
-		task: "text-generation",
-		model: string,
-		options: {
-			device: TinyOnnxDevice;
-			dtype: TinyModelDtype;
-			progress_callback: (info: ProgressInfo) => void;
-		},
-	) => Promise<TextGenerationPipeline>;
+interface GenerationConfig {
+	bos_token_id: number;
+	eos_token_id: number | number[];
+	repetition_penalty?: number;
 }
 
-/** Minimal outbound surface the shared progress/runtime helpers need for one request. */
-interface ReplyTransport {
-	send(message: TinyWorkerResponse): void;
+interface NativeModel {
+	engine: LinearEngine;
+	decoder: TinyDecoder;
+	tokenizer: ChatTokenizer;
+	eos: Set<number>;
+	repetitionPenalty: number;
 }
 
-function getTinyTitleRuntimeDir(): string {
-	return path.join(
-		path.dirname(getTinyModelsCacheDir()),
-		"tiny-title-runtime",
-		`transformers-${TRANSFORMERS_VERSION.replace(/[^A-Za-z0-9._-]/g, "_")}`,
-	);
-}
-
-/** Stops generation at the first occurrence of `text` in the *generated* tokens.
- *
- *  The window must be anchored to the generation boundary, not to the end of the
- *  whole sequence: a prompt that itself contains the stop string (chat-level
- *  few-shot examples ending in `</title>`, for instance) would otherwise match on
- *  prompt tokens and stop before the model emits anything. */
-export function createStopOnTextCriteria(
-	transformers: TransformersRuntime,
-	tokenizer: TextGenerationPipeline["tokenizer"],
-	text: string,
-): TransformersStoppingCriteria {
-	class StopOnTextCriteria extends transformers.StoppingCriteria {
-		#tokenizer: TextGenerationPipeline["tokenizer"];
-		#text: string;
-		/** First generated index per batch entry, captured on the first call. */
-		#generatedStarts: number[] = [];
-
-		constructor() {
-			super();
-			this.#tokenizer = tokenizer;
-			this.#text = text;
-		}
-
-		override _call(inputIds: number[][]): boolean[] {
-			return inputIds.map((ids, index) => {
-				const generatedStart = this.#generatedStarts[index] ?? Math.max(0, ids.length - 1);
-				this.#generatedStarts[index] = generatedStart;
-				const tail = ids.slice(Math.max(generatedStart, ids.length - STOP_DECODE_WINDOW_TOKENS));
-				const decoded = this.#tokenizer.decode(tail, {
-					skip_special_tokens: false,
-					clean_up_tokenization_spaces: false,
-				});
-				return decoded.includes(this.#text);
-			});
-		}
+async function openNativeModel(spec: TinyTitleLocalModelSpec, progress: ModelProgress): Promise<NativeModel> {
+	const startedAt = performance.now();
+	const { device } = resolveTinyModelDevicePreference();
+	const dtype = resolveTinyModelDtypeOverride() ?? spec.dtype;
+	const { repo } = spec;
+	const [config, generation, tokenizer]: [Record<string, unknown>, GenerationConfig, ChatTokenizer] =
+		await Promise.all([
+			modelFile(repo, "config.json", progress).then(file => Bun.file(file).json()),
+			modelFile(repo, "generation_config.json", progress).then(file => Bun.file(file).json()),
+			openChatTokenizer(repo, progress),
+		]);
+	// Generation configs include alternate end-of-turn IDs absent from config.json.
+	const end = generation.eos_token_id;
+	const eos = new Set(Array.isArray(end) ? end : [end]);
+	const weights = await loadCheckpoint(repo, progress);
+	// An explicit MLX request reaches this worker only if MLX was unavailable.
+	const engine = new LinearEngine(device === MLX_DEVICE ? "cpu" : device, dtype);
+	try {
+		const decoder = openDecoder(weights, config, engine);
+		engine.prepare();
+		// Exercise the selected backend before acknowledging a successful load.
+		decoder.reset();
+		decoder.step(generation.bos_token_id);
+		logger.debug("tiny-model: local model loaded", {
+			modelKey: spec.key,
+			repo,
+			device: engine.device,
+			requestedDevice: device,
+			dtype,
+			elapsedMs: Math.round(performance.now() - startedAt),
+		});
+		return { engine, decoder, tokenizer, eos, repetitionPenalty: generation.repetition_penalty ?? 1 };
+	} catch (error) {
+		engine.close();
+		throw error;
 	}
-	return new StopOnTextCriteria();
 }
 
-/** The worker's single ONNX model: transformers.js pipeline with the device fallback chain. */
-class OnnxModel {
-	#spec: TinyTitleLocalModelSpec;
-	#modelKey: TinyLocalModelKey;
-	#devicePreference: TinyModelDevicePreference;
-	#dtypeOverride: TinyModelDtype | undefined;
-	#runtime = new MemoizedRuntime<TransformersRuntime>();
-	#pipeline: Promise<TextGenerationPipeline> | null = null;
-
-	constructor(
-		modelKey: TinyLocalModelKey,
-		spec: TinyTitleLocalModelSpec,
-		devicePreference: TinyModelDevicePreference,
-		dtypeOverride: TinyModelDtype | undefined,
-	) {
-		this.#modelKey = modelKey;
-		this.#spec = spec;
-		this.#devicePreference = devicePreference;
-		this.#dtypeOverride = dtypeOverride;
-	}
-
-	#loadRuntime(reply: ReplyTransport, requestId: string): Promise<TransformersRuntime> {
-		return loadTransformersRuntime(this.#runtime, reply, requestId, this.#modelKey, getTinyTitleRuntimeDir);
-	}
-
-	async #loadPipelineWithDeviceFallback(
-		transformers: TransformersRuntime,
-		reply: ReplyTransport,
-		requestId: string,
-	): Promise<{ generator: TextGenerationPipeline; device: TinyOnnxDevice }> {
-		const devices = tinyModelDeviceLoadOrder(this.#devicePreference);
-		if (devices[0] !== this.#devicePreference.device) {
-			logger.warn("tiny-model: requested device is not an ONNX provider usable in the worker; using CPU", {
-				modelKey: this.#modelKey,
-				requestedDevice: this.#devicePreference.device,
-				device: devices[0],
-			});
+async function chat(model: NativeModel, request: Extract<TinyWorkerRequest, { type: "chat" }>): Promise<string> {
+	const { decoder, tokenizer, eos, repetitionPenalty } = model;
+	const prompt = tokenizer.encode(request.messages, request.prefill);
+	if (!prompt.length) throw new Error("Tiny chat template produced an empty prompt");
+	const seen = repetitionPenalty === 1 ? undefined : new Set(prompt);
+	const generated: number[] = [];
+	decoder.reset();
+	let token = prompt[0]!;
+	let nextPrompt = 1;
+	let yieldAt = performance.now() + 100;
+	while (generated.length < request.maxNewTokens) {
+		// Long CPU prefills must not starve the shared worker's ping/shutdown channel.
+		if (performance.now() >= yieldAt) {
+			await Bun.sleep(0);
+			yieldAt = performance.now() + 100;
 		}
-		let cudaDiagnostics: string | null = null;
-		for (let i = 0; i < devices.length; i += 1) {
-			const device = devices[i]!;
-			try {
-				const generator = await transformers.pipeline("text-generation", this.#spec.repo, {
-					device,
-					dtype: this.#dtypeOverride ?? this.#spec.dtype,
-					progress_callback: info => sendProgress(reply, requestId, this.#modelKey, info),
-				});
-				return { generator, device };
-			} catch (error) {
-				const deviceDiagnostics = await formatOnnxRuntimeCudaDiagnostics(transformers, device, error);
-				if (deviceDiagnostics) cudaDiagnostics = deviceDiagnostics;
-				if (i === devices.length - 1) {
-					if (cudaDiagnostics) throw new Error(`${errorText(error)}\n${cudaDiagnostics}`);
-					throw error;
-				}
-				const meta: Record<string, unknown> = {
-					modelKey: this.#modelKey,
-					device,
-					fallbackDevice: devices[i + 1],
-					error: errorMessage(error),
-				};
-				if (deviceDiagnostics) meta.cudaDiagnostics = deviceDiagnostics;
-				logger.warn("tiny-model: accelerated device failed; falling back", meta);
+		if (nextPrompt < prompt.length) {
+			decoder.prefill(token);
+			token = prompt[nextPrompt++]!;
+			continue;
+		}
+		const logits = decoder.step(token);
+		if (seen) {
+			for (const id of seen) {
+				const score = logits[id]!;
+				logits[id] = score < 0 ? score * repetitionPenalty : score / repetitionPenalty;
 			}
 		}
-		throw new Error("No tiny model devices configured");
-	}
-
-	/** Resident pipeline, loading (with progress for `requestId`) on first use. */
-	pipeline(reply: ReplyTransport, requestId: string): Promise<TextGenerationPipeline> {
-		if (this.#pipeline) return this.#pipeline;
-		if (this.#spec.onnxUnsupportedReason) {
-			return Promise.reject(new Error(`${this.#modelKey} is unavailable: ${this.#spec.onnxUnsupportedReason}`));
+		token = 0;
+		for (let i = 1; i < logits.length; i++) {
+			if (logits[i]! > logits[token]!) token = i;
 		}
-		const startedAt = performance.now();
-		const loaded = this.#loadRuntime(reply, requestId)
-			.then(transformers => this.#loadPipelineWithDeviceFallback(transformers, reply, requestId))
-			.then(
-				({ generator, device }) => {
-					logger.debug("tiny-model: local model loaded", {
-						modelKey: this.#modelKey,
-						repo: this.#spec.repo,
-						device,
-						requestedDevice: this.#devicePreference.device,
-						dtype: this.#dtypeOverride ?? this.#spec.dtype,
-						elapsedMs: Math.round(performance.now() - startedAt),
-					});
-					return generator;
-				},
-				error => {
-					this.#pipeline = null;
-					throw error;
-				},
-			);
-		this.#pipeline = loaded;
-		return loaded;
+		if (eos.has(token)) break;
+		generated.push(token);
+		seen?.add(token);
+		// Never match a few-shot example or the assistant prefill. A stop
+		// string may span several tokens, including byte fragments.
+		if (request.stop && tokenizer.decode(generated, false).includes(request.stop)) break;
 	}
-
-	/** Send the `ready` marker the client's download UI waits for. */
-	sendReady(reply: ReplyTransport, requestId: string): void {
-		reply.send({
-			type: "progress",
-			id: requestId,
-			event: { modelKey: this.#modelKey, status: "ready", task: "text-generation", model: this.#spec.repo },
-		});
-	}
-
-	async chat(request: Extract<TinyWorkerRequest, { type: "chat" }>, reply: ReplyTransport): Promise<string> {
-		const generator = await this.pipeline(reply, request.id);
-		const rendered = renderTextChatTemplate(generator.tokenizer, request.messages, {
-			addGenerationPrompt: true,
-			enableThinking: false,
-		});
-		const promptText = request.prefill ? `${rendered}${request.prefill}` : rendered;
-		const stoppingCriteria = request.stop
-			? createStopOnTextCriteria(await this.#loadRuntime(reply, request.id), generator.tokenizer, request.stop)
-			: undefined;
-		const output = (await generator(promptText, {
-			max_new_tokens: request.maxNewTokens,
-			do_sample: false,
-			return_full_text: false,
-			...(stoppingCriteria ? { stopping_criteria: stoppingCriteria } : {}),
-		})) as TextGenerationStringOutput;
-		return output[0]?.generated_text ?? "";
-	}
+	return tokenizer.decode(generated, true);
 }
 
-/** Run the ONNX worker for the model/endpoint selected by the CLI worker host environment. */
+/** Run the native worker for the model/endpoint selected by the CLI worker host environment. */
 export async function startTinyWorkerFromEnvironment(): Promise<void> {
 	const endpoint = process.env[TINY_WORKER_SOCKET_ENV];
 	const modelKey = process.env[TINY_WORKER_MODEL_ENV];
@@ -261,20 +125,29 @@ export async function startTinyWorkerFromEnvironment(): Promise<void> {
 	const spec = getTinyLocalModelSpec(modelKey);
 	if (!spec) throw new Error(`Unknown tiny local model: ${modelKey}`);
 	setProcessName(`oms tiny ${modelKey}`);
-	const model = new OnnxModel(modelKey, spec, resolveTinyModelDevicePreference(), resolveTinyModelDtypeOverride());
+	let model: NativeModel | undefined;
 	const server = new TinyWorkerServer({
 		tag,
 		idleMs: Number(process.env[TINY_WORKER_IDLE_MS_ENV]) || TINY_WORKER_IDLE_MS,
 		async handle(request, reply) {
+			const { id } = request;
+			if (!model || request.type === "load") {
+				const progress: ModelProgress = event =>
+					reply.send({ type: "progress", id, event: { ...event, modelKey } });
+				model ??= await openNativeModel(spec, progress);
+				progress({ status: "ready", task: "text-generation", model: spec.repo });
+			}
 			if (request.type === "load") {
-				await model.pipeline(reply, request.id);
-				model.sendReady(reply, request.id);
-				reply.send({ type: "loaded", id: request.id });
+				reply.send({ type: "loaded", id });
 				return;
 			}
-			const text = await model.chat(request, reply);
-			reply.send({ type: "text", id: request.id, text });
+			const text = await chat(model, request);
+			reply.send({ type: "text", id, text });
 		},
 	});
-	await server.serve(endpoint);
+	try {
+		await server.serve(endpoint);
+	} finally {
+		model?.engine.close();
+	}
 }

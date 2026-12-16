@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
@@ -43,12 +44,21 @@ function writeFileWithMtime(filePath: string, content: string, mtimeMs: number):
 	fs.utimesSync(filePath, mtime, mtime);
 }
 
-/** Makes the archive's bigint stat answer `stat()` while unrelated filesystem calls stay real. */
-function reportStat(filePath: string, stat: () => fs.BigIntStats): void {
-	const realStat = fs.promises.stat;
-	vi.spyOn(fs.promises, "stat").mockImplementation((async (...args: Parameters<typeof fs.promises.stat>) => {
-		return args[0] === filePath && args[1]?.bigint ? stat() : realStat(...args);
-	}) as typeof fs.promises.stat);
+/** Spy on the archive reader's namespace: Bun's node:fs.promises is a different object. */
+function reportStat(filePath: string, stat: fs.BigIntStats) {
+	const reported = vi.fn(() => stat);
+	const realStat = fsPromises.stat;
+	vi.spyOn(fsPromises, "stat").mockImplementation((async (...args: Parameters<typeof realStat>) => {
+		const [target, options] = args;
+		if (options?.bigint && typeof target === "string" && path.relative(filePath, target) === "") return reported();
+		return realStat(...args);
+	}) as typeof realStat);
+	return reported;
+}
+
+function settleArchiveStamp(ctimeNs: bigint): void {
+	// Round up to the next whole clock tick before aging the stamp.
+	setSystemTime(Number((ctimeNs + 999_999n) / 1_000_000n) + RACY_STAMP_WINDOW_MS);
 }
 
 function shellEscape(value: string): string {
@@ -1859,11 +1869,10 @@ describe("Coding Agent Tools", () => {
 			fs.writeFileSync(archivePath, createZipArchive([{ path: "alpha.txt", content: "first\n" }]));
 			fs.utimesSync(archivePath, pinnedMtime, pinnedMtime);
 			const settled = await fs.promises.stat(archivePath, { bigint: true });
-			let reported = settled;
-			reportStat(archivePath, () => reported);
-			// The archive is older than the racy window when first read, so its index is cached
-			// (the clock ticks in whole milliseconds; ctime carries a fraction).
-			setSystemTime(new Date(Number((settled.ctimeNs + 999_999n) / 1_000_000n) + RACY_STAMP_WINDOW_MS));
+			const reported = reportStat(archivePath, settled);
+			const changedCtimeNs = settled.ctimeNs + 1_000_000n;
+			// Both stamps must be cacheable: only the ctime change should invalidate the index.
+			settleArchiveStamp(changedCtimeNs);
 			try {
 				expect(getTextOutput(await readTool.execute("test-call-zip-before", { path: archivePath }))).toContain(
 					"alpha.txt",
@@ -1873,13 +1882,16 @@ describe("Coding Agent Tools", () => {
 				fs.writeFileSync(archivePath, createZipArchive([{ path: "bravo.txt", content: "other\n" }]));
 				fs.utimesSync(archivePath, pinnedMtime, pinnedMtime);
 				// Only the change time tells it apart, moved on by the next timestamp granule.
-				reported = Object.assign(Object.create(Object.getPrototypeOf(settled)), settled, {
-					ctimeMs: settled.ctimeMs + 1n,
-					ctimeNs: settled.ctimeNs + 1_000_000n,
-				});
+				reported.mockReturnValue(
+					Object.assign(Object.create(Object.getPrototypeOf(settled)), settled, {
+						ctimeMs: settled.ctimeMs + 1n,
+						ctimeNs: changedCtimeNs,
+					}),
+				);
 				const output = getTextOutput(await readTool.execute("test-call-zip-after", { path: archivePath }));
 				expect(output).toContain("bravo.txt");
 				expect(output).not.toContain("alpha.txt");
+				expect(reported).toHaveBeenCalledTimes(2);
 			} finally {
 				setSystemTime();
 			}
@@ -1891,10 +1903,13 @@ describe("Coding Agent Tools", () => {
 			// A coarse-timestamp filesystem: the same-size rewrite below lands in this
 			// write's granule, so it leaves the archive's whole stat unchanged.
 			const granuleStat = await fs.promises.stat(archivePath, { bigint: true });
-			reportStat(archivePath, () => granuleStat);
-			// Both reads run inside the granule.
-			setSystemTime(granuleStat.ctime);
+			const reported = reportStat(archivePath, granuleStat);
+			settleArchiveStamp(granuleStat.ctimeNs);
 			try {
+				// A wall-clock correction puts an already cached stamp back in the write
+				// granule. Neither read inside it can trust the original index.
+				await readTool.execute("test-call-zip-granule-settled", { path: archivePath });
+				setSystemTime(granuleStat.ctime);
 				expect(
 					getTextOutput(await readTool.execute("test-call-zip-granule-before", { path: archivePath })),
 				).toContain("alpha.txt");
@@ -1903,6 +1918,7 @@ describe("Coding Agent Tools", () => {
 				const output = getTextOutput(await readTool.execute("test-call-zip-granule-after", { path: archivePath }));
 				expect(output).toContain("bravo.txt");
 				expect(output).not.toContain("alpha.txt");
+				expect(reported).toHaveBeenCalledTimes(3);
 			} finally {
 				setSystemTime();
 			}

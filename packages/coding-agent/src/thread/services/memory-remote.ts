@@ -42,6 +42,7 @@ import type {
 	MnemopiMemoryEditOperation,
 	MnemopiMemoryEditOptions,
 	MnemopiMemoryEditResult,
+	MnemopiRecallOrigin,
 	MnemopiRememberInput,
 	MnemopiRememberOptions,
 	MnemopiScopedMemoryHit,
@@ -261,12 +262,12 @@ export class RemoteMnemopiSessionState implements MnemopiSessionStateApi {
 		return this.#remote.callSync("editScopedMemory", op, id, options);
 	}
 
-	collectScopedRecallResults(query: string): Promise<RecallResult[]> {
-		return this.#remote.call("collectScopedRecallResults", query);
+	collectScopedRecallResults(query: string, origin?: MnemopiRecallOrigin): Promise<RecallResult[]> {
+		return this.#remote.call("collectScopedRecallResults", query, origin);
 	}
 
 	recallResultsScoped(query: string): Promise<RecallResult[]> {
-		return this.#remote.call("collectScopedRecallResults", query);
+		return this.collectScopedRecallResults(query);
 	}
 
 	formatScopedRecallContext(results: readonly RecallResult[], format?: "bullet" | "json"): string | undefined {

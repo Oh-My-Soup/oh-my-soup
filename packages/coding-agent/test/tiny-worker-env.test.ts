@@ -29,8 +29,8 @@ describe("workerEnvFromParent", () => {
 
 describe("tinyWorkerEnvOverlay", () => {
 	it("maps non-default settings onto the worker env vars when neither is already set", () => {
-		expect(tinyWorkerEnvOverlay("cuda", "fp16")).toEqual({
-			PI_TINY_DEVICE: "cuda",
+		expect(tinyWorkerEnvOverlay("vulkan", "fp16")).toEqual({
+			PI_TINY_DEVICE: "vulkan",
 			PI_TINY_DTYPE: "fp16",
 		});
 	});
@@ -45,12 +45,12 @@ describe("PI_TINY_DEVICE", () => {
 	it("wins over the persisted setting case-insensitively and ignores unknown devices", () => {
 		const previous = process.env.PI_TINY_DEVICE;
 		const settings = Settings.isolated();
-		cfgProvidersTinyModelDevice.set(settings, "cuda");
+		cfgProvidersTinyModelDevice.set(settings, "vulkan");
 		try {
 			process.env.PI_TINY_DEVICE = "CPU";
 			expect(cfgProvidersTinyModelDevice.get(settings)).toBe("cpu");
 			process.env.PI_TINY_DEVICE = "quantum";
-			expect(cfgProvidersTinyModelDevice.get(settings)).toBe("cuda");
+			expect(cfgProvidersTinyModelDevice.get(settings)).toBe("vulkan");
 		} finally {
 			if (previous === undefined) delete process.env.PI_TINY_DEVICE;
 			else process.env.PI_TINY_DEVICE = previous;
@@ -92,7 +92,7 @@ describe("sharedWorkerLogPath", () => {
 	// path and crashed `--smoke-test` with ENOENT.
 	it("stays under the runtime directory instead of deriving from the endpoint", () => {
 		const runtimeDir = "/runtime";
-		const name = tinyWorkerName("lfm2.5-230m", "onnx");
+		const name = tinyWorkerName("lfm2.5-230m", "native");
 		const logPath = sharedWorkerLogPath(runtimeDir, name);
 		// `path.join` is platform-native, so assert containment through
 		// `path.relative` rather than assuming the host's separator: on Windows

@@ -11,6 +11,7 @@ import { IpcConnection, ipcEndpoint, type PredictedWord } from "@oh-my-soup/pi-n
 import type { WordCompletionEngine, WordPredictionBackend } from "@oh-my-soup/pi-tui/prompt/word-completion";
 import { compareVersions, getAgentDir, logger, TempDir, VERSION } from "@oh-my-soup/pi-utils";
 import { TEXT_PREDICT_WORKER_ARG } from "../cli/worker-selectors";
+import { gpuIdleMs } from "../gpu/idle";
 import { ensureServiceThread, stopServiceThread } from "../subprocess/service-thread";
 import { SMOKE_TEST_TIMEOUT_MS } from "../subprocess/worker-client";
 import {
@@ -143,7 +144,7 @@ async function ensureDaemon(agentDir: string, endpointOverride?: string): Promis
 		TEXT_PREDICT_WORKER_ARG,
 		new URL("./daemon.ts", import.meta.url),
 		endpoint,
-		{ endpoint, agentDir },
+		{ endpoint, agentDir, idleMs: String(gpuIdleMs) },
 		async () => {
 			connection = await connectDaemon(endpoint);
 			return connection !== undefined;

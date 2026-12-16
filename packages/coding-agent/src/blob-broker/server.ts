@@ -10,7 +10,7 @@
 
 import * as fs from "node:fs";
 import { probeEndpoint } from "../service/endpoint";
-import { endServiceThread, serveInThread } from "../subprocess/service-thread";
+import { endServiceThread, isDirectServiceThread, serveInThread } from "../subprocess/service-thread";
 import { isUploaderKind, LocalBlobBackend } from "./broker";
 import {
 	blobBrokerConfigKey,
@@ -183,4 +183,4 @@ export function startBlobBrokerThread(): void {
 	});
 }
 
-if (!Bun.isMainThread && Bun.main === import.meta.path) startBlobBrokerThread();
+if (isDirectServiceThread(import.meta.path)) startBlobBrokerThread();

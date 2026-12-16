@@ -1,18 +1,15 @@
 /**
  * Energy-based speech endpointer for live transcription.
  *
- * The on-device ASR models we ship are non-streaming: the sherpa-onnx Parakeet
- * recognizer and the transformers.js Whisper pipelines both decode a complete
- * waveform in one shot. To transcribe *while the user is still speaking*, this
+ * Parakeet and Whisper decode complete waveforms, unlike streaming Nemotron.
+ * To transcribe *while the user is still speaking*, this
  * splits the continuous 16 kHz mono float stream into speech segments at natural
  * pauses — each segment is decoded and committed as it finalizes, and the
  * in-progress segment is re-decoded periodically for a volatile live preview.
  * Previews stop once decoding them cannot keep up with their cadence.
  *
  * Segmentation is pure short-time-energy VAD with an adaptive noise floor, so it
- * needs no extra model and is engine-agnostic (it runs the same way whether the
- * downstream model is sherpa or transformers). It is deliberately simple and
- * fully deterministic so it can be unit-tested with synthetic signals.
+ * needs no extra model and can be tested with synthetic signals.
  */
 
 /** Tunable thresholds for {@link StreamEndpointer}. All durations in ms. */

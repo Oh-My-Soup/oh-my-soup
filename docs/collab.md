@@ -253,7 +253,7 @@ For local protocol development and tests, this client repository retains a TypeS
 - [`src/collab/settings.ts`](../packages/coding-agent/src/collab/settings.ts) — `collab.*` defaults
 - [`feat/collab-server:web/`](https://github.com/pickpocket/oh-my-soup/tree/feat/collab-server/web) — browser guest client (on the `feat/collab-server` branch)
 - [`test/collab/helpers/local-relay.ts`](../packages/coding-agent/test/collab/helpers/local-relay.ts) — local TypeScript stand-in relay for tests and protocol development
-- [`scripts/generate-share-viewer.ts`](../packages/coding-agent/scripts/generate-share-viewer.ts), [`packages/tool-views`](../packages/tool-views/) — self-contained encrypted `share.html` viewer generator and shared HTML export tool-card/trace renderers. Run `bun gen:export-viewer` before generating a share page; the page embeds its viewer libraries and only fetches the encrypted session blob.
+- [`scripts/generate-share-viewer.ts`](../packages/coding-agent/scripts/generate-share-viewer.ts), [`packages/tool-views`](../packages/tool-views/) — self-contained encrypted `share.html` viewer generator and shared HTML export tool-card/trace renderers. The page embeds the checked-in viewer and only fetches the encrypted session blob.
 
 ## Architecture notes
 

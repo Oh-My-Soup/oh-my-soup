@@ -1,5 +1,5 @@
-import { compileSlang } from "../../mnemopi/slang-compiler";
-import { slangLibraryPath } from "../../mnemopi/slang-path";
+import { compileSlang } from "@oh-my-soup/pi-mnemopi/core/slang-compiler";
+import { slangLibraryPath } from "@oh-my-soup/pi-mnemopi/core/slang-path";
 import {
 	allocate,
 	buildLayout,
@@ -11,15 +11,15 @@ import {
 	HOST_COHERENT,
 	map,
 	STORAGE_BUFFER,
-} from "../../mnemopi/slang-vulkan";
-import { openDevice } from "../../mnemopi/vulkan-api";
+} from "@oh-my-soup/pi-mnemopi/core/slang-vulkan";
+import { openDevice } from "@oh-my-soup/pi-mnemopi/core/vulkan-api";
 
 export type Dispatch = (kernel: string, x: number, y: number, z: number, ...params: number[]) => void;
 
 export interface SpeechGpu {
 	readonly io: Float32Array;
 	readonly name: string;
-	run(record: (dispatch: Dispatch) => void): void;
+	run(record: (dispatch: Dispatch) => void, weightSet?: number): void;
 	close(): void;
 }
 
@@ -29,7 +29,7 @@ const MAX_GROUPS = 65_535; // Vulkan's guaranteed per-axis limit, including the 
 // Keep the packed model and compiled modules out of the long-lived recording closures.
 function prepare(
 	scope: DisposableStack,
-	weights: Uint32Array,
+	weights: readonly (readonly Uint32Array[])[],
 	scratchWords: number,
 	ioWords: number,
 	source: string,
@@ -37,7 +37,8 @@ function prepare(
 ) {
 	const library = slangLibraryPath();
 	if (!library) throw new Error("Slang compiler not found. Set SLANG_DIR to the SDK root or put slangc on PATH.");
-	const storageRanges = [weights.byteLength, scratchWords * 4, ioWords * 4];
+	const sizes = weights.map(parts => parts.reduce((sum, part) => sum + part.byteLength, 0));
+	const storageRanges = [Math.max(...sizes), scratchWords * 4, ioWords * 4];
 	const gpu = openDevice(scope, {
 		float16: false,
 		storageRanges,
@@ -54,23 +55,35 @@ function prepare(
 	const pipelines = new Map<string, bigint>();
 	for (const kernel of kernels) pipelines.set(kernel, buildPipeline(gpu, scope, layout, code[kernel]));
 
-	// A single set and pipeline layout serve every kernel. Only IO stays mapped.
-	const w = allocate(gpu, scope, storageRanges[0], STORAGE_BUFFER | 2, DEVICE_LOCAL); // TRANSFER_DST
+	// One descriptor set per weight buffer. All share scratch, mapped IO and pipelines.
 	const s = allocate(gpu, scope, storageRanges[1], STORAGE_BUFFER, DEVICE_LOCAL);
 	const host = allocate(gpu, scope, storageRanges[2], STORAGE_BUFFER, HOST_COHERENT);
 	const io = new Float32Array(map(gpu, scope, host));
-	const { sets, bind, update } = descriptorSets(gpu, new BigUint64Array([setLayout]), 3, 3, false);
-	bind(0, 0, 0, w.buffer, 0, w.size);
-	bind(0, 1, 1, s.buffer, 0, s.size);
-	bind(0, 2, 2, host.buffer, 0, host.size);
-	update(3);
+	const layouts = new BigUint64Array(weights.length).fill(setLayout);
+	const descriptors = descriptorSets(gpu, layouts, 3 * weights.length, 3, false);
+	const sets: BigUint64Array[] = [];
 	const queue = commands(gpu);
-	queue.upload(w, w.size, bytes => bytes.set(new Uint8Array(weights.buffer, weights.byteOffset, weights.byteLength)));
+	for (const [index, parts] of weights.entries()) {
+		const w = allocate(gpu, scope, sizes[index], STORAGE_BUFFER | 2, DEVICE_LOCAL); // TRANSFER_DST
+		descriptors.bind(index, 0, 0, w.buffer, 0, w.size);
+		descriptors.bind(index, 1, 1, s.buffer, 0, s.size);
+		descriptors.bind(index, 2, 2, host.buffer, 0, host.size);
+		descriptors.update(3);
+		sets.push(descriptors.sets.subarray(index, index + 1));
+		queue.upload(w, w.size, bytes => {
+			const words = new Uint32Array(bytes.buffer, bytes.byteOffset, w.size / 4);
+			let offset = 0;
+			for (const part of parts) {
+				words.set(part, offset);
+				offset += part.length;
+			}
+		});
+	}
 	return { gpu, layout, pipelines, sets, io, queue };
 }
 
 export function openSpeechGpu(
-	weights: Uint32Array,
+	weights: Uint32Array | readonly (readonly Uint32Array[])[],
 	scratchWords: number,
 	ioWords: number,
 	source: string,
@@ -79,7 +92,7 @@ export function openSpeechGpu(
 	using startup = new DisposableStack();
 	const { gpu, layout, pipelines, sets, io, queue } = prepare(
 		startup,
-		weights,
+		weights instanceof Uint32Array ? [[weights]] : weights,
 		scratchWords,
 		ioWords,
 		source,
@@ -108,11 +121,13 @@ export function openSpeechGpu(
 	return {
 		io,
 		name,
-		run(record) {
+		run(record, weightSet = 0) {
 			if (resources.disposed) throw new Error("Speech GPU closed");
 			if (recording) throw new Error("Speech GPU already recording");
+			const set = sets[weightSet];
+			if (!set) throw new RangeError(`Invalid speech weight set: ${weightSet}`);
 			begin();
-			vk.vkCmdBindDescriptorSets(command, 1, layout, 0, 1, sets, 0, null);
+			vk.vkCmdBindDescriptorSets(command, 1, layout, 0, 1, set, 0, null);
 			recording = true;
 			try {
 				record(dispatch);

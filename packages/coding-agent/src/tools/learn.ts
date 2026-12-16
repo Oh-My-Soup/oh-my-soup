@@ -104,6 +104,7 @@ export class LearnTool implements AgentTool<LearnSchema> {
 							cwd: state.session.sessionManager.getCwd(),
 							context: params.context ?? null,
 							tool: "learn",
+							...(target ? { beliefGlobal: true } : { rewardProject: true }),
 						},
 						scope: "bank",
 						extract: true,

@@ -1,7 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { ToolSession } from "../tools";
+import { rewardCommandPassed } from "../tools/insight/command-outcome";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
 import { resolveTsrs } from "../utils/tsrs";
+import { beginDiagnosticCheck } from "./diagnostic-evidence";
 
 /** Project type detection result */
 export interface ProjectType {
@@ -193,14 +196,47 @@ async function mapWithConcurrency<T, R>(
 	return results;
 }
 
+/** Only attribute a workspace check to source languages that checker actually covers. */
+const CHECK_LANGUAGES: Partial<Record<ProjectType["type"], readonly string[]>> = {
+	rust: ["rs"],
+	typescript: ["ts"],
+	python: ["py"],
+};
+
+interface ProjectDiagnostics {
+	output: string;
+	passed?: boolean;
+}
+
+function checkerPassed(type: ProjectType["type"], command: string[], output: string, exitCode: number) {
+	// A go.work sibling must complete too, even though Go is not an indexed reward language.
+	if (type === "go") return exitCode === 0 && !/matched no packages/i.test(output) ? true : undefined;
+	try {
+		// tsrs is invoked by absolute path; the classifier needs the canonical executable.
+		return rewardCommandPassed(type === "typescript" ? "tsrs --noEmit" : command.join(" "), output, exitCode);
+	} catch {
+		return;
+	}
+}
+
 /** Run one language's checker and render its output. */
-async function runProjectDiagnostics(cwd: string, projectType: ProjectType, signal?: AbortSignal): Promise<string> {
+async function runProjectDiagnostics(
+	cwd: string,
+	projectType: ProjectType,
+	signal?: AbortSignal,
+): Promise<ProjectDiagnostics> {
 	const command = projectType.command;
 	if (!command) {
 		if (projectType.type === "typescript") {
-			return "TypeScript was not verified: tsrs not found. Install it with `bun add -d tsrs` or set TSRS_BINARY to the native executable.";
+			return {
+				output:
+					"TypeScript was not verified: tsrs not found. Install it with `bun add -d tsrs` or set TSRS_BINARY to the native executable.",
+			};
 		}
-		return "Cannot detect project type. Supported: Rust (Cargo.toml), TypeScript (tsconfig.json), Go (go.work/go.mod), Python (pyproject.toml)";
+		return {
+			output:
+				"Cannot detect project type. Supported: Rust (Cargo.toml), TypeScript (tsconfig.json), Go (go.work/go.mod), Python (pyproject.toml)",
+		};
 	}
 	try {
 		const proc = Bun.spawn(command, {
@@ -224,6 +260,8 @@ async function runProjectDiagnostics(cwd: string, projectType: ProjectType, sign
 			const exitCode = await proc.exited;
 			throwIfAborted(signal);
 			const combined = (stdout + stderr).trim();
+			// Use the real status and unabridged report, not the UI's "command configured" flag.
+			const passed = proc.signalCode ? undefined : checkerPassed(projectType.type, command, combined, exitCode);
 			if (!combined) {
 				// A checker that exits non-zero without writing a single byte never
 				// inspected the workspace: it failed to start (missing toolchain),
@@ -233,15 +271,15 @@ async function runProjectDiagnostics(cwd: string, projectType: ProjectType, sign
 				// tsrs/cargo/pyright report diagnostics and still falls through to
 				// the branch below. Mirrors the exit-status gate
 				// `resolveGoWorkspaceDiagnosticsCommand` already applies above.
-				return interpretEmptyDiagnosticsResult(exitCode, proc.signalCode, command);
+				return { output: interpretEmptyDiagnosticsResult(exitCode, proc.signalCode, command), passed };
 			}
 			// Limit output length. The cap is per language so a noisy checker
 			// cannot crowd its siblings out of a polyglot report.
 			const lines = combined.split("\n");
 			if (lines.length > 50) {
-				return `${lines.slice(0, 50).join("\n")}\n[…${lines.length - 50}ln elided…]`;
+				return { output: `${lines.slice(0, 50).join("\n")}\n[…${lines.length - 50}ln elided…]`, passed };
 			}
-			return combined;
+			return { output: combined, passed };
 		} finally {
 			signal?.removeEventListener("abort", abortHandler);
 		}
@@ -249,7 +287,7 @@ async function runProjectDiagnostics(cwd: string, projectType: ProjectType, sign
 		if (signal?.aborted) {
 			throw new ToolAbortError();
 		}
-		return `Failed to run ${command.join(" ")}: ${e}`;
+		return { output: `Failed to run ${command.join(" ")}: ${e}` };
 	}
 }
 
@@ -257,6 +295,7 @@ async function runProjectDiagnostics(cwd: string, projectType: ProjectType, sign
 export async function runWorkspaceDiagnostics(
 	cwd: string,
 	signal?: AbortSignal,
+	session?: ToolSession,
 ): Promise<{ output: string; projectType: ProjectType; projectTypes: ProjectType[] }> {
 	throwIfAborted(signal);
 	const projectTypes = await detectProjectTypes(cwd, signal);
@@ -266,10 +305,19 @@ export async function runWorkspaceDiagnostics(
 	const projectType =
 		projectTypes.length > 1 ? { ...primary, description: combineProjectDescriptions(projectTypes) } : primary;
 
-	const outputs = await mapWithConcurrency(projectTypes, MAX_CONCURRENT_CHECKERS, async detectedType => ({
-		description: detectedType.description,
-		output: await runProjectDiagnostics(cwd, detectedType, signal),
-	}));
+	const complete = projectTypes.every(project => project.command !== undefined);
+	const outputs = await mapWithConcurrency(projectTypes, MAX_CONCURRENT_CHECKERS, async detectedType => {
+		const languages = CHECK_LANGUAGES[detectedType.type];
+		const finish =
+			session && complete && languages
+				? await beginDiagnosticCheck(session, `lsp:*:${detectedType.type}`, { languages }, signal)
+				: undefined;
+		const { output, passed } = await runProjectDiagnostics(cwd, detectedType, signal);
+		return { description: detectedType.description, output, passed, finish };
+	});
+	if (!signal?.aborted && outputs.every(section => section.passed !== undefined)) {
+		await Promise.all(outputs.map(section => section.finish?.(section.passed!)));
+	}
 
 	return { output: combineDiagnosticsOutputs(outputs), projectType, projectTypes };
 }

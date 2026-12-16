@@ -5,7 +5,7 @@ import { Database } from "bun:sqlite";
  *
  * Samples random first-of-session messages from the local history DB, renders
  * the shipped `title-system.md` prompt, and runs every message against a matrix
- * of title models — the on-device ONNX models (LFM2.5 230M/350M, Falcon H1 90M) via
+ * of title models — the on-device models (LFM2.5 230M/350M, Falcon H1 90M) via
  * the tiny-title worker, plus a remote Ollama model (Llama 3.2 3B by default).
  * Each model lane runs concurrently; within a lane requests are sequential
  * because the local worker serializes generation on one pipeline.

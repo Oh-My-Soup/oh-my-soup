@@ -11,7 +11,7 @@ import {
 	untilAborted,
 	withTimeout,
 } from "@oh-my-soup/pi-utils";
-import { consumeWorkerInbox, workerHostEntry } from "@oh-my-soup/pi-utils/worker-host";
+import { consumeWorkerInbox, isWorkerHostSelector, workerHostEntry } from "@oh-my-soup/pi-utils/worker-host";
 
 const STOP_TIMEOUT_MS = 5_000;
 const PROBE_INTERVAL_MS = 100;
@@ -164,6 +164,11 @@ export async function stopServiceThread(endpoint: string): Promise<void> {
 	pending?.controller.abort();
 	await owned.get(endpoint)?.stop();
 	await pending?.promise.catch(() => {});
+}
+
+/** In a single-file bundle every module shares Bun.main. Only a selector-free worker starts itself. */
+export function isDirectServiceThread(modulePath: string): boolean {
+	return !Bun.isMainThread && Bun.main === modulePath && !process.argv.some(isWorkerHostSelector);
 }
 
 let requestStop: (() => void) | undefined;

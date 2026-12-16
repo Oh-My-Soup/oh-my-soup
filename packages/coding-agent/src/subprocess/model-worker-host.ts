@@ -1,5 +1,6 @@
 import { logger } from "@oh-my-soup/pi-utils";
 import { ModelDownloadActivity, type ModelLoadProgressEvent } from "../downloads/model-downloads";
+import { GpuIdleTimer } from "../gpu/idle";
 import { tinyModelEnvKey } from "../tiny/title-client";
 import { safeSend } from "../utils/ipc";
 import {
@@ -115,6 +116,7 @@ export class ModelWorkerHost<
 	#downloads: ModelDownloadActivity;
 	#nextRequestId = 0;
 	#refed = false;
+	readonly #idleTimer = new GpuIdleTimer();
 	/** {@link tinyModelEnvKey} the current worker was spawned under. */
 	#workerEnvKey: string | undefined;
 	#options: ModelWorkerHostOptions<Inbound, Outbound, Request>;
@@ -141,8 +143,7 @@ export class ModelWorkerHost<
 	ensureWorker(): RefCountedWorkerHandle<Inbound, Outbound> {
 		const envKey = tinyModelEnvKey();
 		if (this.#worker) {
-			if (this.#workerEnvKey === envKey || this.pending.size > 0 || this.#options.hasStreams?.())
-				return this.#worker;
+			if (this.#workerEnvKey === envKey || this.#hasWork()) return this.#worker;
 			// Device/dtype changed while idle: retire the worker so the respawn uses the new env.
 			void this.terminate();
 		}
@@ -150,8 +151,14 @@ export class ModelWorkerHost<
 		this.#worker = worker;
 		this.#workerEnvKey = envKey;
 		this.#unsubscribe = [
-			worker.onMessage(message => this.#handleMessage(message)),
-			worker.onError(error => this.#handleWorkerError(error)),
+			worker.onMessage(message => {
+				if (this.#worker === worker) this.#handleMessage(message);
+			}),
+			worker.onError(error => {
+				if (this.#worker !== worker) return;
+				logger.warn(`${this.#options.name}: worker error`, { error: error.message });
+				void this.#retire(error);
+			}),
 		];
 		return worker;
 	}
@@ -167,6 +174,10 @@ export class ModelWorkerHost<
 		if (this.pending.delete(id)) this.syncWorkerRef();
 	}
 
+	#hasWork(): boolean {
+		return this.pending.size > 0 || (this.#options.hasStreams?.() ?? false);
+	}
+
 	/**
 	 * Workers start unreferenced so an idle warm model never blocks exit. A
 	 * short-lived command (`oms say`, STT setup/download) awaiting IPC would
@@ -176,11 +187,18 @@ export class ModelWorkerHost<
 	syncWorkerRef(): void {
 		const worker = this.#worker;
 		if (!worker) return;
-		const shouldRef = this.pending.size > 0 || (this.#options.hasStreams?.() ?? false);
+		const shouldRef = this.#hasWork();
 		if (shouldRef === this.#refed) return;
 		this.#refed = shouldRef;
-		if (shouldRef) worker.ref();
-		else worker.unref();
+		if (shouldRef) {
+			this.#idleTimer.clear();
+			worker.ref();
+			return;
+		}
+		worker.unref();
+		this.#idleTimer.arm(() => {
+			if (this.#worker === worker && !this.#hasWork()) void this.terminate();
+		});
 	}
 
 	/**
@@ -233,13 +251,20 @@ export class ModelWorkerHost<
 		}
 	}
 
-	async terminate(): Promise<void> {
+	terminate(): Promise<void> {
+		return this.#retire();
+	}
+
+	async #retire(error?: Error): Promise<void> {
+		this.#idleTimer.clear();
 		const worker = this.#worker;
 		this.#worker = null;
+		this.#refed = false;
 		for (const unsubscribe of this.#unsubscribe) unsubscribe();
 		this.#unsubscribe = [];
-		this.#failAll(new Error(`${this.#options.name} worker terminated`), true);
-		this.#refed = false;
+		if (this.#hasWork()) {
+			this.#failAll(error ?? new Error(`${this.#options.name} worker terminated`), error === undefined);
+		}
 		try {
 			await worker?.terminate();
 		} catch {
@@ -269,9 +294,12 @@ export class ModelWorkerHost<
 		this.#options.handleMessage(message as ModelWorkerMessage<Outbound>);
 	}
 
-	/** Emit an error progress event for and settle every pending request, then fail streams. */
+	/** Detach the old work before error listeners can start requests on a replacement worker. */
 	#failAll(error: Error, terminated: boolean): void {
-		for (const request of this.pending.values()) {
+		const requests = Array.from(this.pending.values());
+		this.pending.clear();
+		this.#options.failStreams?.(error);
+		for (const request of requests) {
 			this.emitProgress({ modelKey: request.modelKey, status: "error" } as Progress, error.message);
 			if (isDownloadRequest(request)) {
 				request.resolve(terminated ? { ok: false } : { ok: false, error: error.message });
@@ -279,13 +307,5 @@ export class ModelWorkerHost<
 				this.#options.failRequest(request, error, terminated);
 			}
 		}
-		this.pending.clear();
-		this.#options.failStreams?.(error);
-	}
-
-	#handleWorkerError(error: Error): void {
-		logger.warn(`${this.#options.name}: worker error`, { error: error.message });
-		this.#failAll(error, false);
-		void this.terminate();
 	}
 }

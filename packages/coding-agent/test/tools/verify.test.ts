@@ -1,19 +1,58 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import type { AgentToolResult } from "@oh-my-soup/pi-agent-core";
 import type { Message } from "@oh-my-soup/pi-ai";
 import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
+import { ArtifactManager } from "@oh-my-soup/pi-coding-agent/session/artifacts";
 import { BUILTIN_TOOLS, type ToolSession } from "@oh-my-soup/pi-coding-agent/tools";
+import { readDigestArtifact } from "@oh-my-soup/pi-coding-agent/tools/insight/digest-artifacts";
+import { readVerification } from "@oh-my-soup/pi-coding-agent/tools/insight/evidence";
 import { VerifyTool } from "@oh-my-soup/pi-coding-agent/tools/insight/verify";
 import { TempDir } from "@oh-my-soup/pi-utils";
 
-function sessionFor(cwd: string): ToolSession {
+function sessionFor(cwd: string, bashPolicy?: "allow" | "deny"): ToolSession {
 	return {
 		cwd,
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
-		settings: Settings.isolated({ "bash.autoBackground.enabled": false }),
+		settings: Settings.isolated({
+			"bash.autoBackground.enabled": false,
+			...(bashPolicy && { "tools.approval": { bash: bashPolicy } }),
+		}),
 	};
+}
+
+function text(result: AgentToolResult): string {
+	return result.content.find(block => block.type === "text")!.text;
+}
+
+async function participant(
+	dir: TempDir,
+	artifacts: ArtifactManager,
+	agent: string,
+	bashPolicy: "allow" | "deny" = "allow",
+) {
+	const session = sessionFor(dir.absolute(), bashPolicy);
+	session.getAgentId = () => agent;
+	session.getArtifactsDir = () => artifacts.dir;
+	session.getArtifactManager = () => artifacts;
+	session.allocateOutputArtifact = name => artifacts.allocatePath(name);
+	const bash = (await BUILTIN_TOOLS.bash(session)) ?? undefined;
+	session.getToolForEvalBridge = name => (name === "bash" ? bash : undefined);
+	return { tool: new VerifyTool(session), session };
+}
+
+async function project(dir: TempDir) {
+	await Bun.write(dir.join("package.json"), JSON.stringify({ scripts: { typecheck: "bun ./check.ts" } }));
+	await Bun.write(dir.join("check.ts"), 'import { appendFileSync } from "node:fs"; appendFileSync("runs.log", "+");');
+	await Bun.write(dir.join("source.ts"), "export const value = 1;");
+	await Bun.write(
+		dir.join("source.test.ts"),
+		`import { test, expect } from "bun:test";
+import { value } from "./source";
+test("positive", () => expect(value).toBeGreaterThan(0));`,
+	);
 }
 
 describe("verify", () => {
@@ -221,5 +260,123 @@ false
 		messages.length = 0;
 		const compacted = await tool.execute("compacted", params);
 		expect(compacted.content.find(block => block.type === "text")?.text).toContain("No visible matching baseline");
+	});
+
+	it("keeps raw failure sites visible beside a replayable digest and refuses a clipped baseline", async () => {
+		await using dir = await TempDir.create("verify-digest-");
+		await using storage = await TempDir.create("verify-artifacts-");
+		const { tool, session } = await participant(dir, new ArtifactManager(storage.absolute()), "Checker");
+		const repeated = "code.ts(1,1): error TS1001: repeated failure\n".repeat(100);
+		const distinct = "code.ts(17,1): error TS1002: distinct failure\n";
+		const params = { commands: ["cat errors.log; false"], baseline: true };
+		await Bun.write(dir.join("errors.log"), repeated + distinct);
+		const report = text(await tool.execute("inline", params));
+		expect(report).toContain("#1 code.ts:17:1 TS1002 distinct failure");
+		expect(report).toContain("Baseline recorded.");
+		const source = report.match(/#1 digest \(raw: (artifact:\/\/\d+)\)/)![1];
+		expect(await readDigestArtifact(session, source)).toContain(repeated + distinct);
+
+		const large = repeated.repeat(20) + distinct;
+		await Bun.write(dir.join("errors.log"), large);
+		const clipped = text(await tool.execute("spill", params));
+		expect(clipped).toContain("output shortened");
+		expect(clipped).not.toContain("Baseline recorded.");
+		const spill = clipped.match(/#1 digest \(raw: (artifact:\/\/\d+)\)/)![1];
+		expect(await readDigestArtifact(session, spill)).toContain(large);
+	});
+
+	it("reuses only an authorized matching pass by request and invalidates it after input edits", async () => {
+		await using dir = await TempDir.create("verify-reuse-");
+		await project(dir);
+		await using storage = await TempDir.create("verify-artifacts-");
+		const artifacts = new ArtifactManager(storage.absolute());
+		const first = await participant(dir, artifacts, "First");
+		const params = { paths: ["source.ts"] };
+		const initial = await first.tool.execute("initial", { ...params, baseline: true });
+		expect(text(initial)).toContain("Baseline recorded.");
+		const second = await participant(dir, artifacts, "Second");
+		const plan = { ...params, plan: true };
+		expect(text(await second.tool.execute("prior", plan))).toContain("Historical verification: First passed");
+		const other = await second.tool.execute("other", { paths: ["source.test.ts"], plan: true });
+		expect(text(other)).not.toContain("Historical verification");
+		const reuse = { ...params, reuse: true };
+		expect(text(await second.tool.execute("reuse", reuse))).toContain("Reused by request; nothing ran");
+		expect(await Bun.file(dir.join("runs.log")).text()).toBe("+");
+
+		const restricted = await participant(dir, artifacts, "Restricted", "deny");
+		expect(text(await restricted.tool.execute("denied", plan))).not.toContain("Historical verification");
+		delete restricted.session.getToolForEvalBridge;
+		await expect(restricted.tool.execute("disabled", reuse)).rejects.toThrow("requires bash enabled");
+
+		const fresh = text(await second.tool.execute("fresh", params));
+		expect(fresh).toContain("No visible matching baseline");
+		expect(fresh).not.toContain("Reused");
+		expect(await Bun.file(dir.join("runs.log")).text()).toBe("++");
+		await Bun.write(dir.join("source.ts"), "export const value = 2;");
+		expect(text(await second.tool.execute("stale", plan))).not.toContain("Historical verification");
+		expect(text(await second.tool.execute("changed", reuse))).not.toContain("Reused");
+		await Bun.write(dir.join("package-lock.json"), "{}");
+		expect(text(await second.tool.execute("lock", reuse))).not.toContain("Reused");
+		expect(await Bun.file(dir.join("runs.log")).text()).toBe("++++");
+	});
+
+	it("shares failure fingerprints, never command output or another agent's baseline", async () => {
+		await using dir = await TempDir.create("verify-evidence-");
+		await project(dir);
+		await Bun.write(
+			dir.join("check.ts"),
+			'console.log("source.ts(1,1): error TS1001: private-message"); process.exit(1);',
+		);
+		await using storage = await TempDir.create("verify-artifacts-");
+		const { tool, session } = await participant(dir, new ArtifactManager(storage.absolute()), "Author");
+		const params = { paths: ["source.ts"] };
+		const first = await tool.execute("author", { ...params, baseline: true });
+		const report = text(first);
+		expect(report).toContain("private-message");
+		const revision = report.match(/@([a-f0-9]{64})/)![1];
+		const prior = await readVerification(session, revision);
+		expect(prior).toMatchObject({ revision, paths: params.paths, agent: "Author", passed: false });
+		expect(prior?.selection).toMatch(/^[a-f0-9]{64}$/);
+		expect(prior?.diagnostics.some(line => line.includes("TS1001 sha256:"))).toBe(true);
+		expect(JSON.stringify(prior)).not.toMatch(/private-message|bun run/);
+		const messages: Message[] = [
+			{
+				role: "toolResult",
+				toolName: "verify",
+				toolCallId: "author",
+				content: first.content,
+				isError: true,
+				timestamp: Date.now(),
+			},
+		];
+		session.getContextMessages = () => messages;
+		session.getAgentId = () => "Reader";
+		const preview = text(await tool.execute("plan", { ...params, plan: true }));
+		expect(preview).toContain("Historical verification: Author failed");
+		expect(preview).not.toContain("private-message");
+		const rerun = await tool.execute("reader", { ...params, reuse: true });
+		expect(rerun.isError).toBe(true);
+		expect(text(rerun)).toContain("No visible matching baseline");
+	});
+
+	it("never caches explicit commands or reports a gap as a passing check", async () => {
+		await using dir = await TempDir.create("verify-unbound-");
+		await using storage = await TempDir.create("verify-artifacts-");
+		const { tool, session } = await participant(dir, new ArtifactManager(storage.absolute()), "Caller");
+		await Bun.write(
+			dir.join("only.test.ts"),
+			'import { expect, test } from "bun:test"; test("ok", () => expect(1 + 1).toBe(2));',
+		);
+		const paths = ["only.test.ts"];
+		const manual = { paths, commands: ["printf done >> manual.log"], reuse: true };
+		await tool.execute("one", manual);
+		await tool.execute("two", manual);
+		expect(await Bun.file(dir.join("manual.log")).text()).toBe("donedone");
+		const partial = await tool.execute("partial", { paths, baseline: true });
+		expect(partial.isError).toBe(true);
+		expect(text(partial)).toContain("No project check discovered");
+		expect(text(partial)).not.toContain("Baseline recorded.");
+		const revision = text(partial).match(/@([a-f0-9]{64})/)![1];
+		expect(await readVerification(session, revision)).toBeUndefined();
 	});
 });

@@ -10,7 +10,14 @@ import { STTController, type STTControllerDependencies } from "@oh-my-soup/pi-co
 import { getTinyModelsCacheDir, removeWithRetries, setAgentDir } from "@oh-my-soup/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
-const WHISPER_BASE_REPO = "onnx-community/whisper-base";
+const WHISPER_BASE_REPO = "openai/whisper-base";
+const WHISPER_FILES = [
+	"config.json",
+	"generation_config.json",
+	"tokenizer.json",
+	"tokenizer_config.json",
+	"model.safetensors",
+];
 const NEMOTRON_REPO = "csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-160ms-int8-2026-04-25";
 const DICTATION_MODELS = [
 	getBundledModel("local", "whisper-base"),
@@ -45,35 +52,60 @@ describe("isSttModelCached completeness", () => {
 
 	afterEach(async () => {
 		restoreSettingsTestState(state);
+		vi.restoreAllMocks();
 		await removeWithRetries(tmp);
 	});
 
-	it("treats a transformers model as cached only when both encoder and decoder onnx are present", async () => {
-		const repoDir = path.join(cacheDir, WHISPER_BASE_REPO);
-		await touch(path.join(repoDir, "config.json"));
-		await touch(path.join(repoDir, "onnx", "encoder_model.onnx"));
-		// Only the encoder shard landed — an interrupted Whisper download.
-		expect(await downloader.isSttModelCached("whisper-base")).toBe(false);
+	for (const { key, repo, files } of [
+		{ key: "whisper-base", repo: WHISPER_BASE_REPO, files: WHISPER_FILES },
+		{
+			key: "nemotron-streaming-en-0.6b",
+			repo: NEMOTRON_REPO,
+			files: ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"],
+		},
+	]) {
+		it(`requires all ${key} checkpoint files and ignores interrupted downloads`, async () => {
+			const repoDir = path.join(cacheDir, repo);
+			for (const file of files) await touch(path.join(repoDir, file));
+			expect(await downloader.isSttModelCached(key)).toBe(true);
 
-		await touch(path.join(repoDir, "onnx", "decoder_model_merged.onnx"));
-		expect(await downloader.isSttModelCached("whisper-base")).toBe(true);
+			for (const file of files) {
+				const filePath = path.join(repoDir, file);
+				await fs.rename(filePath, `${filePath}.part`);
+				expect(await downloader.isSttModelCached(key)).toBe(false);
+				await fs.writeFile(filePath, "");
+				expect(await downloader.isSttModelCached(key)).toBe(false);
+				await fs.unlink(filePath);
+				await fs.rename(`${filePath}.part`, filePath);
+			}
+		});
+	}
+
+	it("aggregates checkpoint bytes and waits for model readiness after file completion", async () => {
+		const key = "whisper-base";
+		for (const file of WHISPER_FILES) await touch(path.join(cacheDir, WHISPER_BASE_REPO, file));
+		vi.spyOn(asrClient.sttClient, "downloadModel").mockImplementation(async (modelKey, options) => {
+			const progress = options!.onProgress!;
+			progress({ modelKey, status: "progress", file: "config.json", loaded: 10, total: 10 });
+			progress({ modelKey, status: "done", file: "config.json" });
+			progress({ modelKey, status: "progress", file: "model.safetensors", loaded: 40, total: 90 });
+			progress({ modelKey, status: "progress", file: "model.safetensors", loaded: 90, total: 90 });
+			progress({ modelKey, status: "done", file: "model.safetensors" });
+			progress({ modelKey, status: "ready" });
+			return { ok: true };
+		});
+		const events: downloader.SttDownloadProgress[] = [];
+		await downloader.downloadSttModel(key, event => events.push(event));
+		expect(events[2]).toMatchObject({ repo: WHISPER_BASE_REPO, loaded: 50, total: 100, percent: 50 });
+		expect(events.slice(0, -1).every(event => event.percent < 100)).toBe(true);
+		expect(events.at(-1)).toMatchObject({ status: "ready", loaded: 100, total: 100, percent: 100 });
 	});
 
-	it("requires complete online model weights rather than interrupted downloads", async () => {
-		const key = "nemotron-streaming-en-0.6b";
-		const repoDir = path.join(cacheDir, NEMOTRON_REPO);
-		const files = ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"];
-		for (const file of files) {
-			await touch(path.join(repoDir, file));
-		}
-		expect(await downloader.isSttModelCached(key)).toBe(true);
-
-		for (const file of files) {
-			const filePath = path.join(repoDir, file);
-			await fs.rename(filePath, `${filePath}.part`);
-			expect(await downloader.isSttModelCached(key)).toBe(false);
-			await fs.rename(`${filePath}.part`, filePath);
-		}
+	it("rejects worker success if the Whisper checkpoint is incomplete", async () => {
+		vi.spyOn(asrClient.sttClient, "downloadModel").mockResolvedValue({ ok: true });
+		await expect(downloader.downloadSttModel("whisper-base")).rejects.toThrow(
+			`Speech model download finished without required files (${WHISPER_BASE_REPO})`,
+		);
 	});
 });
 

@@ -290,19 +290,24 @@ export class ImportResolver {
 		}
 	}
 
-	#script(base: string): string | undefined {
-		if (this.#files.has(base)) return base;
+	/** Ordered candidates for both indexed resolution and bounded, permission-checked probes. */
+	static *scriptCandidates(base: string): Generator<string> {
+		yield base;
 		const ext = extname(base);
 		if (/^\.[cm]?jsx?$/.test(ext)) {
 			const stem = base.slice(0, -ext.length);
 			const target = stem + ext.replace("j", "t");
-			if (this.#files.has(target)) return target;
-			if (ext === ".js" && this.#files.has(`${stem}.tsx`)) return `${stem}.tsx`;
-			if (this.#files.has(`${stem}.d.ts`)) return `${stem}.d.ts`;
+			yield target;
+			if (ext === ".js") yield `${stem}.tsx`;
+			yield `${stem}.d.ts`;
 		}
-		for (const suffix of EXTENSIONS) if (this.#files.has(base + suffix)) return base + suffix;
+		for (const suffix of EXTENSIONS) yield base + suffix;
 		const index = join(base, "index");
-		for (const suffix of EXTENSIONS) if (this.#files.has(index + suffix)) return index + suffix;
+		for (const suffix of EXTENSIONS) yield index + suffix;
+	}
+
+	#script(base: string): string | undefined {
+		for (const file of ImportResolver.scriptCandidates(base)) if (this.#files.has(file)) return file;
 	}
 
 	#target(dir: string, value: unknown, star: string, depth = 0): string | undefined {

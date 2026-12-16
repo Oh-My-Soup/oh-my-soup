@@ -52,12 +52,8 @@ export type SttWorkerOutbound =
 
 /**
  * Wire transport between the parent (`SttClient`) and the speech-recognition
- * subprocess. The parent owns the subprocess lifecycle (graceful work, hard
- * SIGKILL on shutdown); the protocol therefore carries no explicit close
- * handshake — once the parent decides to terminate, it signals the OS to reap
- * the child so `onnxruntime-node`'s NAPI finalizer never runs in any shared
- * address space (the destructor segfaults Bun on shutdown; issue #1606). See
- * `asr-client.ts` for the spawn/kill glue.
+ * subprocess. The parent owns the subprocess lifecycle, so the protocol
+ * carries no explicit close handshake. See `asr-client.ts` for spawn/kill.
  */
 export interface SttTransport {
 	send(message: SttWorkerOutbound): void;

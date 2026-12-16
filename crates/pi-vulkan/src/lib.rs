@@ -11,6 +11,10 @@ use ash::vk::{
 	PipelineStageFlags as Stage,
 };
 
+mod resident;
+
+pub use resident::Resident;
+
 const INPUT: usize = 0;
 const STORAGE: usize = 2;
 const IO: usize = 3;

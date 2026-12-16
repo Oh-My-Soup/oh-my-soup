@@ -39,27 +39,15 @@
     "fmt": "oxfmt --no-error-on-unmatched-pattern 'src/**/*.{ts,tsx}' '{test,bench,examples,scripts}/**/*.ts' '*.ts'"
   },
   "dependencies": {
+    "@bufbuild/protobuf": "2.15.0",
+    "@huggingface/tokenizers": "catalog:",
     "@oh-my-soup/pi-ai": "catalog:",
     "@oh-my-soup/pi-catalog": "catalog:",
     "@oh-my-soup/pi-natives": "catalog:",
     "@oh-my-soup/pi-utils": "catalog:"
   },
-  "peerDependencies": {
-    "fastembed": "3.0.0",
-    "onnxruntime-node": "1.21.0"
-  },
-  "peerDependenciesMeta": {
-    "fastembed": {
-      "optional": true
-    },
-    "onnxruntime-node": {
-      "optional": true
-    }
-  },
   "devDependencies": {
-    "@types/bun": "catalog:",
-    "fastembed": "catalog:",
-    "onnxruntime-node": "catalog:"
+    "@types/bun": "catalog:"
   },
   "engines": {
     "bun": ">=1.4.4"

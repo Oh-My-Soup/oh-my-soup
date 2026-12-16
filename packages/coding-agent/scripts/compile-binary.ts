@@ -9,13 +9,6 @@ import { buildDocsIndexPayload } from "./generate-docs-index";
 import { createJsonParsePlugin } from "./json-parse-plugin";
 import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
 
-/** Native runtime dependencies always resolved from the on-demand install instead of embedded into compiled binaries. */
-export const COMPILED_EXTERNAL_DEPENDENCIES: readonly string[] = Object.freeze([
-	"@huggingface/transformers",
-	"fastembed",
-	"onnxruntime-node",
-]);
-
 /** Inputs shared by local and release coding-agent binary builds. */
 export interface CodingAgentCompileOptions {
 	/** Absolute repository root used for package resolution. */
@@ -72,7 +65,6 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			entrypoints: [options.entrypoint],
 			root: options.repoRoot,
 			...(aot ? { conditions: ["production"], deprecatedNamespaceObjectSetters: false } : {}),
-			external: [...COMPILED_EXTERNAL_DEPENDENCIES],
 			files: { ...nativeFiles, ...agyFiles },
 			define: {
 				...(aot ? { "process.env.NODE_ENV": JSON.stringify("production") } : {}),

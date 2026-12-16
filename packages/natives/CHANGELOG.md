@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `digestOutput` to group diagnostic and log records, summarize numeric and JSON data, compare captures and page through original occurrences within a token budget.
+- Schedule background Vulkan diff warmup with `prewarmDiffGpu()` and configure idle buffer release with `setDiffGpuIdleMs()` (default 15 minutes).
+
 ## [19.1.0] - 2026-12-15
 
 ### Added

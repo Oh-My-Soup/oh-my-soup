@@ -111,6 +111,21 @@ describe("issue #4910: diagnostics pipeline is wall-clock bounded", () => {
 		expect(aborted).toBe(true);
 	});
 
+	test("a partial timeout cannot turn the healthy sibling's clean report into reward evidence", async () => {
+		const outcomes: boolean[] = [];
+		const result = await getDiagnosticsForFile(
+			"/tmp/issue-4910/falcon_emu.py",
+			"/tmp/issue-4910",
+			[
+				["healthy-linter-4910", healthyLinterConfig()],
+				["hung-linter-4910", hungLinterConfig()],
+			],
+			{ pipelineBudgetMs: 50, evidence: { content: "speed = 1", report: errored => outcomes.push(errored) } },
+		);
+		expect(result?.server).toBe("healthy-linter-4910");
+		expect(outcomes).toEqual([]);
+	});
+
 	test("a healthy linter still reports normally under the same budget", async () => {
 		const result = await getDiagnosticsForFile(
 			"/tmp/issue-4910/falcon_emu.py",

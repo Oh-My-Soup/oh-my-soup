@@ -1,106 +1,26 @@
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { getTinyModelsCacheDir } from "@oh-my-soup/pi-utils";
-import { slangLibraryPath } from "../mnemopi/slang-path";
-import type {
-	AutomaticSpeechRecognitionOutput,
-	AutomaticSpeechRecognitionPipeline,
-	ProgressInfo,
-} from "../subprocess/transformers-types";
-import {
-	errorMessage,
-	errorText,
-	loadTransformersRuntime,
-	MemoizedRuntime,
-	replayCachedReady,
-	sendLog,
-	sendProgress,
-	TRANSFORMERS_VERSION,
-} from "../subprocess/worker-runtime";
-import { resolveTinyModelDevicePreference, type TinyModelDevice, tinyModelDeviceLoadOrder } from "../tiny/device";
-import { resolveTinyModelDtypeOverride, type TinyModelDtype } from "../tiny/dtype";
+import { slangLibraryPath } from "@oh-my-soup/pi-mnemopi/core/slang-path";
+import { modelFile, type ModelProgress } from "../inference/checkpoint";
+import { errorMessage, errorText, replayCachedReady, sendLog } from "../subprocess/worker-runtime";
+import { resolveTinyModelDevicePreference, type TinyNativeDevice } from "../tiny/device";
+import { resolveTinyModelDtypeOverride } from "../tiny/dtype";
 import type { SttTransport, SttWorkerInbound } from "./asr-protocol";
 import { type EndpointerEvent, StreamEndpointer } from "./endpointer";
-import {
-	getSttModelSpec,
-	type SherpaSttModelSpec,
-	type SttModel,
-	type SttModelKey,
-	type TransformersSttModelSpec,
-} from "./models";
-import {
-	loadSherpaRuntime,
-	SHERPA_PACKAGE,
-	SHERPA_VERSION,
-	type SherpaOfflineRecognizer,
-	type SherpaOnlineRecognizer,
-	type SherpaOnlineStream,
-	type SherpaRuntime,
-} from "./sherpa-runtime";
-import { openSpeechRecognizer } from "./vulkan/recognizer";
+import { getSttModelSpec, type SttModel, type SttModelKey, type TransducerSttModelSpec } from "./models";
+import type { OnlineRecognizer, OnlineStream } from "./recognizer-types";
+import { openSpeechRecognizer, type SpeechRecognizer } from "./vulkan/recognizer";
+import { openWhisper, type WhisperRecognizer } from "./whisper";
 
 const ASR_TASK = "automatic-speech-recognition";
-// Whisper long-form decoding: split into 30s windows with 5s overlap so audio of
-// any length transcribes without exceeding the 30s receptive field.
-const CHUNK_LENGTH_S = 30;
-const STRIDE_LENGTH_S = 5;
 // The client resamples to 16 kHz mono float32 for both local recognizers.
 const ASR_SAMPLE_RATE = 16_000;
 const ONLINE_TERMINAL_PADDING = new Float32Array(ASR_SAMPLE_RATE * 0.6);
-// Hub origin for raw sherpa-onnx model files (encoder/decoder/joiner/tokens).
-const HF_RESOLVE_BASE = "https://huggingface.co";
-// Coalesce download progress so streaming a multi-hundred-MB model file doesn't
-// flood the IPC channel with one event per chunk.
-const PROGRESS_EMIT_BYTES = 4_000_000;
-
-const sttModelDevicePreference = resolveTinyModelDevicePreference();
-const sttModelDtypeOverride = resolveTinyModelDtypeOverride();
-
-/**
- * Subset of the transformers.js ASR call options we set. The index signature
- * mirrors `GenerationFunctionParameters` so this is assignable to the pipeline's
- * `Partial<AutomaticSpeechRecognitionConfig>` param (not re-exported from the
- * package root, so we model only what we pass).
- */
-interface AsrCallOptions {
-	chunk_length_s: number;
-	stride_length_s: number;
-	return_timestamps: boolean;
-	task?: string;
-	language?: string;
-	[key: string]: unknown;
-}
-
-interface TransformersRuntime {
-	env: {
-		cacheDir?: string;
-		allowLocalModels?: boolean;
-		logLevel?: unknown;
-	};
-	LogLevel: {
-		ERROR: unknown;
-	};
-	pipeline: (
-		task: typeof ASR_TASK,
-		model: string,
-		options: {
-			device: TinyModelDevice;
-			dtype: TinyModelDtype;
-			progress_callback: (info: ProgressInfo) => void;
-		},
-	) => Promise<AutomaticSpeechRecognitionPipeline>;
-}
 
 /** A warm model plus the engine that loaded it; cached per tier key. */
-type LoadedModel =
-	| { engine: "transformers"; pipeline: AutomaticSpeechRecognitionPipeline }
-	| { engine: "sherpa" | "vulkan"; mode: "offline"; recognizer: SherpaOfflineRecognizer }
-	| { engine: "sherpa" | "vulkan"; mode: "online"; recognizer: SherpaOnlineRecognizer };
+type LoadedModel = { engine: "whisper"; recognizer: WhisperRecognizer } | ({ engine: "transducer" } & SpeechRecognizer);
 
 const models = new Map<SttModelKey, Promise<LoadedModel>>();
 // Serialize all model inference on a single chain: the recognizers are not
-// guaranteed reentrant and Vulkan streams share device scratch. Batch
+// guaranteed reentrant and transducer streams share device scratch. Batch
 // transcribes and live-stream segment/partial decodes share this lock.
 let modelLock = Promise.resolve();
 function runOnModel<T>(work: () => Promise<T>): Promise<T> {
@@ -111,268 +31,79 @@ function runOnModel<T>(work: () => Promise<T>): Promise<T> {
 	);
 	return run;
 }
-const transformersRuntime = new MemoizedRuntime<TransformersRuntime>();
-const sherpaRuntime = new MemoizedRuntime<SherpaRuntime>();
 
-function getSttRuntimeDir(): string {
-	const key = TRANSFORMERS_VERSION.replace(/[^A-Za-z0-9._-]/g, "_");
-	return path.join(path.dirname(getTinyModelsCacheDir()), "stt-runtime", `transformers-${key}`);
-}
-
-async function loadPipelineOnDevice(
-	transformers: TransformersRuntime,
-	spec: TransformersSttModelSpec,
-	modelKey: SttModelKey,
-	transport: SttTransport,
-	requestId: string,
-	device: TinyModelDevice,
-): Promise<AutomaticSpeechRecognitionPipeline> {
-	return transformers.pipeline(ASR_TASK, spec.repo, {
-		device,
-		dtype: sttModelDtypeOverride ?? spec.dtype,
-		progress_callback: info => sendProgress(transport, requestId, modelKey, info),
-	});
-}
-
-async function loadPipelineWithDeviceFallback(
-	transformers: TransformersRuntime,
-	spec: TransformersSttModelSpec,
-	modelKey: SttModelKey,
-	transport: SttTransport,
-	requestId: string,
-): Promise<{ pipeline: AutomaticSpeechRecognitionPipeline; device: TinyModelDevice }> {
-	const devices = tinyModelDeviceLoadOrder(sttModelDevicePreference);
-	if (devices[0] !== sttModelDevicePreference.device) {
-		sendLog(transport, "warn", "stt: requested device is unsafe in the worker; using CPU", {
-			modelKey,
-			repo: spec.repo,
-			requestedDevice: sttModelDevicePreference.device,
-			device: devices[0],
-		});
-	}
-	for (let i = 0; i < devices.length; i += 1) {
-		const device = devices[i]!;
-		try {
-			return {
-				pipeline: await loadPipelineOnDevice(transformers, spec, modelKey, transport, requestId, device),
-				device,
-			};
-		} catch (error) {
-			if (i === devices.length - 1) throw error;
-			const fallbackDevice = devices[i + 1]!;
-			sendLog(transport, "warn", "stt: accelerated device failed; falling back", {
-				modelKey,
-				repo: spec.repo,
-				device,
-				fallbackDevice,
-				error: errorMessage(error),
-			});
-		}
-	}
-	throw new Error("No stt model devices configured");
-}
-
-async function loadTransformersModel(
-	spec: TransformersSttModelSpec,
-	modelKey: SttModelKey,
-	transport: SttTransport,
-	requestId: string,
-): Promise<LoadedModel> {
-	const transformers = await loadTransformersRuntime(
-		transformersRuntime,
-		transport,
-		requestId,
-		modelKey,
-		getSttRuntimeDir,
-	);
-	const startedAt = performance.now();
-	const { pipeline, device } = await loadPipelineWithDeviceFallback(
-		transformers,
-		spec,
-		modelKey,
-		transport,
-		requestId,
-	);
-	sendLog(transport, "debug", "stt: local model loaded", {
-		modelKey,
-		repo: spec.repo,
-		engine: "transformers",
-		device,
-		requestedDevice: sttModelDevicePreference.device,
-		dtype: sttModelDtypeOverride ?? spec.dtype,
-		elapsedMs: Math.round(performance.now() - startedAt),
-	});
-	return { engine: "transformers", pipeline };
-}
-
-/**
- * Stream a single sherpa-onnx model file from the Hub into the cache, writing to
- * a `.part` sidecar and renaming on completion so an interrupted fetch never
- * reads as cached. Emits coalesced per-file progress for the aggregating client.
- */
-async function downloadSherpaFile(
-	repo: string,
-	filename: string,
-	dest: string,
-	modelKey: SttModelKey,
-	transport: SttTransport,
-	requestId: string,
-): Promise<void> {
-	const url = `${HF_RESOLVE_BASE}/${repo}/resolve/main/${filename}`;
-	const response = await fetch(url, { redirect: "follow" });
-	if (!response.ok || !response.body) {
-		throw new Error(`Failed to download ${filename} (${repo}): HTTP ${response.status}`);
-	}
-	const total = Number(response.headers.get("content-length") ?? 0);
-	transport.send({
-		type: "progress",
-		id: requestId,
-		event: { modelKey, status: "download", name: `${repo}/${filename}`, file: filename },
-	});
-	const part = `${dest}.part`;
-	const handle = await fs.open(part, "w");
-	let loaded = 0;
-	let lastEmitted = 0;
-	const reader = response.body.getReader();
-	try {
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			if (!value) continue;
-			await handle.write(value);
-			loaded += value.byteLength;
-			if (loaded - lastEmitted >= PROGRESS_EMIT_BYTES || (total > 0 && loaded >= total)) {
-				lastEmitted = loaded;
-				transport.send({
-					type: "progress",
-					id: requestId,
-					event: {
-						modelKey,
-						status: "progress",
-						name: `${repo}/${filename}`,
-						file: filename,
-						loaded,
-						total: total || loaded,
-					},
-				});
-			}
-		}
-	} finally {
-		await handle.close();
-	}
-	await fs.rename(part, dest);
-}
-
-/**
- * Ensure all sherpa-onnx model files for a tier are present in the cache,
- * downloading any that are missing, and return their absolute paths.
- */
-async function ensureSherpaModelFiles(
-	spec: SherpaSttModelSpec,
-	modelKey: SttModelKey,
-	transport: SttTransport,
-	requestId: string,
-): Promise<SherpaSttModelSpec["files"]> {
-	const dir = path.join(getTinyModelsCacheDir(), spec.repo);
-	await fs.mkdir(dir, { recursive: true });
-	const resolved = {} as SherpaSttModelSpec["files"];
-	for (const role in spec.files) {
-		const key = role as keyof typeof spec.files;
-		const filename = spec.files[key];
-		const dest = path.join(dir, filename);
-		const present = await fs
-			.stat(dest)
-			.then(stats => stats.size > 0)
-			.catch(() => false);
-		if (!present) await downloadSherpaFile(spec.repo, filename, dest, modelKey, transport, requestId);
-		resolved[key] = dest;
-	}
-	return resolved;
-}
-
-function localModelDevice(): "cpu" | "vulkan" | "auto" {
+function localModelDevice(): TinyNativeDevice {
 	const requested = process.env.PI_STT_DEVICE?.trim().toLowerCase();
 	if (requested === "cpu" || requested === "vulkan") return requested;
-	if (requested && requested !== "auto") throw new Error(`Unsupported PI_STT_DEVICE=${requested}. Use cpu or vulkan.`);
-	// The tiny-model default resolves to CPU even when no preference was set.
-	if (sttModelDevicePreference.raw?.trim() && sttModelDevicePreference.device === "cpu") return "cpu";
+	if (requested && requested !== "auto") {
+		throw new Error(`Unsupported PI_STT_DEVICE=${requested}. Use auto, cpu or vulkan.`);
+	}
+	const { device } = resolveTinyModelDevicePreference();
+	if (device === "cpu") return "cpu";
+	if (!requested && device === "vulkan") return "vulkan";
 	return process.platform === "win32" || process.platform === "linux" ? "auto" : "cpu";
 }
 
-async function loadLocalModel(
-	spec: SherpaSttModelSpec,
-	modelKey: SttModelKey,
+async function openTransducer(
+	spec: TransducerSttModelSpec,
+	device: TinyNativeDevice,
+	progress: ModelProgress,
 	transport: SttTransport,
-	requestId: string,
-): Promise<LoadedModel> {
-	const device = localModelDevice();
-	const files = await ensureSherpaModelFiles(spec, modelKey, transport, requestId);
+): Promise<SpeechRecognizer> {
+	const { repo, files } = spec;
+	const paths = {
+		encoder: await modelFile(repo, files.encoder, progress),
+		decoder: await modelFile(repo, files.decoder, progress),
+		joiner: await modelFile(repo, files.joiner, progress),
+		tokens: await modelFile(repo, files.tokens, progress),
+	};
+	const online = spec.mode === "online";
 	if (device !== "cpu") {
 		try {
-			if (slangLibraryPath()) {
-				const startedAt = performance.now();
-				const model = await openSpeechRecognizer(files, spec.mode === "online");
-				sendLog(transport, "debug", "stt: local model loaded", {
-					modelKey,
-					repo: spec.repo,
-					engine: "vulkan",
-					device: model.device,
-					elapsedMs: Math.round(performance.now() - startedAt),
-				});
-				return { engine: "vulkan", ...model };
-			}
+			if (slangLibraryPath()) return await openSpeechRecognizer(paths, online, "vulkan");
 			if (device === "vulkan") throw new Error("Slang compiler not found. Set SLANG_DIR or put slangc on PATH.");
 		} catch (error) {
 			if (device === "vulkan") {
-				throw new Error(`Vulkan initialization failed for ${modelKey}: ${errorMessage(error)}`, { cause: error });
+				throw new Error(`Vulkan initialization failed for ${spec.key}: ${errorMessage(error)}`, { cause: error });
 			}
-			sendLog(transport, "warn", "stt: Vulkan initialization failed; falling back to sherpa CPU", {
-				modelKey,
-				repo: spec.repo,
+			sendLog(transport, "warn", "stt: Vulkan initialization failed; falling back to CPU", {
+				modelKey: spec.key,
+				repo,
 				error: errorMessage(error),
 			});
 		}
 	}
+	return openSpeechRecognizer(paths, online, "cpu");
+}
 
-	const runtime = await sherpaRuntime.load(() =>
-		loadSherpaRuntime(phase =>
-			transport.send({
-				type: "progress",
-				id: requestId,
-				event: { modelKey, status: phase, name: `${SHERPA_PACKAGE}@${SHERPA_VERSION}` },
-			}),
-		),
-	);
+async function openModel(spec: SttModel, transport: SttTransport, progress: ModelProgress): Promise<LoadedModel> {
+	const { key: modelKey, repo, engine } = spec;
+	const device = localModelDevice();
 	const startedAt = performance.now();
-	const numThreads = Math.max(1, Math.min(4, os.availableParallelism()));
-	const config = {
-		modelConfig: {
-			transducer: { encoder: files.encoder, decoder: files.decoder, joiner: files.joiner },
-			tokens: files.tokens,
-			modelType: spec.modelType,
-			numThreads,
-			provider: "cpu",
-			debug: 0,
-		},
-		decodingMethod: "greedy_search",
-	};
-	const model: LoadedModel =
-		spec.mode === "online"
-			? {
-					engine: "sherpa",
-					mode: "online",
-					recognizer: new runtime.OnlineRecognizer({ ...config, enableEndpoint: true }),
-				}
-			: { engine: "sherpa", mode: "offline", recognizer: await runtime.OfflineRecognizer.createAsync(config) };
+	if (engine === "whisper") {
+		const dtype = resolveTinyModelDtypeOverride() ?? spec.dtype;
+		const recognizer = await openWhisper(repo, device, dtype, progress);
+		sendLog(transport, "debug", "stt: local model loaded", {
+			modelKey,
+			repo,
+			engine,
+			device: recognizer.device,
+			requestedDevice: device,
+			dtype,
+			elapsedMs: Math.round(performance.now() - startedAt),
+		});
+		return { engine, recognizer };
+	}
+	const model = await openTransducer(spec, device, progress, transport);
 	sendLog(transport, "debug", "stt: local model loaded", {
 		modelKey,
-		repo: spec.repo,
-		engine: "sherpa",
-		provider: "cpu",
-		numThreads,
+		repo,
+		engine,
+		device: model.device,
+		requestedDevice: device,
 		elapsedMs: Math.round(performance.now() - startedAt),
 	});
-	return model;
+	return { engine, ...model };
 }
 
 async function loadModel(modelKey: SttModelKey, transport: SttTransport, requestId: string): Promise<LoadedModel> {
@@ -381,17 +112,11 @@ async function loadModel(modelKey: SttModelKey, transport: SttTransport, request
 	const cached = replayCachedReady(models, modelKey, transport, requestId, ASR_TASK, spec.repo);
 	if (cached) return cached;
 
-	const loading =
-		spec.engine === "sherpa"
-			? loadLocalModel(spec, modelKey, transport, requestId)
-			: loadTransformersModel(spec, modelKey, transport, requestId);
-	const loaded = loading.then(
+	const progress: ModelProgress = event =>
+		transport.send({ type: "progress", id: requestId, event: { ...event, modelKey } });
+	const loaded = openModel(spec, transport, progress).then(
 		model => {
-			transport.send({
-				type: "progress",
-				id: requestId,
-				event: { modelKey, status: "ready", task: ASR_TASK, model: spec.repo },
-			});
+			progress({ status: "ready", task: ASR_TASK, model: spec.repo });
 			return model;
 		},
 		error => {
@@ -409,30 +134,18 @@ async function decodeSegment(
 	audio: Float32Array,
 	language: string | undefined,
 ): Promise<string> {
-	if (model.engine !== "transformers") {
-		if (model.mode === "online") {
-			const stream = model.recognizer.createStream();
-			acceptOnlineAudio(model.recognizer, stream, audio);
-			return finishOnlineStream(model.recognizer, stream);
-		}
+	if (model.engine === "whisper") {
+		return (await model.recognizer.transcribe(audio, spec.englishOnly ? undefined : language)).trim();
+	}
+	if (model.mode === "online") {
 		const stream = model.recognizer.createStream();
-		stream.acceptWaveform({ samples: audio, sampleRate: ASR_SAMPLE_RATE });
-		const result = await model.recognizer.decodeAsync(stream);
-		return (result.text ?? "").trim();
+		acceptOnlineAudio(model.recognizer, stream, audio);
+		return finishOnlineStream(model.recognizer, stream);
 	}
-	const options: AsrCallOptions = {
-		chunk_length_s: CHUNK_LENGTH_S,
-		stride_length_s: STRIDE_LENGTH_S,
-		return_timestamps: false,
-	};
-	// English-only Whisper checkpoints reject `language`/`task`; multilingual ones
-	// take the configured source language (auto-detected when omitted).
-	if (!spec.englishOnly) {
-		options.task = "transcribe";
-		if (language) options.language = language;
-	}
-	const output = (await model.pipeline(audio, options)) as AutomaticSpeechRecognitionOutput;
-	return (output.text ?? "").trim();
+	const stream = model.recognizer.createStream();
+	stream.acceptWaveform({ samples: audio, sampleRate: ASR_SAMPLE_RATE });
+	const result = await model.recognizer.decodeAsync(stream);
+	return result.text.trim();
 }
 
 async function transcribeAudio(
@@ -476,7 +189,7 @@ interface StreamingSession {
 	endpointer: StreamEndpointer;
 	/** Online models consume each incoming chunk once, retaining one native stream. */
 	audioQueue: Float32Array[];
-	onlineStream?: SherpaOnlineStream;
+	onlineStream?: OnlineStream;
 	lastPartial: string;
 	/** Finalized segments awaiting decode, in order. */
 	segmentQueue: Float32Array[];
@@ -550,8 +263,8 @@ function commitOnlineSegment(session: StreamingSession, transport: SttTransport,
 }
 
 function acceptOnlineAudio(
-	recognizer: SherpaOnlineRecognizer,
-	stream: SherpaOnlineStream,
+	recognizer: OnlineRecognizer,
+	stream: OnlineStream,
 	audio: Float32Array,
 	onDecode?: () => void,
 ): void {
@@ -567,7 +280,7 @@ function acceptOnlineAudio(
 	}
 }
 
-function finishOnlineStream(recognizer: SherpaOnlineRecognizer, stream: SherpaOnlineStream): string {
+function finishOnlineStream(recognizer: OnlineRecognizer, stream: OnlineStream): string {
 	stream.acceptWaveform({ samples: ONLINE_TERMINAL_PADDING, sampleRate: ASR_SAMPLE_RATE });
 	stream.inputFinished();
 	while (recognizer.isReady(stream)) recognizer.decode(stream);
@@ -577,7 +290,7 @@ function finishOnlineStream(recognizer: SherpaOnlineRecognizer, stream: SherpaOn
 async function pumpOnlineSession(
 	session: StreamingSession,
 	transport: SttTransport,
-	recognizer: SherpaOnlineRecognizer,
+	recognizer: OnlineRecognizer,
 ): Promise<void> {
 	await runOnModel(async () => {
 		if (session.cancelled) return;
@@ -612,7 +325,7 @@ async function pumpSession(session: StreamingSession, transport: SttTransport): 
 	session.pumping = true;
 	try {
 		const model = await session.model;
-		if (model.engine !== "transformers" && model.mode === "online") {
+		if (model.engine === "transducer" && model.mode === "online") {
 			// Audio or Stop can arrive while awaiting the model lock; drain again
 			// until neither queued audio nor an unfinished Stop remains.
 			while (!session.cancelled && sessions.get(session.id) === session) {
@@ -675,7 +388,7 @@ function handleStreamMessage(
 	switch (message.type) {
 		case "stream_audio":
 			if (session.ended) return;
-			if (session.spec.engine === "sherpa" && session.spec.mode === "online") {
+			if (session.spec.engine === "transducer" && session.spec.mode === "online") {
 				session.audioQueue.push(message.audio);
 			} else {
 				ingestStreamEvents(session, session.endpointer.push(message.audio));
@@ -686,7 +399,7 @@ function handleStreamMessage(
 			if (session.ended) return;
 			session.ended = true;
 			session.pendingPartial = null;
-			if (!(session.spec.engine === "sherpa" && session.spec.mode === "online")) {
+			if (!(session.spec.engine === "transducer" && session.spec.mode === "online")) {
 				ingestStreamEvents(session, session.endpointer.flush());
 			}
 			void pumpSession(session, transport);

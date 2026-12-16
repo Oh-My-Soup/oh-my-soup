@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod detect;
+pub mod digest;
 pub mod engine;
 pub mod filters;
 pub mod primitives;

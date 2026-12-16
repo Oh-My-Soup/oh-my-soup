@@ -2,10 +2,31 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Local text models, Whisper and Kokoro now download safetensors checkpoints on first use. Select `auto`, `vulkan`, `cpu` or `mlx` for `providers.tinyModelDevice`; use `MNEMOPI_EMBEDDING_BACKEND=cpu` instead of `fastembed`.
+
 ### Added
 
 - Explore changes with `xd://slice` (`inspect:true` for types and consumers), `xd://impact` for downstream dependencies and tests, and `xd://context` for changed or unseen lines.
 - Plan or run affected checks with `xd://verify` (`gate:true` for formatting, lint, types and focused tests), check shared TypeScript APIs with `xd://contract`, and replay reads and plans on disposable files with `xd://probe`.
+- Map a subsystem with `xd://survey`, review uncommitted work by agent with `xd://changes`, and compare saved output with `xd://digest` without rerunning commands.
+- Resolve local toolchains with `xd://environment` for `bash` and `xd://bench`. Compare exact outputs or measure interleaved runs with `xd://bench`.
+- Mnemopi now compares related claims using embeddings and the memory model, with optional higher-reasoning review for uncertain conflicts. Use `mnemopi.contradictionMode` to preview decisions in `shadow` or turn them `off`.
+- Mnemopi learns from local tests (including filtered runs and tests through a caller), builds, diagnostics and independently checked subagent edits. `/memory stats` separates observations from evidence eligible for recall trials.
+- Run GPU math from `xd://gpu` or Eval with CPU fallback. Enable `gpu.programmable` for custom expressions and control per-call confirmation with `gpu.requireApproval`.
+
+### Changed
+
+- Local text, dictation and speech synthesis now use OMS GPU kernels with CPU fallback, without installing ONNX Runtime.
+- Numeric compute and Vulkan diffs warm in the background. Set `gpu.idleMinutes` to control when idle GPU resources are released (default 15).
+
+### Fixed
+
+- Local memory embeddings now keep using the GPU when the Slang SDK is visible to OMS but not to its worker thread.
+- Installing and building OMS with Bun Canary no longer changes the HTML viewer used by stable builds.
+- Fixed stale archive listings after same-size rewrites when the system clock moves backward.
+- Fixed shared language-server startup in npm installations.
 
 ## [19.1.0] - 2026-12-15
 

@@ -5,7 +5,11 @@ import { createLspWritethrough } from "@oh-my-soup/pi-coding-agent/lsp";
 import { type FileDiagnosticsResult, FileFormatResult } from "@oh-my-soup/pi-tui/tools/lsp";
 import * as lspClient from "@oh-my-soup/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-soup/pi-coding-agent/lsp/config";
-import { formatContent, INLINE_DIAGNOSTICS_WAIT_TIMEOUT_MS } from "@oh-my-soup/pi-coding-agent/lsp/diagnostics";
+import {
+	formatContent,
+	getDiagnosticsForFile,
+	INLINE_DIAGNOSTICS_WAIT_TIMEOUT_MS,
+} from "@oh-my-soup/pi-coding-agent/lsp/diagnostics";
 import {
 	type Diagnostic,
 	FileChangeType,
@@ -467,6 +471,42 @@ describe("LSP diagnostics freshness", () => {
 		expect(events[0]).toBe(`watched:probe.module.scss:${FileChangeType.Created}`);
 		expect(notifySignals.some(signal => signal instanceof AbortSignal)).toBe(true);
 		expect(events).toContain("sync:probe.tsx");
+	});
+
+	it("only learns from a complete diagnostic report for the synchronized document version and bytes", async () => {
+		const file = tempDir.join("unchanged.ts");
+		const content = "export const value = 1;\n";
+		const uri = fileToUri(file);
+		const client = createClient(tempDir.path(), TEST_SERVER);
+		client.openFiles.set(uri, {
+			version: 2,
+			languageId: "typescript",
+			lastUsedAt: Date.now(),
+			syncedHash: lspClient.documentSignature(content),
+		});
+		installVirtualTime(new VirtualClock(Date.now()));
+		vi.spyOn(lspClient, "getOrCreateClient").mockResolvedValue(client);
+		const outcomes: boolean[] = [];
+		const check = (text: string) =>
+			getDiagnosticsForFile(file, tempDir.path(), [["server", TEST_SERVER]], {
+				minVersions: new Map([["server", 0]]),
+				expectedDocumentVersions: new Map([["server", 2]]),
+				evidence: { content: text, report: errored => outcomes.push(errored) },
+			});
+		expect((await check(content))?.unreported).toEqual(["server"]);
+		publishDiagnostics(client, uri, [], 1);
+		await check(content);
+		publishDiagnostics(client, uri, [], 2);
+		await check("export const value = 2;\n");
+		lspClient.beginPendingDiskWrite(file);
+		try {
+			await check(content);
+		} finally {
+			lspClient.endPendingDiskWrite(file);
+		}
+		expect(outcomes).toEqual([]);
+		await check(content);
+		expect(outcomes).toEqual([false]);
 	});
 
 	it("suppresses stale write diagnostics until the matching document version arrives", async () => {

@@ -1,98 +1,135 @@
-// Contract: defaultLocalModelInitializer retries FlagEmbedding.init EXACTLY
-// once after a Protobuf-corruption failure (quarantining the cached file in
-// between), and does not loop when the retry fails too.
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getFastembedCacheDir } from "@oh-my-soup/pi-utils";
+import { getFastembedCacheDir, refreshDirsFromEnv } from "@oh-my-soup/pi-utils/dirs";
 import { defaultLocalModelInitializer, type LocalEmbeddingModel } from "../src/core/embeddings";
-import * as runtime from "../src/core/fastembed-runtime";
+import { ensureEmbeddingModel, resolveFastembedModel } from "../src/core/fastembed-model-cache";
+import { OnnxDecodeError } from "../src/core/onnx-reader";
+import { writeEncoderFixture } from "./encoder-fixture";
 
-async function corruptCache(): Promise<{ cacheDir: string; modelFile: string }> {
-	const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "mnemopi-retry-"));
-	const modelDir = path.join(cacheDir, "Qdrant_bge-small-en-v1.5-onnx-Q");
-	await fs.mkdir(modelDir, { recursive: true });
-	const modelFile = path.join(modelDir, "model_optimized.onnx");
-	await fs.writeFile(modelFile, "garbage");
-	return { cacheDir, modelFile };
+const model = "fast-bge-small-en-v1.5";
+const graphName = "model_optimized.onnx";
+const prefix = "/Qdrant/bge-small-en-v1.5-onnx-Q/resolve/main/";
+
+async function vectors(encoder: LocalEmbeddingModel): Promise<number[][]> {
+	const rows: number[][] = [];
+	for await (const batch of encoder.embed(["red", "blue"])) rows.push(...batch);
+	expect(rows).toHaveLength(2);
+	for (const row of rows) {
+		expect(row).toHaveLength(4);
+		expect(Math.hypot(...row)).toBeCloseTo(1, 5);
+	}
+	return rows;
 }
 
-const fakeModel = { embed: async () => [] } as unknown as LocalEmbeddingModel;
+describe("native encoder model recovery", () => {
+	const saved = new Map<string, string | undefined>();
+	let cacheDir: string;
+	let graph: string;
+	let server: Bun.Server<undefined>;
+	let requests: string[];
+	let downloads: Map<string, () => Response | Promise<Response>>;
 
-describe("defaultLocalModelInitializer corruption retry", () => {
-	test("protobuf failure quarantines the file and retries init exactly once", async () => {
-		const { cacheDir, modelFile } = await corruptCache();
-		let initCalls = 0;
-		const loadSpy = spyOn(runtime, "loadFastembed").mockResolvedValue({
-			FlagEmbedding: {
-				init: async () => {
-					initCalls++;
-					if (initCalls === 1) throw new Error(`Load model from ${modelFile} failed:Protobuf parsing failed.`);
-					return fakeModel;
-				},
+	beforeEach(async () => {
+		cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "mnemopi-retry-"));
+		const source = resolveFastembedModel(model, cacheDir)!;
+		graph = await writeEncoderFixture(source.directory, graphName);
+		const good = await fs.readFile(graph);
+		requests = [];
+		downloads = new Map([[graphName, () => new Response(good)]]);
+		server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request) {
+				const { pathname } = new URL(request.url);
+				requests.push(pathname);
+				const serve = pathname.startsWith(prefix) && downloads.get(pathname.slice(prefix.length));
+				return serve ? serve() : new Response(null, { status: 404 });
 			},
-		} as never);
+		});
+		const keys = ["HF_ENDPOINT", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "XDG_CACHE_HOME", "PI_CONFIG_DIR"];
+		for (const key of keys) {
+			saved.set(key, process.env[key]);
+		}
+		process.env.HF_ENDPOINT = server.url.origin;
+		delete process.env.HF_HUB_OFFLINE;
+		delete process.env.TRANSFORMERS_OFFLINE;
+	});
+
+	afterEach(async () => {
+		server.stop(true);
+		for (const [key, value] of saved) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		refreshDirsFromEnv();
+		await fs.rm(cacheDir, { recursive: true, force: true });
+	});
+
+	test("replaces only the corrupt graph and restores the same embeddings", async () => {
+		const expected = await vectors(await defaultLocalModelInitializer({ model, cacheDir }));
+		await fs.writeFile(graph, "broken graph");
+
+		const recovered = await defaultLocalModelInitializer({ model, cacheDir });
+
+		expect(await vectors(recovered)).toEqual(expected);
+		expect(requests).toEqual([prefix + graphName]);
+	});
+
+	test("uses the shared default cache for repair and offline loads", async () => {
+		const home = spyOn(os, "homedir").mockReturnValue(cacheDir);
 		try {
-			const model = await defaultLocalModelInitializer({
-				model: "fast-bge-small-en-v1.5" as never,
-				cacheDir,
-			});
-			expect(model).toBe(fakeModel);
-			expect(initCalls).toBe(2);
-			const siblings = await fs.readdir(path.dirname(modelFile));
-			expect(siblings.some(name => name.startsWith("model_optimized.onnx.corrupt-"))).toBe(true);
+			delete process.env.XDG_CACHE_HOME;
+			process.env.PI_CONFIG_DIR = ".oms";
+			refreshDirsFromEnv();
+			const root = getFastembedCacheDir();
+			expect(root.startsWith(cacheDir + path.sep)).toBe(true);
+			const { directory, modelPath } = resolveFastembedModel(model, root)!;
+			await fs.cp(path.dirname(graph), directory, { recursive: true });
+			await fs.writeFile(modelPath, "broken graph");
+			const expected = await vectors(await defaultLocalModelInitializer({ model }));
+			expect(requests).toEqual([prefix + graphName]);
+			requests.length = 0;
+			process.env.TRANSFORMERS_OFFLINE = "1";
+
+			expect(await vectors(await defaultLocalModelInitializer({ model }))).toEqual(expected);
+			await fs.rm(path.join(directory, "tokenizer.json"));
+			await expect(defaultLocalModelInitializer({ model })).rejects.toThrow(/offline/i);
+			expect(requests).toEqual([]);
 		} finally {
-			loadSpy.mockRestore();
-			await fs.rm(cacheDir, { recursive: true, force: true });
+			home.mockRestore();
 		}
 	});
 
-	test("uses the shared default cache root when cacheDir is omitted", async () => {
-		const cacheDir = getFastembedCacheDir();
-		const modelFile = path.join(cacheDir, "missing-corrupt-model", "model_optimized.onnx");
-		const observedCacheDirs: Array<string | undefined> = [];
-		let initCalls = 0;
-		const loadSpy = spyOn(runtime, "loadFastembed").mockResolvedValue({
-			FlagEmbedding: {
-				init: async (options: { cacheDir?: string }) => {
-					observedCacheDirs.push(options.cacheDir);
-					initCalls++;
-					if (initCalls === 1) throw new Error(`Load model from ${modelFile} failed:Protobuf parsing failed.`);
-					return fakeModel;
-				},
-			},
-		} as never);
-		try {
-			const model = await defaultLocalModelInitializer({
-				model: "fast-bge-small-en-v1.5" as never,
-			});
-			expect(model).toBe(fakeModel);
-			expect(observedCacheDirs).toEqual([cacheDir, cacheDir]);
-		} finally {
-			loadSpy.mockRestore();
-		}
+	test("a graph removed during sidecar download is fetched once on retry", async () => {
+		const sidecar = path.join(path.dirname(graph), "tokenizer.json");
+		const tokenizer = await fs.readFile(sidecar);
+		await fs.rm(sidecar);
+		downloads.set("tokenizer.json", async () => {
+			await fs.rm(graph);
+			return new Response(tokenizer);
+		});
+
+		await vectors(await defaultLocalModelInitializer({ model, cacheDir }));
+		expect(requests).toEqual([`${prefix}tokenizer.json`, prefix + graphName]);
 	});
 
-	test("a retry that fails again surfaces the error without looping", async () => {
-		const { cacheDir, modelFile } = await corruptCache();
-		let initCalls = 0;
-		const loadSpy = spyOn(runtime, "loadFastembed").mockResolvedValue({
-			FlagEmbedding: {
-				init: async () => {
-					initCalls++;
-					throw new Error(`Load model from ${modelFile} failed:Protobuf parsing failed.`);
-				},
-			},
-		} as never);
-		try {
-			await expect(
-				defaultLocalModelInitializer({ model: "fast-bge-small-en-v1.5" as never, cacheDir }),
-			).rejects.toThrow(/Protobuf parsing failed/);
-			expect(initCalls).toBe(2);
-		} finally {
-			loadSpy.mockRestore();
-			await fs.rm(cacheDir, { recursive: true, force: true });
-		}
+	test("a second corrupt graph surfaces the decode failure without looping", async () => {
+		await fs.writeFile(graph, "broken graph");
+		downloads.set(graphName, () => new Response("still corrupt"));
+
+		await expect(defaultLocalModelInitializer({ model, cacheDir })).rejects.toThrow(OnnxDecodeError);
+		expect(requests).toEqual([prefix + graphName]);
+	});
+
+	test("an empty download never becomes a cached graph or leaves a partial file", async () => {
+		await fs.rm(graph);
+		downloads.set(graphName, () => new Response(""));
+
+		await expect(ensureEmbeddingModel(model, cacheDir)).rejects.toThrow(/incomplete download/i);
+		expect(await Bun.file(graph).exists()).toBe(false);
+		expect(await Bun.file(`${graph}.part`).exists()).toBe(false);
+		expect(requests).toEqual([prefix + graphName]);
 	});
 });

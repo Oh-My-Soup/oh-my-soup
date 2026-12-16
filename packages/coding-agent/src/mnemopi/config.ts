@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { MnemopiOptions } from "@oh-my-soup/pi-mnemopi";
+import type { BeliefMode } from "@oh-my-soup/pi-mnemopi/core/beliefs";
 import { getMemoriesDir, logger, withLoopPhase } from "@oh-my-soup/pi-utils";
 import type { Settings } from "../config/settings";
 import { expandTilde } from "../tools/path-utils";
@@ -10,6 +11,7 @@ import {
 	cfgMnemopiAutoRecall,
 	cfgMnemopiAutoRetain,
 	cfgMnemopiBank,
+	cfgMnemopiContradictionMode,
 	cfgMnemopiDbPath,
 	cfgMnemopiDebug,
 	cfgMnemopiEmbeddingApiKey,
@@ -51,6 +53,7 @@ export interface MnemopiBackendConfig {
 	scoping?: MnemopiScoping;
 	autoRecall: boolean;
 	autoRetain: boolean;
+	contradictionMode?: BeliefMode;
 	polyphonicRecall: boolean;
 	enhancedRecall: boolean;
 	proactiveLinking: boolean;
@@ -97,6 +100,7 @@ export function loadMnemopiConfig(settings: Settings, agentDir: string): Mnemopi
 		scoping,
 		autoRecall: cfgMnemopiAutoRecall.get(settings),
 		autoRetain: cfgMnemopiAutoRetain.get(settings),
+		contradictionMode: cfgMnemopiContradictionMode.get(settings),
 		polyphonicRecall: cfgMnemopiPolyphonicRecall.get(settings),
 		enhancedRecall: cfgMnemopiEnhancedRecall.get(settings),
 		proactiveLinking: cfgMnemopiProactiveLinking.get(settings),

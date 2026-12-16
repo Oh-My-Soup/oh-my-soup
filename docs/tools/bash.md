@@ -31,12 +31,22 @@
 | `timeout` | `number`                                                           | No       | Timeout in seconds. Default `300`. `0` disables the deadline. Nonzero values (including the default) are capped by a positive `tools.maxTimeout`, then clamped to `1..3600`.                                                                                                                                                       |
 | `cwd` | `string` | No | Local: resolved against `session.cwd`, or a registered internal URL directory for embedded-shell execution; must exist and be a directory. A TRAMP path `/ssh:user@host#2222:/srv/app` or `ssh://host/srv/app` selects remote execution. With `target`, a plain `cwd` must be an absolute remote path; omission preserves the remote shell's current directory. |
 | `target` | `string` | No | Run on an open SSH-device session name or configured `ssh.json` host instead of locally. See [SSH targets](#ssh-targets) and the [ssh device](ssh.md). |
+| `environment` | `string` | No | Toolchain handle from `xd://environment`. Runs one local command in a fresh shell; incompatible with SSH, `name`, `pty: true` and ACP client terminals. |
+| `raw` | `boolean` | No | `true` skips output summaries for this call, not capture limits, truncation or artifact spill. Default `false`. |
 | `pty`     | `boolean`                                                          | No       | Request PTY mode. Default `false` for finite commands, `true` for named services. Foreground PTY requires a UI and `PI_NO_PTY !== "1"`; named services forward this setting to the broker.                                                                                                                                         |
 | `async`   | `boolean`                                                          | No       | Background execution request. Present only when `async.enabled` is true for the session. Returns immediately with a job id instead of waiting; it does not change the effective deadline, including a disabled deadline from `timeout: 0`.                                                                                         |
 | `name`    | `string`                                                           | No       | Project-unique supervised service name: 1–48 letters, numbers, dots, underscores, or hyphens, starting with a letter or number. Present only when `launch.enabled` and Bash is active. Blank names select finite-command mode. A live name restarts using the new spec. Incompatible with `async: true` or any supplied `timeout`. |
 | `ready`   | `{ log?: string; port?: number; host?: string; timeout?: number }` | No       | Service readiness requires a nonblank log regex and/or integer TCP port `1..65535`; all supplied conditions must pass. Host defaults to `127.0.0.1`, timeout to 30 seconds (clamped to `0.05..3600`). Without `name`, a nonempty spec is ignored with a notice.                                                                    |
 
 There is no `env` input. Every command and named service also gets `PI_SESSION_ID`, `PI_SESSION_FILE` (the transcript's absolute path, empty when the session is not persisted), and `PI_TOOL_CALL_ID` (the id of the running `bash` call), read when the call starts; see [environment variables](../environment-variables.md#set-by-the-bash-tool). Named services otherwise inherit the configured shell environment; put command-specific assignments in `command`.
+
+For a toolchain-specific call, write `{"action":"resolve","toolchain":"node"}` to `xd://environment`. If it returns `env://node`, pass the handle to `bash`:
+
+```json
+{"command":"node --version","environment":"env://node","raw":true}
+```
+
+The built-in environment tool must remain enabled. Bash checks prerequisites again; the command neither inherits nor changes the persistent shell's variables and functions.
 
 For local execution, without `name`, `pty`, or a client terminal, commands run in the embedded bash engine (bash 5.3 semantics), even when `shellPath` points to PowerShell or another external shell. `shellPath` selects the external shell for named services, supported terminal routes, and interactive `!` commands; a bash path may still supply environment and rc snapshots to the embedded session. To use PowerShell syntax in a plain local tool call, invoke `pwsh -Command '...'` explicitly, quoting so the embedded shell preserves PowerShell's `$` variables.
 
@@ -104,7 +114,7 @@ The tool returns a `text` content block plus optional `details` and image blocks
   - `details.exitCode`: present when the command completed with a non-zero exit code.
   - `details.timedOut: true`: present on local, PTY, and client-terminal timeout results.
   - `details.meta.truncation`: present when output was truncated in memory; includes `artifactId` when full output spilled to an artifact.
-  - `details.meta.minimized`: present when the shell minimizer's text replaced the output; `{ filter, inputBytes, outputBytes, artifactId }` names the native filter (`chain` for a minimized `&&`/`;` chain), the raw and minimized byte counts, and the `bash-original` artifact holding the raw capture.
+  - `details.meta.minimized`: `{ filter, inputBytes, outputBytes, artifactId }` identifies the shell filter (including `chain`), `digest` or `<filter>+digest`, byte counts and the saved original.
   - non-zero exits and timeouts return a tool result marked `isError`; definite non-zero output ends with `Command exited with code <n>`.
 - Success, background start (`async: true` or auto-background):
   - `content[0].text`: optional preview tail and notices, followed by `Backgrounded as job <id> (killed once it has run <n>s in total; …)` — or `(no deadline)` under `timeout: 0` — and the no-polling instruction (`formatBackgroundNotice` in `packages/tui/src/tools/bash.ts`), so the model sees the job's deadline before it waits on the result. The deadline counts from job start, so an auto-backgrounded command has already spent its foreground wait.
@@ -120,6 +130,10 @@ The tool returns a `text` content block plus optional `details` and image blocks
   - cancellation, missing exit status, validation failures, and intercepted commands throw `ToolError` / `ToolAbortError`; timeouts return an error result.
 
 Stdout and stderr are merged before the model sees them. Definite non-zero exit codes are appended to the returned error result text as `Command exited with code <n>`.
+
+For model-issued local non-PTY commands, verbose build, test or log output may appear as numbered groups with `[raw output: artifact://7]`. To inspect `#2`, write `{"source":"artifact://7","mode":"expand","group":2}` to `xd://digest`. For `resolved baseline` groups, use the `[baseline: …]` artifact instead. For exact lines, use `read` on `artifact://7:raw:1-100`. See [digest](digest.md) for modes and paging.
+
+Automatic grouping requires a complete, recoverable original and a shorter report. Otherwise the normal output path applies, including any shell minimizer or Spotlight view. Use `raw: true` when the command's text matters more than a summary; it does not guarantee a complete inline result.
 
 ## Command policy and dedicated-tool routing
 
@@ -328,5 +342,5 @@ The following execution steps describe local calls (`target` omitted). SSH calls
   - `echo|printf|cat` whose stdout goes to a file (`echo x > f`, `cat > f`, `cat 2>err > f`, `cat <<EOF > f`) -> `write`; redirects of other fds (`2>err.log`), fd duplication, `/dev` sinks and redirects after `;`, `&&`, `|` or a newline do not count
 - PTY mode is ignored in non-UI contexts and when `PI_NO_PTY=1` (gated by `canUseInteractiveBashPty()`); the tool falls back to non-PTY execution and appends a `pty requested but unavailable in this environment; ran without a terminal` notice.
 - Non-PTY runs layer `NON_INTERACTIVE_ENV` via `buildNonInteractiveEnv()`; PTY runs instead get the shell spawn environment (`getShellConfig().env`) minus `GIT_EDITOR`, `GPG_TTY`, `CI`, and `NO_COLOR`, then `TERM=xterm-256color`, then any direnv-provided values, which win.
-- When the shell minimizer rewrites output inside `executeBash()`, the visible output is replaced with minimized text and a `[raw output: artifact://<id>]` footer may be appended if `onMinimizedSave` persisted the original text.
+- The shell minimizer substitutes its result only after saving the original. `raw: true` keeps the streamed view without resetting the persistent shell.
 - For executor internals that are not tool-specific — shell session reuse keys, snapshots, prefix handling, and native timeout behavior — see `docs/bash-tool-runtime.md`.

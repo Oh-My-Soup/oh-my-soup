@@ -298,6 +298,11 @@ export interface Hover {
 // Linter Client Interface
 // =============================================================================
 
+/** Tracks missing or stale reports separately from best-effort diagnostics shown to the user. */
+export interface DiagnosticCoverage {
+	incomplete?: boolean;
+}
+
 /**
  * Interface for linter/formatter clients.
  * Can be implemented using LSP protocol or CLI tools.
@@ -306,8 +311,8 @@ export interface LinterClient {
 	/** Format file content. Returns formatted content. */
 	format(filePath: string, content: string): Promise<string>;
 
-	/** Get diagnostics for a file. Content should already be written to disk. */
-	lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]>;
+	/** Mark coverage incomplete when returning a fallback instead of a report from the checker. */
+	lint(filePath: string, signal?: AbortSignal, coverage?: DiagnosticCoverage): Promise<Diagnostic[]>;
 
 	/** Dispose of any resources (e.g., LSP connection) */
 	dispose?(): void;

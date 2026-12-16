@@ -2,7 +2,7 @@
  * Worker-thread body of `startParentWatchdog` (`./parent-watchdog`): receives
  * the parent pid, polls its liveness, and SIGKILLs the whole process the moment
  * it is gone. Runs on its own event loop so a worker whose main thread is
- * pinned inside a synchronous native call (onnxruntime `session.run`) still
+ * pinned inside a synchronous native call still
  * dies with its parent instead of lingering as a PPID-1 orphan (issue #14340).
  */
 import { parentPort } from "node:worker_threads";
@@ -14,8 +14,7 @@ const POLL_INTERVAL_MS = 250;
 if (!parentPort) throw new Error("parent-watchdog-worker: missing parentPort");
 
 function die(): never {
-	// SIGKILL mirrors the parent's hard-kill: skip every JS/native finalizer
-	// (onnxruntime's crashes Bun on Windows, issue #1606).
+	// Mirror the parent's hard kill even if the main thread is blocked.
 	process.kill(process.pid, "SIGKILL");
 	throw new Error("parent-watchdog-worker: SIGKILL did not terminate the process");
 }

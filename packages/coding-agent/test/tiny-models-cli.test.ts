@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { resolveModels, runTinyModelsCommand } from "@oh-my-soup/pi-coding-agent/cli/tiny-models-cli";
-import { TINY_LOCAL_MODELS } from "@oh-my-soup/pi-coding-agent/tiny/models";
+import { DEFAULT_TINY_TITLE_LOCAL_MODEL_KEY, TINY_LOCAL_MODELS } from "@oh-my-soup/pi-coding-agent/tiny/models";
 import { tinyTitleClient } from "@oh-my-soup/pi-coding-agent/tiny/title-client";
 
 afterEach(() => {
@@ -8,31 +8,19 @@ afterEach(() => {
 });
 
 describe("tiny-models download model resolution", () => {
-	it("excludes ONNX-blocked models from `all` so the bulk prefetch stays green", () => {
-		const unsupported = TINY_LOCAL_MODELS.filter(
-			spec => "onnxUnsupportedReason" in spec && spec.onnxUnsupportedReason,
-		).map(spec => spec.key);
-		// Guard: keep this regression meaningful — at least one registry entry must be load-blocked.
-		expect(unsupported.length).toBeGreaterThan(0);
-
-		const all = resolveModels("all", false);
-		for (const key of unsupported) expect(all).not.toContain(key);
-
-		const usable = TINY_LOCAL_MODELS.filter(
-			spec => !("onnxUnsupportedReason" in spec) || !spec.onnxUnsupportedReason,
-		).map(spec => spec.key);
-		for (const key of usable) expect(all).toContain(key);
+	it("prefetches the entire title and memory registry with `all`", () => {
+		const all = resolveModels("all");
+		expect(all).toEqual(TINY_LOCAL_MODELS.map(spec => spec.key));
+		expect(all).toContain("qwen3-1.7b");
 	});
 
-	it("includes ONNX-blocked models in `all` when the MLX backend is active", () => {
-		expect(resolveModels("all", true)).toEqual(TINY_LOCAL_MODELS.map(spec => spec.key));
+	it("selects the default title model or just the requested local model", () => {
+		expect(resolveModels(undefined)).toEqual([DEFAULT_TINY_TITLE_LOCAL_MODEL_KEY]);
+		expect(resolveModels("qwen3-1.7b")).toEqual(["qwen3-1.7b"]);
 	});
 
-	it("still resolves an explicitly requested unsupported model (only `all` is filtered)", () => {
-		const blocked = TINY_LOCAL_MODELS.find(spec => "onnxUnsupportedReason" in spec && spec.onnxUnsupportedReason);
-		expect(blocked).toBeDefined();
-		if (!blocked) return;
-		expect(resolveModels(blocked.key, false)).toEqual([blocked.key]);
+	it("rejects unknown models and lists the bulk and word-completion options", () => {
+		expect(() => resolveModels("missing")).toThrow(/Unknown tiny local model: missing.*smollm, all/);
 	});
 
 	it("includes worker error details in JSON failures", async () => {
@@ -43,7 +31,7 @@ describe("tiny-models download model resolution", () => {
 		});
 		spyOn(tinyTitleClient, "downloadModel").mockResolvedValue({
 			ok: false,
-			error: "Error: runtime install failed\n    at worker",
+			error: "Error: missing checkpoint tensor\n    at worker",
 		});
 
 		await expect(
@@ -51,7 +39,7 @@ describe("tiny-models download model resolution", () => {
 		).rejects.toThrow("One or more tiny title models failed to download");
 
 		expect(JSON.parse(output.join(""))).toEqual({
-			results: [{ model: "lfm2.5-350m", ok: false, error: "Error: runtime install failed\n    at worker" }],
+			results: [{ model: "lfm2.5-350m", ok: false, error: "Error: missing checkpoint tensor\n    at worker" }],
 		});
 	});
 
@@ -65,7 +53,7 @@ describe("tiny-models download model resolution", () => {
 		});
 		spyOn(tinyTitleClient, "downloadModel").mockResolvedValue({
 			ok: false,
-			error: "Error: runtime install failed\n    at worker",
+			error: "Error: missing checkpoint tensor\n    at worker",
 		});
 
 		try {
@@ -77,27 +65,26 @@ describe("tiny-models download model resolution", () => {
 			else Reflect.deleteProperty(process.stdout, "isTTY");
 		}
 
-		expect(output.join("")).toContain("Failed to download LFM2.5 350M: runtime install failed.");
+		expect(output.join("")).toContain("Failed to download LFM2.5 350M: missing checkpoint tensor.");
+		expect(output.join("")).not.toContain("at worker");
 	});
 
-	it("prints actionable CUDA provider diagnostics from worker errors", async () => {
+	it("shows per-file progress and multiline initialization diagnostics in the terminal", async () => {
 		const output: string[] = [];
 		const isTtyDescriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
-		const diagnostic = [
-			"Error: Failed to load ONNX Runtime CUDA execution provider",
-			"ONNX Runtime CUDA diagnostics:",
-			"  PI_TINY_DEVICE=cuda requested CUDAExecutionProvider",
-			"  side runtime: /home/user/.oms/cache/tiny-title-runtime/transformers-test/node_modules",
-			"  cause: libcudnn.so.9: cannot open shared object file",
-		].join("\n");
-		Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: false });
+		Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: true });
 		spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
 			output.push(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk));
 			return true;
 		});
-		spyOn(tinyTitleClient, "downloadModel").mockResolvedValue({
-			ok: false,
-			error: diagnostic,
+		spyOn(tinyTitleClient, "downloadModel").mockImplementation(async (_key, options) => {
+			const modelKey = "lfm2.5-350m";
+			options?.onProgress?.({ modelKey, status: "progress", file: "config.json", progress: 100 });
+			options?.onProgress?.({ modelKey, status: "progress", file: "model.safetensors", progress: 25 });
+			return {
+				ok: false,
+				error: "Error: Vulkan initialization failed\n  PI_TINY_DEVICE=vulkan\n  Slang compiler not found\n    at worker",
+			};
 		});
 
 		try {
@@ -110,9 +97,11 @@ describe("tiny-models download model resolution", () => {
 		}
 
 		const text = output.join("");
-		expect(text).toContain("Failed to download LFM2.5 350M:");
-		expect(text).toContain("PI_TINY_DEVICE=cuda");
-		expect(text).toContain("libcudnn.so.9");
-		expect(text).toContain("tiny-title-runtime");
+		expect(text).toContain("100% config.json");
+		expect(text).toContain("25% model.safetensors");
+		expect(text).toContain("LFM2.5 350M failed: Vulkan initialization failed");
+		expect(text).toContain("PI_TINY_DEVICE=vulkan");
+		expect(text).toContain("Slang compiler not found");
+		expect(text).not.toContain("at worker");
 	});
 });

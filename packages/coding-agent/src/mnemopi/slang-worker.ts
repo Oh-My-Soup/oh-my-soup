@@ -1,12 +1,14 @@
-import { parentPort } from "node:worker_threads";
+import { parentPort, workerData } from "node:worker_threads";
+import { ensureEmbeddingModel } from "@oh-my-soup/pi-mnemopi/core/fastembed-model-cache";
+import { openSlangEncoder, type SlangEncoder, SlangUnavailableError } from "@oh-my-soup/pi-mnemopi/core/slang-encoder";
 import { consumeWorkerInbox } from "@oh-my-soup/pi-utils/worker-host";
-import type { SlangWorkerInbound, SlangWorkerOutbound } from "./embed-protocol";
-import { openSlangEncoder, type SlangEncoder, SlangUnavailableError } from "./slang-native";
-import { openSlangModel } from "./slang-runtime";
+import type { SlangWorkerData, SlangWorkerInbound, SlangWorkerOutbound } from "./embed-protocol";
+import { selectBackends } from "./slang-native";
 
 if (!parentPort) throw new Error("slang-worker: missing parentPort");
 
 const port = parentPort;
+const { library }: SlangWorkerData = workerData;
 const inbox = consumeWorkerInbox();
 let encoder: SlangEncoder | undefined;
 let pending = Promise.resolve();
@@ -31,9 +33,11 @@ async function handle(request: SlangWorkerInbound): Promise<void> {
 
 		// Each thread owns one model. Publish only a fully opened encoder so the next call can retry a failed load.
 		if (!encoder) {
-			const { library, shader, modelPath, pooling } = await openSlangModel(request.model, request.cacheDir);
+			if (!library)
+				throw new Error("Slang compiler not found. Set SLANG_DIR to the SDK root or put slangc on PATH.");
+			const { modelPath, pooling } = await ensureEmbeddingModel(request.model, request.cacheDir);
 			send({ type: "initializing", id });
-			encoder = await openSlangEncoder(library, shader, modelPath, pooling);
+			encoder = await openSlangEncoder(library, modelPath, pooling, selectBackends());
 			send({ type: "log", level: "debug", msg: "mnemopi-embed: Slang ready", meta: { device: encoder.device } });
 		}
 		if (request.type === "init") send({ type: "ready", id });

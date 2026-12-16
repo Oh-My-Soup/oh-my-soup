@@ -325,9 +325,13 @@ describe("Mnemopi recall across a resume", () => {
 
 	it("reports a recalled fact retired the way recall retires it", async () => {
 		/** Recalls a fact extracted from `source`, retires the source, and returns the resumed turn's note. */
-		const retireFactSource = async (source: (live: MnemopiSessionState) => string) => {
+		const retireFactSource = async (
+			source: (live: MnemopiSessionState) => string,
+			mode: "active" | "off" = "active",
+		) => {
 			const dir = tempDir();
-			const live = startProcess(dir, newSession(dir));
+			const overrides = { "mnemopi.contradictionMode": mode };
+			const live = startProcess(dir, newSession(dir), overrides);
 			const sourceId = source(live);
 			live.memory.beam.db
 				.prepare(
@@ -338,17 +342,19 @@ describe("Mnemopi recall across a resume", () => {
 			expect(block).toContain("zeta-5");
 			expect(live.editScopedMemory("invalidate", sourceId).status).toBe("invalidated");
 			const sessionFile = await writeTranscript(live.session.sessionManager);
-			const turn = await firstTurn(await resume(dir, sessionFile, dir));
+			const reopened = await SessionManager.open(sessionFile, dir.join("sessions"));
+			const turn = await firstTurn(startProcess(dir, reopened, overrides));
 			expect(turn.block).toBe(block);
 			return turn.notice?.content;
 		};
 
 		// Recall hides a fact once its working-memory source is retired.
 		expect(await retireFactSource(live => live.rememberScoped("Ops notes for the week."))).toContain("zeta-5");
-		// Recall keeps showing a fact whose source is an episodic memory, so no change to report.
+		// Active recall follows an invalidated episode too. Off preserves legacy fact visibility.
 		const episodic = (live: MnemopiSessionState) =>
 			live.memory.beam.consolidateToEpisodic("Ops summary for the week.", [live.rememberScoped("Ops notes.")]);
-		expect(await retireFactSource(episodic)).toBeUndefined();
+		expect(await retireFactSource(episodic)).toContain("zeta-5");
+		expect(await retireFactSource(episodic, "off")).toBeUndefined();
 	});
 
 	it("reports a recalled fact whose value changed in place", async () => {

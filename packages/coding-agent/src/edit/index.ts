@@ -33,6 +33,7 @@ import { type FileDiagnosticsResult } from "@oh-my-soup/pi-tui/tools/lsp";
 import { notifyWorkspaceWatchedFiles } from "../lsp/client";
 import { FileChangeType } from "../lsp/types";
 import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
+import { WriteDiagnosticEvidence } from "../lsp/diagnostic-evidence";
 import { getDiagnosticsLedger } from "../lsp/diagnostics-ledger";
 import type { ToolSession } from "../tools";
 import { routeWriteThroughBridge } from "../tools/acp-bridge";
@@ -174,7 +175,7 @@ export function resolveEditToolDescription(
 }
 
 /** Builds the LSP writethrough from the current `lsp.*` settings; called per write so changes apply immediately. */
-function createEditWritethrough(session: ToolSession): WritethroughCallback {
+function createEditWritethrough(session: ToolSession, evidence?: WriteDiagnosticEvidence): WritethroughCallback {
 	const enableLsp = (session.enableLsp ?? true) && cfgLspEnabled.get(session.settings);
 	const enableDiagnostics = enableLsp && cfgLspDiagnosticsOnEdit.get(session.settings);
 	const enableFormat = enableLsp && cfgLspFormatOnWrite.get(session.settings);
@@ -183,6 +184,7 @@ function createEditWritethrough(session: ToolSession): WritethroughCallback {
 		? createLspWritethrough(session.cwd, {
 				enableFormat,
 				enableDiagnostics,
+				evidence: enableDiagnostics ? evidence : undefined,
 				transformDiagnostics: deduplicate
 					? (filePath, result) => getDiagnosticsLedger(session).reduce(filePath, result)
 					: undefined,
@@ -597,13 +599,18 @@ export class EditTool implements AgentTool<TInput> {
 			const display = path.relative(this.session.cwd, snapshot.path) || snapshot.path;
 			let repaired: EditAutoRepairOutcome | undefined;
 			try {
+				const evidence = WriteDiagnosticEvidence.begin(this.session, signal);
 				repaired = await attemptEditAutoRepair({
 					session: this.session,
 					snapshot,
-					writethrough: createEditWritethrough(this.session),
+					writethrough: createEditWritethrough(this.session, evidence),
 					signal,
 				});
-				if (repaired) getEditStore(this.session).invalidate(snapshot.path);
+				if (repaired) {
+					this.session.bumpFileMutationVersion?.(snapshot.path);
+					evidence?.journaled();
+					getEditStore(this.session).invalidate(snapshot.path);
+				}
 			} catch (error) {
 				logger.warn("Edit auto-repair failed", {
 					path: snapshot.path,
@@ -809,7 +816,8 @@ export class EditTool implements AgentTool<TInput> {
 		// `begin()` claims this mutation's version; only bump when the writethrough
 		// never began a deferred fetch for the path (LSP off, unflushed batch).
 		let began = false;
-		const diagnostics = await createEditWritethrough(this.session)(
+		const evidence = before ? WriteDiagnosticEvidence.begin(this.session, signal) : undefined;
+		const diagnostics = await createEditWritethrough(this.session, evidence)(
 			request.path,
 			request.content,
 			signal,
@@ -847,6 +855,7 @@ export class EditTool implements AgentTool<TInput> {
 
 		if (!began) this.session.bumpFileMutationVersion?.(request.path);
 		journal(request.path, diagnostics.finalContent);
+		evidence?.journaled();
 		return {
 			written: diagnostics.finalContent,
 			diagnosticsJson: diagnostics.diagnostics ? JSON.stringify(diagnostics.diagnostics) : undefined,

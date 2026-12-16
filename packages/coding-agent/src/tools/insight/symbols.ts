@@ -2,9 +2,9 @@ import { posix } from "node:path";
 import type * as BabelParser from "@babel/parser";
 import type { Node, Program } from "@babel/types";
 import { nodeChainAt } from "@oh-my-soup/pi-natives";
-import { countNewlines } from "@oh-my-soup/pi-utils";
+import { countNewlines, isRecord } from "@oh-my-soup/pi-utils";
 import { ToolError } from "../tool-errors";
-import type { SourceFile, SourceGraph } from "./graph";
+import { cacheableSpecifier, type SourceFile, type SourceGraph, sourceEvidence } from "./graph";
 import { ImportResolver, pythonImports, rustImports } from "./imports";
 
 export interface Declaration {
@@ -24,6 +24,7 @@ export interface Binding {
 
 interface ModuleIndex {
 	tree?: Program;
+	locationsOnly?: boolean;
 	declarations: Declaration[];
 	imports: Map<string, Binding>;
 	exports: Map<string, Binding>;
@@ -35,16 +36,32 @@ interface ModuleIndex {
 const indexes = new WeakMap<SourceFile, WeakRef<ModuleIndex>>();
 const positions = new WeakMap<Declaration, { line: number; column: number }>();
 const roots = new WeakMap<Declaration, Node>();
+const ordinals = new WeakMap<Declaration, number>();
 
 export function declarationPosition(decl: Declaration): { line: number; column: number } | undefined {
 	return positions.get(decl);
 }
 
+/** A cached location is sufficient for navigation. Only hydrate a script's
+ * syntax tree for consumers that need nodes (including same-line siblings). */
+export function declarationRoot(decl: Declaration): Node | undefined {
+	const known = roots.get(decl);
+	if (known) return known;
+	const ordinal = ordinals.get(decl);
+	if (ordinal === undefined) return;
+	const actual = index(decl.file, true).declarations[ordinal];
+	if (!actual || actual.name !== decl.name || actual.start !== decl.start || actual.end !== decl.end) return;
+	const node = roots.get(actual);
+	if (node) roots.set(decl, node);
+	return node;
+}
+
 export function program(file: SourceFile): Program | undefined {
-	return index(file).tree;
+	return index(file, true).tree;
 }
 
 export function bindings(file: SourceFile): {
+	declarations: readonly Declaration[];
 	imports: ReadonlyMap<string, Binding>;
 	exports: ReadonlyMap<string, Binding>;
 	stars: readonly string[];
@@ -52,13 +69,125 @@ export function bindings(file: SourceFile): {
 	return index(file);
 }
 
-function index(file: SourceFile): ModuleIndex {
+const SYMBOL_NAME = /^(?:\*|#?[$_\p{ID_Start}][$_\p{ID_Continue}]*(?:\.#?[$_\p{ID_Start}][$_\p{ID_Continue}]*)?)$/u;
+const MAX_SYMBOLS = 2048;
+
+function symbolName(value: unknown): value is string {
+	return typeof value === "string" && value.length <= 256 && SYMBOL_NAME.test(value);
+}
+
+function packIndex(info: ModuleIndex): unknown {
+	if (info.declarations.length + info.imports.size + info.exports.size + info.stars.length > MAX_SYMBOLS) return;
+	if (!info.stars.every(cacheableSpecifier)) return;
+	const declarations = [];
+	for (const decl of info.declarations) {
+		// Quoted member names and import literals can contain arbitrary source.
+		if (!symbolName(decl.name)) return;
+		const position = positions.get(decl);
+		declarations.push([
+			decl.name,
+			decl.kind,
+			decl.start,
+			decl.end,
+			decl.signatureEnd,
+			position?.line,
+			position?.column,
+		]);
+	}
+	const bindings = [];
+	for (const table of [info.imports, info.exports]) {
+		for (const [local, { name, source, line }] of table) {
+			if (!symbolName(local) || !symbolName(name) || (source !== undefined && !cacheableSpecifier(source))) return;
+			bindings.push([table === info.imports, local, name, source, line]);
+		}
+	}
+	return { declarations, bindings, stars: info.stars };
+}
+
+function unpackIndex(file: SourceFile, data: unknown, script: boolean): ModuleIndex | undefined {
+	if (!isRecord(data)) return;
+	const { declarations, bindings, stars } = data;
+	if (
+		!Array.isArray(declarations) ||
+		!Array.isArray(bindings) ||
+		!Array.isArray(stars) ||
+		declarations.length + bindings.length + stars.length > MAX_SYMBOLS ||
+		!stars.every(cacheableSpecifier)
+	)
+		return;
+	const result: ModuleIndex = {
+		locationsOnly: script,
+		declarations: [],
+		imports: new Map(),
+		exports: new Map(),
+		stars,
+	};
+	function valid(n: unknown): n is number {
+		return typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= file.text.length + 1;
+	}
+	for (const row of declarations) {
+		if (!Array.isArray(row) || row.length !== 7) return;
+		const [name, kind, start, end, signatureEnd, line, column] = row;
+		if (
+			!symbolName(name) ||
+			(kind !== "type" && kind !== "constant" && kind !== "function" && kind !== "class" && kind !== "other") ||
+			!valid(start) ||
+			!valid(end) ||
+			!valid(signatureEnd) ||
+			signatureEnd < start ||
+			signatureEnd > end
+		)
+			return;
+		const decl: Declaration = { file, name, kind, start, end, signatureEnd };
+		if (line !== null || column !== null) {
+			if (!valid(line) || !valid(column) || line < start || line > end) return;
+			positions.set(decl, { line, column });
+		}
+		if (script) ordinals.set(decl, result.declarations.length);
+		result.declarations.push(decl);
+	}
+	for (const row of bindings) {
+		if (!Array.isArray(row) || row.length !== 5) return;
+		const [imported, local, name, source, line] = row;
+		if (
+			typeof imported !== "boolean" ||
+			!symbolName(local) ||
+			!symbolName(name) ||
+			(source !== null && !cacheableSpecifier(source)) ||
+			!valid(line)
+		)
+			return;
+		const table = imported ? result.imports : result.exports;
+		table.set(local, { name, source: source ?? undefined, line });
+	}
+	return result;
+}
+
+function index(file: SourceFile, needTree = false): ModuleIndex {
 	const cached = indexes.get(file)?.deref();
-	if (cached) return cached;
+	if (cached && !(needTree && cached.locationsOnly)) return cached;
+	const script = /\.[cm]?[jt]sx?$/i.test(file.path);
+	const shared = !cached && sourceEvidence(file);
+	// A native binding can change from a symbol to a namespace without a
+	// change to this file. Bind those indexes to the resolved edges.
+	const key =
+		shared &&
+		shared.cache.key(`symbols/${shared.key}`, !script && file.modules ? JSON.stringify([...file.modules]) : "");
+	if (shared && key && !(script && needTree)) {
+		const restored = unpackIndex(file, shared.cache.read(key), script);
+		if (restored) {
+			indexes.set(file, new WeakRef(restored));
+			return restored;
+		}
+	}
 	const result: ModuleIndex = { declarations: [], imports: new Map(), exports: new Map(), stars: [] };
-	if (/\.[cm]?[jt]sx?$/i.test(file.path)) indexScript(file, result);
+	if (script) indexScript(file, result);
 	else if (/\.(?:rs|pyi?|py3)$/i.test(file.path)) indexNative(file, result);
 	indexes.set(file, new WeakRef(result));
+	if (shared && key && (!script || result.tree)) {
+		const packed = packIndex(result);
+		if (packed) shared.cache.write(key, packed);
+	}
 	return result;
 }
 
@@ -531,7 +660,7 @@ export function dependencies(graph: SourceGraph, decl: Declaration): Declaration
 	const found = new Set<Declaration>();
 	const file = decl.file;
 	const owner = decl.name.split(".")[0];
-	const module = index(file);
+	const module = index(file, true);
 	const seen = new Set<string>();
 	function local(source: SourceFile, name: string, member?: string): Declaration | undefined {
 		const info = index(source);
@@ -592,7 +721,7 @@ export function dependencies(graph: SourceGraph, decl: Declaration): Declaration
 			return;
 		found.add(dep);
 	}
-	const root = decl.name ? roots.get(decl) : module.tree;
+	const root = decl.name ? declarationRoot(decl) : module.tree;
 	if (root) scriptUses(root, (name, _node, member) => add(name, member));
 	else if (!module.tree) nativeUses(decl, add);
 	return [...found];

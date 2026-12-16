@@ -85,8 +85,11 @@ lines can change the diff without changing this score. It is not a Git rename
 score.
 
 On Windows and Linux, `PI_DIFF_DEVICE=auto` (default) keeps ordinary edits
-on CPU. The first eligible request starts Vulkan initialization in the
-background and uses CPU. Warm requests can batch line hashes, exact matching
+on CPU. `prewarmDiffGpu()` schedules Vulkan initialization without waiting
+for it. Otherwise the first eligible request starts initialization and uses
+CPU. `setDiffGpuIdleMs(ms)` adjusts the idle window (default 15 minutes).
+After expiry, the next eligible request can warm the device and scratch buffers
+again. Warm requests can batch line hashes, exact matching
 and overlap counting on the GPU. Rust verifies the matches and computes
 ordered runs on CPU. Missing hardware, oversized inputs, a busy auto queue,
 or a failed dispatch fall back to CPU.

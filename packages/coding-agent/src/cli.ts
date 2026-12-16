@@ -47,6 +47,9 @@ import {
 } from "./cli/worker-selectors";
 import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
+import type * as GpuClientModule from "./gpu/client";
+import { GPU_WORKER_ARG } from "./gpu/protocol";
+import type * as GpuWorkerModule from "./gpu/worker";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import type * as ActivityThread from "./stats/activity-worker";
 import type * as BlobThread from "./blob-broker/server";
@@ -158,6 +161,7 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestSttWorker } = await import("./stt/asr-client");
 	const { smokeTestTtsWorker } = await import("./tts/tts-client");
 	const { smokeTestMnemopiEmbedWorker } = await import("./mnemopi/embed-client");
+	const { smokeTestGpuWorker }: typeof GpuClientModule = require("./gpu/client");
 	const { smokeTestStatsActivityWorker } = await import("./stats/activity-client");
 	const { smokeTestJsEvalWorker } = await import("./eval/js/context-manager");
 	// Other smoke dependencies stay lazy so normal CLI startup does not load their worker clients.
@@ -193,6 +197,7 @@ async function runSmokeTest(): Promise<void> {
 	await smokeTestComputerWorker();
 	await smokeTestTtsWorker();
 	await smokeTestMnemopiEmbedWorker();
+	await smokeTestGpuWorker();
 	await smokeTestDaemonBroker();
 	await smokeTestLspMux();
 	await smokeTestIdaHost();
@@ -315,6 +320,11 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		await runIpcSubprocessWorker(startMnemopiEmbedWorker);
 		return true;
 	}
+	if (arg === GPU_WORKER_ARG) {
+		const { startGpuWorker }: typeof GpuWorkerModule = require("./gpu/worker");
+		await runIpcSubprocessWorker(startGpuWorker);
+		return true;
+	}
 	if (
 		arg === SLANG_EMBED_WORKER_ARG ||
 		arg === STATS_ACTIVITY_WORKER_ARG ||
@@ -380,15 +390,9 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 }
 
 /**
- * Boot a subprocess-isolated transformers.js worker over the parent's IPC
- * channel and block until the parent disconnects. The tiny-model, STT, and TTS
- * workers each run `onnxruntime-node` (loaded transitively by
- * `@huggingface/transformers`) in a child address space because its NAPI
- * finalizer segfaults Bun on shutdown (issue #1606); the parent `SIGKILL`s the
- * child so that finalizer never runs in either process. This wires `process`
- * IPC to the worker's typed transport, keeps the event loop alive while the
- * worker is idle, and hard-kills the process on parent `disconnect` or — via
- * the off-main-thread {@link startParentWatchdog} — parent exit.
+ * Bind typed IPC before the first request. The off-main-thread
+ * {@link startParentWatchdog} also reaps a worker blocked in inference
+ * when the parent exits before a disconnect event can be processed.
  */
 async function runIpcSubprocessWorker<In, Out>(
 	start: (transport: {
@@ -479,12 +483,7 @@ async function runIpcSubprocessWorker<In, Out>(
 }
 
 /**
- * Hidden subcommand that boots the ONNX tiny-model worker for one model: a
- * detached process owning that model's socket (`OMS_TINY_WORKER_SOCKET`),
- * shared by every oms process on the machine and exiting on its own when
- * idle. It exists so `onnxruntime-node` (loaded transitively by
- * `@huggingface/transformers`) never runs in an oms address space — its NAPI
- * finalizer segfaults Bun on Windows (issue #1606).
+ * One detached process per tiny model owns its socket until idle.
  */
 async function runTinyWorker(): Promise<void> {
 	const { startTinyWorkerFromEnvironment } = await import("./tiny/worker");

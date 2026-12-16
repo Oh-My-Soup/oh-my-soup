@@ -192,6 +192,13 @@ jobs:
               cargo deny --locked --offline check licenses sources
          - name: Type check workspace
            run: bun run ci:check:full
+         # The checked-in browser bundle is byte-addressed. Only its generator
+         # needs this exact minifier; installs and AOT consume the same bytes.
+         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version: 1.4.4
+         - name: Verify the embedded export viewer
+           run: bun run gen:export-viewer --check
 
    # MODULE.bazel.lock caches the crate_universe (@crates) extension result,
    # keyed by Cargo.toml/Cargo.lock/member-manifest hashes. While current, a
@@ -720,12 +727,11 @@ jobs:
          - uses: ./.github/actions/native-artifacts
            with:
               targets: linux-x64-baseline linux-x64-modern
-         # Host builds require AOT, and Canary's minifier changes the viewer bytes.
+         # Host builds require AOT.
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
               bun-version: canary
               no-cache: true
-         - run: bun run gen:export-viewer --write
          - name: Install method smoke tests
            env:
               OMS_INSTALL_TEST_SKIP_NATIVE_BUILD: "1"

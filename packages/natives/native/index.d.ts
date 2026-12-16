@@ -2147,6 +2147,41 @@ export interface DiffStreamResult {
  */
 export declare function diffWords(oldText: string, newText: string): Array<DiffChange>
 
+/** Inputs to `digestOutput`. Each source is limited to 8 MiB of UTF-8. */
+export interface DigestOptions {
+  text: string
+  /** Defaults to `delta` with a baseline, `auto` otherwise. */
+  mode?: string
+  /** Baseline output, compared against `text`. */
+  compare?: string
+  /** Maximum tokens in the report, including labels (64–16000; default 1200). */
+  budget?: number
+  /** One-based group identifier from a previous report on the same input. */
+  group?: number
+  /** Zero-based occurrence to start expanding. */
+  offset?: number
+  /** Only for automatic shell presentation. Never executed. */
+  command?: string
+  signal?: AbortSignal
+  /**
+   * Wall-clock deadline in milliseconds, including queue time (default
+   * 30000).
+   */
+  timeoutMs?: number
+}
+
+/** Group, compare, or expand command output off the JavaScript thread. */
+export declare function digestOutput(options: DigestOptions): Promise<DigestReport>
+
+/** A budgeted digest and its coverage of the original output. */
+export interface DigestReport {
+  text: string
+  groups: number
+  omitted: number
+  /** Whether automatic shell presentation may use this report. */
+  eligible: boolean
+}
+
 /** One change below the watched directory. */
 export interface DirectoryChange {
   /** Path relative to the watched directory, with the platform's separators. */
@@ -3645,6 +3680,12 @@ export interface PredictedWord {
   confidence: number
 }
 
+/**
+ * Schedule Vulkan diff warmup in the background, even in forced Vulkan mode.
+ * Disabled on CPU-only hosts. The default idle window is 15 minutes.
+ */
+export declare function prewarmDiffGpu(): void
+
 /** Current state of a process reference. */
 export declare enum ProcessStatus {
   /** The referenced process is still running. */
@@ -3873,6 +3914,9 @@ export interface SearchResult {
   /** Error message, if any. */
   error?: string
 }
+
+/** Adjust the live idle window without warming or interrupting the diff device. */
+export declare function setDiffGpuIdleMs(ms: number): void
 
 export declare function setHangulCompatJamoWidthOverride(value: number): void
 

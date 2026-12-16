@@ -1,10 +1,11 @@
 import { type } from "@oh-my-soup/omstype";
 import type { AgentTool, AgentToolResult } from "@oh-my-soup/pi-agent-core";
-import { logger, prompt, untilAborted, toError } from "@oh-my-soup/pi-utils";
+import { logger, prompt, untilAborted, toError, withLoopPhase } from "@oh-my-soup/pi-utils";
 import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config";
 import { formatCurrentTime, formatMemories } from "../hindsight/content";
 import recallDescription from "../prompts/tools/recall.md" with { type: "text" };
 import { sessionMemoryToolRefs } from "../memory-backend/tool-names";
+import { localRewards } from "../mnemopi/reward-owner";
 import type { ToolSession } from ".";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -39,7 +40,8 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 	}
 
 	async execute(_id: string, params: MemoryRecallParams, signal?: AbortSignal): Promise<AgentToolResult> {
-		return untilAborted(signal, async () => {
+		let deliver: (() => void) | undefined;
+		const result = await untilAborted<AgentToolResult>(signal, async () => {
 			const backend = cfgMemoryBackend.get(this.session.settings);
 			if (backend === "mnemopi") {
 				const state = this.session.getMnemopiSessionState?.();
@@ -47,12 +49,23 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 					throw new Error("Mnemopi backend is not initialised for this session.");
 				}
 				try {
+					const { cwd } = this.session;
+					const { sessionId } = state;
+					const rewards = localRewards(this.session, sessionId, cwd, state);
 					const results = await state.recallResultsScoped(params.query);
 					if (results.length === 0) {
 						return {
 							content: [{ type: "text", text: "No relevant memories found." }],
 							details: {},
 							useless: true,
+						};
+					}
+					if (rewards && !signal?.aborted && localRewards(this.session, sessionId, cwd, state) === rewards) {
+						withLoopPhase("mnemopi.recall", () => rewards.rank(results));
+						deliver = () => {
+							if (localRewards(this.session, sessionId, cwd, state) === rewards) {
+								withLoopPhase("mnemopi.recall", () => rewards.deliver(results));
+							}
 						};
 					}
 					const formatted = state.formatScopedRecallWithIds(results);
@@ -107,5 +120,8 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 				throw toError(err);
 			}
 		});
+		// A cancelled lookup may still finish after untilAborted rejected.
+		if (!signal?.aborted) deliver?.();
+		return result;
 	}
 }

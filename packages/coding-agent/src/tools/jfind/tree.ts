@@ -219,7 +219,7 @@ function hasExt(lower: string, exts: readonly string[]): boolean {
 }
 
 /** Credential material: exact names, `.env.*` variants (except committed templates), and key/vault extensions. */
-function secret(name: string): boolean {
+export function secret(name: string): boolean {
 	if (Object.hasOwn(SECRET_FILES, name)) return true;
 	if (name.startsWith(".env.")) return !Object.hasOwn(ENV_TEMPLATES, name);
 	return hasExt(name.toLowerCase(), SECRET_EXT);

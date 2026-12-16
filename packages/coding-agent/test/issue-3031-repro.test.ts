@@ -26,6 +26,7 @@ import type {
 	MnemopiEmbedWorkerInbound,
 	MnemopiEmbedWorkerOutbound,
 } from "@oh-my-soup/pi-coding-agent/mnemopi/embed-protocol";
+import { withMnemopiRuntimeOptions } from "@oh-my-soup/pi-mnemopi/core/runtime-options";
 
 describe("issue #3031 — mnemopi embeddings live in an isolated subprocess", () => {
 	it("ping/pongs through the spawned worker subprocess and tears it down cleanly", async () => {
@@ -141,14 +142,19 @@ describe("issue #3031 — mnemopi embeddings live in an isolated subprocess", ()
 		const wrapper = await client.initialize("fast-bge-base-en-v1.5", "/tmp/cache");
 		expect(wrapper).not.toBeNull();
 
-		// Drain the wrapper once normally and snapshot the embed message.
-		for await (const _ of wrapper!.embed(["hello"])) {
-			/* drain */
-		}
+		const warmOnly = () =>
+			withMnemopiRuntimeOptions({ embeddings: { allowLocalLoad: () => false } }, async () => {
+				for await (const _ of wrapper!.embed(["hello"])) {
+					/* drain */
+				}
+			});
+		await warmOnly();
 		// Tear down the worker as the session-dispose path does, then drive
 		// the SAME cached wrapper again — the client must re-spawn and the
 		// embed message must still carry (model, cacheDir).
 		await client.terminate();
+		await expect(warmOnly()).rejects.toThrow(/not loaded/);
+		expect(spawnCount.value).toBe(1);
 		for await (const _ of wrapper!.embed(["world"])) {
 			/* drain */
 		}

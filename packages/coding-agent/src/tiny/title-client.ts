@@ -1,7 +1,7 @@
 /**
  * Client for the per-model tiny-model workers.
  *
- * Each local model is served by one worker process on the machine — the ONNX
+ * Each local model is served by one worker process on the machine — the native
  * worker (`worker.ts`) or, with `PI_TINY_DEVICE=mlx`, the MLX worker
  * (`mlx-server.py`) — that owns a socket named after the model. This client
  * connects to it, spawning it detached when it is not running, and lets it
@@ -50,6 +50,7 @@ import {
 	type TinyWorkerResponse,
 	tinyWorkerName,
 } from "./title-protocol";
+import { gpuIdleMs } from "../gpu/idle";
 import { cfgProvidersTinyModelDevice, cfgProvidersTinyModelDtype } from "../session/settings";
 
 const TITLE_PREFILL = "<title>";
@@ -58,7 +59,6 @@ const TITLE_MAX_NEW_TOKENS = 20;
 const COMPLETION_DEFAULT_MAX_NEW_TOKENS = 256;
 const COMPLETION_MAX_NEW_TOKENS = 1024;
 const TINY_TITLE_SYSTEM_PROMPT = prompt.render(titleSystemPrompt);
-const MLX_IDLE_SECONDS = 15 * 60;
 
 type WorkerHandle = RefCountedWorkerHandle<TinyWorkerRequest, TinyWorkerResponse>;
 
@@ -147,7 +147,7 @@ export function tinyModelEnvKey(): string {
 }
 
 /**
- * Env for an ONNX inference subprocess with the resolved device/dtype —
+ * Env for a native inference subprocess with the resolved device/dtype —
  * used for the tiny worker and reused verbatim by the STT and TTS workers,
  * which share the same device/dtype resolution.
  */
@@ -155,7 +155,7 @@ export function tinyWorkerEnv(): Record<string, string> {
 	return inferenceWorkerEnv(tinyModelEnv());
 }
 
-/** Set once the mlx-lm bootstrap fails in this process; later workers fall back to ONNX. */
+/** Set once the mlx-lm bootstrap fails in this process; later workers fall back to native CPU. */
 let mlxUnavailable = false;
 
 /** Whether a worker started now would run the MLX backend (device resolves to `mlx` on Apple silicon). */
@@ -174,17 +174,18 @@ export interface TinyWorkerLaunch extends SharedWorkerLaunch {
 	backend: TinyWorkerBackend;
 }
 
-/** How to start the ONNX worker for `modelKey` with the resolved device/dtype env. @internal */
-export function onnxLaunch(modelKey: TinyLocalModelKey, modelEnv: Record<string, string>): TinyWorkerLaunch {
-	const tag = `${packageJson.version}|onnx|${modelEnv.PI_TINY_DEVICE ?? ""}|${modelEnv.PI_TINY_DTYPE ?? ""}`;
+/** How to start the native worker for `modelKey` with the resolved device/dtype env. @internal */
+export function nativeLaunch(modelKey: TinyLocalModelKey, modelEnv: Record<string, string>): TinyWorkerLaunch {
+	const tag = `${packageJson.version}|native|${modelEnv.PI_TINY_DEVICE ?? ""}|${modelEnv.PI_TINY_DTYPE ?? ""}`;
 	return {
-		label: `tiny onnx worker for ${modelKey}`,
-		backend: "onnx",
+		label: `tiny native worker for ${modelKey}`,
+		backend: "native",
 		tag,
 		spawn(endpoint, logPath) {
 			const command = resolveWorkerSpawnCmd(TINY_WORKER_ARG);
 			const env = inferenceWorkerEnv({
 				...modelEnv,
+				[TINY_WORKER_IDLE_MS_ENV]: $env[TINY_WORKER_IDLE_MS_ENV] || String(gpuIdleMs),
 				[TINY_WORKER_SOCKET_ENV]: endpoint,
 				[TINY_WORKER_MODEL_ENV]: modelKey,
 				[TINY_WORKER_TAG_ENV]: tag,
@@ -217,7 +218,7 @@ function mlxLaunch(
 				HF_HUB_DISABLE_PROGRESS_BARS: "1",
 				TOKENIZERS_PARALLELISM: "false",
 			});
-			const idleSeconds = Number($env[TINY_WORKER_IDLE_MS_ENV]) / 1000 || MLX_IDLE_SECONDS;
+			const idleSeconds = (Number($env[TINY_WORKER_IDLE_MS_ENV]) || gpuIdleMs) / 1000;
 			const cmd = [
 				python,
 				"-u",
@@ -316,12 +317,12 @@ export class TinyTitleClient {
 			} catch (error) {
 				mlxUnavailable = true;
 				const message = error instanceof Error ? error.message : String(error);
-				logger.warn("tiny-title: MLX worker unavailable; falling back to ONNX CPU", { modelKey, error: message });
-				// Ends a visible `mlx-lm` install row; the ONNX fallback tracks its own load.
+				logger.warn("tiny-title: MLX worker unavailable; falling back to native CPU", { modelKey, error: message });
+				// Ends a visible `mlx-lm` install row; the native fallback tracks its own load.
 				this.#downloads.observe({ modelKey, status: "error" }, `MLX unavailable: ${message}`);
 			}
 		}
-		return connectTinyWorker(onnxLaunch(modelKey, tinyModelEnv()), modelKey);
+		return connectTinyWorker(nativeLaunch(modelKey, tinyModelEnv()), modelKey);
 	}
 
 	onProgress(listener: (event: TinyTitleProgressEvent) => void): () => void {
@@ -609,7 +610,7 @@ export async function shutdownTinyTitleClient(): Promise<void> {
 	await tinyTitleClient.terminate();
 }
 
-/** Exercise ONNX worker startup and the tagged ping handshake for distribution smoke tests. */
+/** Exercise native worker startup and the tagged ping handshake for distribution smoke tests. */
 export async function smokeTestTinyTitleWorker({
 	timeoutMs = SMOKE_TEST_TIMEOUT_MS,
 }: {
@@ -617,9 +618,9 @@ export async function smokeTestTinyTitleWorker({
 } = {}): Promise<void> {
 	const modelKey: TinyLocalModelKey = "lfm2.5-230m";
 	await smokeTestSharedWorker(
-		onnxLaunch(modelKey, {}),
+		nativeLaunch(modelKey, {}),
 		getTinyWorkerRuntimeDir(),
-		tinyWorkerName(modelKey, "onnx"),
+		tinyWorkerName(modelKey, "native"),
 		timeoutMs,
 	);
 }

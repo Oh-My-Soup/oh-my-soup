@@ -36,6 +36,30 @@
 | ------- | ----------------------------------------------------------------------------- | -------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `items` | `Array<{ content: string; context?: string; scope?: "project" \| "global" }>` |      Yes | One or more memories to store. `minItems: 1`. Each item must be self-contained; `context` is optional per-item provenance. `scope` is in the schema and tool description only when the active backend has a destination every project recalls: `memory.backend = "mnemopi"` with `mnemopi.scoping` `global` or `per-project-tagged`, or `memory.backend = "hindsight"` with `hindsight.globalScope = true` (default `false`) and `hindsight.scoping` `global` or `per-project-tagged`; omitted means `project`. For Hindsight both settings are read from the session's Hindsight state, the config the retain queue enforces, so a subagent follows the config its parent had when the subagent started. |
 
+### Revisable facts
+
+With Mnemopi in `active` (default) or `shadow` mode, an item can also carry `belief`:
+
+```json
+{
+  "items": [{
+    "content": "The workspace uses the nightly-2026-11-08 Rust toolchain.",
+    "belief": {
+      "subject": "Rust",
+      "predicate": "toolchain",
+      "value": "nightly-2026-11-08",
+      "evidencePath": "rust-toolchain.toml"
+    }
+  }]
+}
+```
+
+`belief.cardinality` is optional: `state` for a setting whose value changes, `single` for competing answers requiring a correction, or `many` for compatible values. Leave it unset if unsure. The memory model can match a paraphrase to a prior claim without a fixed list of property names. Confident matches are still subject to scope, authority and source freshness checks.
+
+Reuse `subject` and `predicate` when the value changes. Set `correction: true` for an explicit correction; it does not grant user authority. Use `condition` for circumstances such as `Windows` or `cold start` and `sessionOnly: true` for an exception limited to this session. This limits active recall, not storage. Keep a failed prediction, cause and fix in the item's `context`.
+
+Optional `evidencePath` must identify a permitted project-relative, non-sensitive UTF-8 file up to 1 MiB, without links. Global items cannot depend on a project file. OMS records its path and SHA-256 digest, not its bytes. A changed, missing or no-longer-permitted file makes the observation stale at recall. Recheck the fact and retain it again to refresh its evidence. A matching hash establishes file freshness, not correctness of the claim.
+
 ## Outputs
 
 The output depends on the active `memory.backend`.

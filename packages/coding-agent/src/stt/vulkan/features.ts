@@ -72,17 +72,17 @@ interface Filter {
 
 // KNF's librosa mode uses Slaney spacing (linear through 1 kHz, then
 // logarithmic) and unit-area triangles in Hz, without rounding the edges.
-function melFilters(highHz: number): Filter[] {
+export function melFilters(highHz: number, bins = BINS, fft = FFT): Filter[] {
 	const logStep = Math.log(6.4) / 27;
-	const step = (15 + Math.log(highHz / 1000) / logStep) / (BINS + 1);
-	const hzPerBin = RATE / FFT;
-	const edges = new Float32Array(BINS + 2);
+	const step = (15 + Math.log(highHz / 1000) / logStep) / (bins + 1);
+	const hzPerBin = RATE / fft;
+	const edges = new Float32Array(bins + 2);
 	for (let i = 0; i < edges.length; i++) {
 		const mel = i * step;
 		edges[i] = mel <= 15 ? (200 / 3) * mel : 1000 * Math.exp((mel - 15) * logStep);
 	}
 	const filters: Filter[] = [];
-	for (let i = 0; i < BINS; i++) {
+	for (let i = 0; i < bins; i++) {
 		const left = edges[i]!;
 		const center = edges[i + 1]!;
 		const right = edges[i + 2]!;

@@ -6,8 +6,9 @@ export const DEFAULT_TINY_TITLE_LOCAL_MODEL_KEY = "lfm2.5-230m";
 
 export interface TinyTitleLocalModelSpec {
 	key: string;
-	/** ONNX export loaded by transformers.js on every platform. */
+	/** Native safetensors checkpoint and tokenizer. */
 	repo: string;
+	/** Default projection precision after loading the checkpoint. */
 	dtype: "q4";
 	/** Pre-quantized MLX export loaded by mlx-lm when `PI_TINY_DEVICE=mlx`. */
 	mlxRepo: string;
@@ -16,36 +17,34 @@ export interface TinyTitleLocalModelSpec {
 	contextNote: string;
 	/** Model family emits hidden reasoning unless the chat template disables it. */
 	reasoning?: boolean;
-	/** Reason the ONNX backend refuses this model before loading the runtime; the MLX backend ignores it. */
-	onnxUnsupportedReason?: string;
 }
 
 export const TINY_TITLE_LOCAL_MODELS = [
 	{
 		key: "lfm2.5-230m",
-		repo: "LiquidAI/LFM2.5-230M-ONNX",
+		repo: "LiquidAI/LFM2.5-230M",
 		dtype: "q4",
 		mlxRepo: "LiquidAI/LFM2.5-230M-MLX-4bit",
 		label: "LFM2.5 230M",
-		description: "Recommended local model; fastest LFM2.5 option, about 214 MB cached.",
+		description: "Recommended local model; fastest LFM2.5 option, about 464 MB cached natively.",
 		contextNote: "Best balance among the current compact title models.",
 	},
 	{
 		key: "lfm2.5-350m",
-		repo: "onnx-community/LFM2.5-350M-ONNX",
+		repo: "LiquidAI/LFM2.5-350M",
 		dtype: "q4",
 		mlxRepo: "LiquidAI/LFM2.5-350M-MLX-4bit",
 		label: "LFM2.5 350M",
-		description: "Larger LFM2.5 option, about 292 MB cached; tends toward terse titles.",
+		description: "Larger LFM2.5 option, about 714 MB cached natively; tends toward terse titles.",
 		contextNote: "Use when compact labels are preferred over descriptive titles.",
 	},
 	{
 		key: "falcon-h1-90m",
-		repo: "onnx-community/Falcon-H1-Tiny-90M-Instruct-ONNX",
+		repo: "tiiuae/Falcon-H1-Tiny-90M-Instruct",
 		dtype: "q4",
 		mlxRepo: "mlx-community/Falcon-H1-Tiny-90M-Instruct-4bit",
 		label: "Falcon H1 Tiny 90M",
-		description: "Smallest option, about 147 MB cached; lower fidelity on complex prompts.",
+		description: "Smallest option, about 185 MB cached natively; lower fidelity on complex prompts.",
 		contextNote: "Use on constrained machines where download size matters most.",
 	},
 ] as const satisfies readonly TinyTitleLocalModelSpec[];
@@ -105,27 +104,24 @@ export const DEFAULT_MEMORY_LOCAL_MODEL_KEY = "lfm2-1.2b";
 
 /**
  * Local models for Mnemopi memory tasks (fact extraction + consolidation).
- * These are larger (1B-1.7B) than the title models: structured extraction and
- * faithful summarization need more capacity than 3-6 word titles. All q4.
+ * These are larger (1B-3B) than the title models: structured extraction and
+ * faithful summarization need more capacity than 3-6 word titles.
  * Ranking/recipe rationale lives in docs/local-models.md.
  */
 export const TINY_MEMORY_LOCAL_MODELS = [
 	{
 		key: "qwen3-1.7b",
-		repo: "onnx-community/Qwen3-1.7B-ONNX",
+		repo: "Qwen/Qwen3-1.7B",
 		dtype: "q4",
 		mlxRepo: "mlx-community/Qwen3-1.7B-4bit",
 		label: "Qwen3 1.7B",
-		description:
-			"MLX only (providers.tinyModelDevice=mlx): onnxruntime-node cannot run this ONNX export's RotaryEmbedding cache updates.",
-		contextNote: "Blocked on the ONNX backend to avoid the unsupported RotaryEmbedding runtime path.",
+		description: "Qwen3 for local memory and classification, with thinking disabled in the chat template.",
+		contextNote: "Use for structured extraction and classification without a reasoning preamble.",
 		reasoning: true,
-		onnxUnsupportedReason:
-			"onnxruntime-node does not support Qwen3 RotaryEmbedding cache updates in onnx-community/Qwen3-1.7B-ONNX",
 	},
 	{
 		key: "llama3.2:3b",
-		repo: "onnx-community/Llama-3.2-3B-Instruct-ONNX",
+		repo: "unsloth/Llama-3.2-3B-Instruct",
 		dtype: "q4",
 		mlxRepo: "mlx-community/Llama-3.2-3B-Instruct-4bit",
 		label: "Llama 3.2 3B",
@@ -135,7 +131,7 @@ export const TINY_MEMORY_LOCAL_MODELS = [
 	},
 	{
 		key: "gemma-3-1b",
-		repo: "onnx-community/gemma-3-1b-it-ONNX",
+		repo: "unsloth/gemma-3-1b-it",
 		dtype: "q4",
 		mlxRepo: "mlx-community/gemma-3-1b-it-4bit",
 		label: "Gemma 3 1B",
@@ -144,7 +140,7 @@ export const TINY_MEMORY_LOCAL_MODELS = [
 	},
 	{
 		key: "qwen2.5-1.5b",
-		repo: "onnx-community/Qwen2.5-1.5B-Instruct",
+		repo: "Qwen/Qwen2.5-1.5B-Instruct",
 		dtype: "q4",
 		mlxRepo: "mlx-community/Qwen2.5-1.5B-Instruct-4bit",
 		label: "Qwen2.5 1.5B",
@@ -153,7 +149,7 @@ export const TINY_MEMORY_LOCAL_MODELS = [
 	},
 	{
 		key: "lfm2-1.2b",
-		repo: "onnx-community/LFM2-1.2B-ONNX",
+		repo: "LiquidAI/LFM2-1.2B",
 		dtype: "q4",
 		mlxRepo: "mlx-community/LFM2-1.2B-4bit",
 		label: "LFM2 1.2B",

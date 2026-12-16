@@ -34,6 +34,24 @@ fn device() -> Device {
 	}
 }
 
+/// Schedule Vulkan diff initialization without waiting for the device.
+/// Unsupported platforms and `PI_DIFF_DEVICE=cpu` never start a worker.
+/// The default idle window is 15 minutes.
+pub fn prewarm_gpu() {
+	#[cfg(all(any(target_os = "windows", target_os = "linux"), target_endian = "little"))]
+	if device() != Device::Cpu {
+		gpu::prewarm();
+	}
+}
+
+/// Adjust the idle window from the last dispatch without opening a device.
+pub fn set_gpu_idle_ms(ms: u32) {
+	#[cfg(all(any(target_os = "windows", target_os = "linux"), target_endian = "little"))]
+	gpu::set_idle_timeout(ms);
+	#[cfg(not(all(any(target_os = "windows", target_os = "linux"), target_endian = "little")))]
+	let _ = ms;
+}
+
 // Dispatch capacities, in unpadded input units. A pair is never split.
 const MAX_TOKENS: usize = 1 << 20;
 const MAX_BYTES: usize = 32 << 20;

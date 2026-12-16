@@ -987,12 +987,12 @@ export function getAvatarCacheDir(): string {
 	return dirs.rootSubdir(path.join("cache", "avatars"), "cache");
 }
 
-/** Get the local FastEmbed model cache directory (~/.oms/cache/fastembed). */
+/** Shared embedding checkpoint cache, compatible with existing FastEmbed downloads. */
 export function getFastembedCacheDir(): string {
 	return dirs.rootSubdir(path.join("cache", "fastembed"), "cache");
 }
 
-/** Get the on-demand fastembed runtime install root (~/.oms/cache/fastembed-runtime). */
+/** Embedding runtime caches (compiled PTX and optional WebGPU dependencies). */
 export function getFastembedRuntimeDir(): string {
 	return dirs.rootSubdir(path.join("cache", "fastembed-runtime"), "cache");
 }

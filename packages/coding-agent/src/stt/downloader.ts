@@ -16,12 +16,17 @@ export interface EnsureOptions {
 	onProgress?: (progress: DownloadProgress) => void;
 }
 
-// ── ONNX Whisper model ─────────────────────────────────────────────
+const WHISPER_FILES = [
+	"config.json",
+	"generation_config.json",
+	"tokenizer.json",
+	"tokenizer_config.json",
+	"model.safetensors",
+];
 
 /**
  * Real-progress event for a speech-model download, surfaced to UI callers.
- * `percent` is an integer 0–100 aggregated across all model files (encoder +
- * decoder shards), so it advances monotonically toward completion.
+ * `percent` is an integer 0–100 aggregated across model files seen so far.
  */
 export interface SttDownloadProgress {
 	status: SttProgressStatus;
@@ -37,40 +42,17 @@ export interface SttDownloadProgress {
 	label: string;
 }
 
-/**
- * Whether the selected model is fully present in the local cache. For
- * transformers.js Whisper tiers a complete download leaves `config.json` plus
- * matching `encoder*.onnx` and `decoder*.onnx` shards under `onnx/` (a partial
- * fetch with only one shard, or a bare `config.json`, reads as not-cached); for
- * sherpa-onnx tiers every model file (encoder/decoder/joiner + tokens) must be
- * present (`.part` sidecars from an interrupted fetch are ignored).
- */
+/** Only completed, nonempty checkpoint files count; ignore interrupted downloads. */
 export async function isSttModelCached(key: string): Promise<boolean> {
 	const spec = resolveSttModelSpec(key);
 	const repoDir = path.join(getTinyModelsCacheDir(), spec.repo);
-	if (spec.engine === "sherpa") {
-		try {
-			const root = new Set(await fs.readdir(repoDir));
-			for (const role in spec.files) {
-				if (!root.has(spec.files[role as keyof typeof spec.files])) return false;
-			}
-			return true;
-		} catch {
-			return false;
-		}
-	}
+	const files = spec.engine === "transducer" ? Object.values(spec.files) : WHISPER_FILES;
 	try {
-		const root = await fs.readdir(repoDir);
-		if (!root.includes("config.json")) return false;
-		// Whisper tiers are encoder-decoder: a complete download leaves both an
-		// `encoder*.onnx` and a `decoder*.onnx` (the dtype suffix varies). Require
-		// both rather than any single `.onnx`, so an interrupted fetch that landed
-		// only one shard reads as not-cached and the caller takes the foreground
-		// download path with progress instead of silently fetching mid-recording.
-		const onnxFiles = await fs.readdir(path.join(repoDir, "onnx")).catch(() => [] as string[]);
-		const hasEncoder = onnxFiles.some(file => file.startsWith("encoder") && file.endsWith(".onnx"));
-		const hasDecoder = onnxFiles.some(file => file.startsWith("decoder") && file.endsWith(".onnx"));
-		return hasEncoder && hasDecoder;
+		for (const file of files) {
+			const stat = await fs.stat(path.join(repoDir, file));
+			if (!stat.isFile() || stat.size === 0) return false;
+		}
+		return true;
 	} catch {
 		return false;
 	}
@@ -103,8 +85,9 @@ export async function downloadSttModel(
 				loaded += file.loaded;
 				total += file.total;
 			}
-			const settled = event.status === "ready" || event.status === "done";
-			const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : settled ? 100 : 0;
+			// `done` is per file; only `ready` means all model files are loaded.
+			const percent =
+				event.status === "ready" ? 100 : total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
 			onProgress?.({
 				status: event.status,
 				percent,
@@ -132,7 +115,7 @@ export async function ensureSTTDependencies(options?: EnsureOptions): Promise<vo
 		resolveSttModelSpec(options?.modelId).key,
 		progress => {
 			const stage =
-				progress.status === "ready" || progress.status === "done"
+				progress.status === "ready"
 					? `Speech model ${progress.label} ready`
 					: `Downloading speech model ${progress.label}`;
 			options?.onProgress?.({ stage, percent: progress.percent });

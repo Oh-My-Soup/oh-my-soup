@@ -8,8 +8,14 @@ import {
 	installRuntimeModuleResolver,
 	resolveRuntimeModule,
 } from "@oh-my-soup/pi-utils";
-import { compileSlang } from "./slang-compiler";
-import { groupsY, type Kernel, kernels, type SlangPlan, type SlangRunner } from "./slang-plan";
+import { compileSlang } from "@oh-my-soup/pi-mnemopi/core/slang-compiler";
+import {
+	groupsY,
+	type Kernel,
+	kernels,
+	type SlangPlan,
+	type SlangRunner,
+} from "@oh-my-soup/pi-mnemopi/core/slang-plan";
 
 const DAWN_VERSION = "0.6.2";
 

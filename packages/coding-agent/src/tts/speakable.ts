@@ -40,8 +40,8 @@ const MIN_SEGMENT = 24;
  */
 const SOFT_CLAUSE_LEN = 160;
 /**
- * Hard cap per segment. Kokoro's `generate()` truncates past ~510 phoneme
- * tokens rather than splitting, so every emission path must stay well under it.
+ * Bound streaming latency and prefer natural breaks to the model's
+ * phoneme-level split at its context limit.
  */
 const MAX_SEGMENT = 280;
 
@@ -340,8 +340,7 @@ export class SpeakableStream {
 		for (;;) {
 			const buf = this.#buf;
 			const min = this.#spoke ? MIN_SEGMENT : FIRST_SEGMENT_MIN;
-			// Bounded: a sentence past MAX_SEGMENT risks Kokoro's ~510-phoneme
-			// truncation — fall through to clause/word cuts instead.
+			// Prefer clause or word cuts when a sentence exceeds the cap.
 			const sentence = findSentenceCut(buf, min);
 			if (sentence !== -1 && sentence <= MAX_SEGMENT) {
 				this.#cut(sentence, out);

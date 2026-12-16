@@ -468,6 +468,8 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 						for (const { path: file, before } of journaled) {
 							const after = await readSnapshot(file);
 							if (!after || after.text === before.text) continue;
+							// A native rewrite also supersedes diagnostics still in flight from edit/write.
+							this.session.bumpFileMutationVersion?.(file);
 							this.session.recordFileChange?.({
 								path: file,
 								tool: "ast_edit",

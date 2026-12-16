@@ -47,7 +47,7 @@
 | Learning from a session | `learn` saves lessons and managed skills. | [`/refine`](#durable-work-beads-notes-refinement) reviews a session, updates project guidance, memories, skills or agent definitions, and records a rollback point. |
 | Model instructions | Project prompt files and CLI overrides. | [`/sprompt`](docs/system-prompt-customization.md) binds a file to a provider/model pair. The optional `think` tool is enabled alongside native reasoning by default. |
 | Account switching | Stored OAuth accounts rotate automatically. | [`/rotateaccount`](#models-and-prompts) pins the next account for this session and its subagents without changing the global default. |
-| Local memory embeddings | Mnemopi shares a detached FastEmbed server across processes. | [Slang](docs/mnemosyne-memory-backend.md#optional-local-gpu-embeddings) runs supported models on CUDA, Vulkan, Direct3D 12 or WebGPU, with automatic CPU fallback. Each OMS process loads its own model. |
+| Local memory embeddings | Mnemopi shares a detached embedding server across processes. | Each OMS process loads its own model. [Slang](docs/mnemosyne-memory-backend.md#optional-local-gpu-embeddings) tries CUDA, Vulkan, Direct3D 12 or WebGPU where available, with automatic fallback to the native BERT CPU encoder. |
 | Background services | A shared daemon handles prediction and blob serving. | Worker threads inside `oms` handle prediction, blob serving, shared LSP routing and Slang inference. Language servers still run separately. |
 | TypeScript and shaders | The native TypeScript server uses `tsc` from TypeScript 7+. | OMS prefers [`tsrs`](docs/lsp-config.md) for TypeScript and JavaScript and can launch `slangd` for `.slang` files. |
 | Patch placement | Hashline edits reject stale anchors and conflicting ranges. | [`pi-edit`](#edit-engine) also checks ambiguous patch placement and suggests candidate lines instead of guessing. |
@@ -279,7 +279,9 @@ Pin the active tool set with `--tools read,edit,bash,...`. With `tools.xdev` on 
 | --- | --- |
 | Files and search | `read` (files, dirs, archives, SQLite, PDFs, notebooks, URLs, `ssh://`, internal schemes), `write`, `edit`, `ast_edit`, `ast_grep`, `grep`, `glob`, `find` |
 | Runtime | `bash` (persistent sessions, PTY, background jobs, SSH targets), `eval` (persistent Python + JS kernels with tool re-entry), `ssh` |
+| Local execution | [`environment`](docs/tools/environment.md) (resolve toolchains for `bash` or `bench`), [`bench`](docs/tools/bench.md) (compare outputs and measure interleaved runs), [`digest`](docs/tools/digest.md) (group and compare saved output) |
 | Code intelligence | `lsp`, `debug`, `security_scan` |
+| Workspace | [`survey`](docs/tools/survey.md) (map dependencies and choose files to read), [`changes`](docs/tools/changes.md) (review uncommitted work by agent, symbol and verification status) |
 | Change analysis | [`slice`](docs/tools/slice.md) (read a symbol; `inspect:true` adds type evidence and selected consumers), [`impact`](docs/tools/impact.md) (trace downstream consumers and tests), [`context`](docs/tools/context.md) (refresh changed or unseen lines) |
 | Verification | [`verify`](docs/tools/verify.md) (plan or run affected checks; `gate:true` covers formatting, lint, types and focused tests), [`contract`](docs/tools/contract.md) (share and check TypeScript APIs), [`probe`](docs/tools/probe.md) (replay reads and verification plans on disposable files) |
 | Binaries | `ida`, `disasm`, `frida`, `objdump` |

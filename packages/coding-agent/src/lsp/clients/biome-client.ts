@@ -4,7 +4,7 @@
  */
 import * as path from "node:path";
 import { logger } from "@oh-my-soup/pi-utils";
-import type { Diagnostic, DiagnosticSeverity, LinterClient, ServerConfig } from "../../lsp/types";
+import type { Diagnostic, DiagnosticCoverage, DiagnosticSeverity, LinterClient, ServerConfig } from "../../lsp/types";
 
 // =============================================================================
 // Biome JSON Output Types
@@ -129,7 +129,7 @@ export class BiomeClient implements LinterClient {
 		return content;
 	}
 
-	async lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]> {
+	async lint(filePath: string, signal?: AbortSignal, coverage?: DiagnosticCoverage): Promise<Diagnostic[]> {
 		// Run biome lint with JSON reporter
 		const result = await runBiome(
 			["lint", "--reporter=json", filePath],
@@ -141,6 +141,7 @@ export class BiomeClient implements LinterClient {
 		// Biome exits non-zero when diagnostics are found, so only an empty
 		// stdout signals an actual run failure (missing binary, CLI error).
 		if (!result.success && result.stdout.trim().length === 0) {
+			if (coverage) coverage.incomplete = true;
 			warnBiomeOnce(`run:${this.cwd}`, "Biome lint failed; reporting no diagnostics", {
 				cwd: this.cwd,
 				stderr: result.stderr.slice(0, 500),
@@ -148,17 +149,20 @@ export class BiomeClient implements LinterClient {
 			return [];
 		}
 
-		return this.#parseJsonOutput(result.stdout, filePath);
+		const diagnostics = this.#parseJsonOutput(result.stdout, filePath, coverage);
+		if (coverage && !result.success && !diagnostics.some(d => d.severity === 1)) coverage.incomplete = true;
+		return diagnostics;
 	}
 
 	/**
 	 * Parse Biome's JSON output into LSP Diagnostics.
 	 */
-	#parseJsonOutput(jsonOutput: string, targetFile: string): Diagnostic[] {
+	#parseJsonOutput(jsonOutput: string, targetFile: string, coverage?: DiagnosticCoverage): Diagnostic[] {
 		let parsed: BiomeJsonOutput;
 		try {
 			parsed = JSON.parse(jsonOutput);
 		} catch {
+			if (coverage) coverage.incomplete = true;
 			warnBiomeOnce(`parse:${this.cwd}`, "Failed to parse Biome JSON output; reporting no diagnostics", {
 				cwd: this.cwd,
 				file: targetFile,
@@ -166,6 +170,7 @@ export class BiomeClient implements LinterClient {
 			return [];
 		}
 
+		if (coverage && !Array.isArray(parsed.diagnostics)) coverage.incomplete = true;
 		const emitted = parsed.diagnostics ?? [];
 		const target = path.resolve(targetFile);
 		const diagnostics: Diagnostic[] = [];
@@ -217,6 +222,7 @@ export class BiomeClient implements LinterClient {
 			);
 		}
 
+		if (coverage && diagnostics.length !== emitted.length) coverage.incomplete = true;
 		return diagnostics;
 	}
 

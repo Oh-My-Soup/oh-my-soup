@@ -12,9 +12,7 @@ import {
 
 /**
  * Side-installed Python runtime for the MLX tiny-model backend: a private venv
- * under the agent cache holding a pinned `mlx-lm`. Installed on first use the
- * same way the ONNX workers side-install `@huggingface/transformers`
- * (`ensureRuntimeInstalled`), just with `uv`/`python3 -m venv` instead of bun.
+ * under the agent cache holding a pinned `mlx-lm`, installed on first use.
  */
 
 /** Pinned `mlx-lm` release; the venv directory is keyed by it so bumps reinstall cleanly. */

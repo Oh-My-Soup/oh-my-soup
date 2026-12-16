@@ -1,68 +1,76 @@
-// Contract: a "Protobuf parsing failed" init error quarantines EXACTLY the
-// model file named in the message (atomic rename to *.corrupt-<ts>) and
-// reports retry-safety; unrelated init errors never touch the filesystem.
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { quarantineCorruptModelFile } from "../src/core/embeddings";
+import { defaultLocalModelInitializer } from "../src/core/embeddings";
+import { resolveFastembedModel } from "../src/core/fastembed-model-cache";
+import { writeEncoderFixture } from "./encoder-fixture";
 
-async function tempModelFile(): Promise<string> {
-	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "mnemopi-quarantine-"));
-	const file = path.join(dir, "model_optimized.onnx");
-	await fs.writeFile(file, "not a protobuf");
-	return file;
-}
+describe("local encoder cache quarantine", () => {
+	const model = "fast-bge-small-en-v1.5";
+	let root: string;
+	let cacheDir: string;
+	let modelFile: string;
+	let offline: string | undefined;
 
-/** The helper only honors paths inside the given cache root. */
-function cacheRootOf(file: string): string {
-	return path.dirname(path.dirname(file));
-}
-
-describe("quarantineCorruptModelFile", () => {
-	test("renames the exact file named by a protobuf failure and allows retry", async () => {
-		const file = await tempModelFile();
-		const healed = await quarantineCorruptModelFile(
-			`Load model from ${file} failed:Protobuf parsing failed.`,
-			cacheRootOf(file),
-		);
-		expect(healed).toBe(true);
-		// Original gone, quarantined copy present.
-		await expect(fs.access(file)).rejects.toThrow();
-		const siblings = await fs.readdir(path.dirname(file));
-		expect(siblings.some(name => name.startsWith("model_optimized.onnx.corrupt-"))).toBe(true);
-		await fs.rm(path.dirname(file), { recursive: true, force: true });
+	beforeEach(async () => {
+		offline = process.env.HF_HUB_OFFLINE;
+		process.env.HF_HUB_OFFLINE = "1";
+		root = await fs.mkdtemp(path.join(os.tmpdir(), "mnemopi-quarantine-"));
+		cacheDir = path.join(root, "cache");
+		const source = resolveFastembedModel(model, cacheDir)!;
+		modelFile = await writeEncoderFixture(source.directory, path.basename(source.modelPath));
 	});
 
-	test("does not treat unrelated init errors as corruption", async () => {
-		const file = await tempModelFile();
-		const healed = await quarantineCorruptModelFile(`Model file not found at ${file}`, cacheRootOf(file));
-		expect(healed).toBe(false);
-		// Untouched: no rename happened.
-		expect(await fs.access(file).then(() => true)).toBe(true);
-		await fs.rm(path.dirname(file), { recursive: true, force: true });
+	afterEach(async () => {
+		if (offline === undefined) delete process.env.HF_HUB_OFFLINE;
+		else process.env.HF_HUB_OFFLINE = offline;
+		await fs.rm(root, { recursive: true, force: true });
 	});
 
-	test("a missing file (concurrent heal) still reports retry-safe", async () => {
-		const ghost = path.join(os.tmpdir(), `mnemopi-ghost-${Date.now()}`, "model_optimized.onnx");
-		const healed = await quarantineCorruptModelFile(
-			`Load model from ${ghost} failed:Protobuf parsing failed.`,
-			path.dirname(path.dirname(ghost)),
-		);
-		expect(healed).toBe(true);
+	test("offline repair isolates only the broken graph, never a path from its contents", async () => {
+		const foreign = path.join(root, "foreign.onnx");
+		const corrupt = `\0Load model from ${foreign} failed:Protobuf parsing failed.`;
+		await fs.writeFile(foreign, "untouched");
+		await fs.writeFile(modelFile, corrupt);
+		const directory = path.dirname(modelFile);
+		const before = await fs.readdir(directory);
+
+		await expect(defaultLocalModelInitializer({ model, cacheDir })).rejects.toThrow(/offline/i);
+
+		expect(await Bun.file(modelFile).exists()).toBe(false);
+		const after = await fs.readdir(directory);
+		const quarantined = after.filter(name => name.startsWith(`${path.basename(modelFile)}.corrupt-`));
+		expect(quarantined).toHaveLength(1);
+		expect(await fs.readFile(path.join(directory, quarantined[0]), "utf8")).toBe(corrupt);
+		const sidecars = before.filter(name => name !== path.basename(modelFile));
+		expect(after.filter(name => name !== quarantined[0]).sort()).toEqual(sidecars.sort());
+		expect(await fs.readFile(foreign, "utf8")).toBe("untouched");
 	});
 
-	test("refuses to touch a file OUTSIDE the fastembed cache directory", async () => {
-		const file = await tempModelFile();
-		// Cache root that does NOT contain the file: containment must reject.
-		const foreignRoot = await fs.mkdtemp(path.join(os.tmpdir(), "mnemopi-foreign-"));
-		const healed = await quarantineCorruptModelFile(
-			`Load model from ${file} failed:Protobuf parsing failed.`,
-			foreignRoot,
-		);
-		expect(healed).toBe(false);
-		expect(await fs.access(file).then(() => true)).toBe(true);
-		await fs.rm(path.dirname(file), { recursive: true, force: true });
-		await fs.rm(foreignRoot, { recursive: true, force: true });
+	test("an invalid config does not quarantine a decodable graph", async () => {
+		const graph = await fs.readFile(modelFile);
+		const directory = path.dirname(modelFile);
+		const before = await fs.readdir(directory);
+		await fs.writeFile(path.join(directory, "config.json"), "{");
+
+		await expect(defaultLocalModelInitializer({ model, cacheDir })).rejects.toThrow(SyntaxError);
+
+		expect(await fs.readFile(modelFile)).toEqual(graph);
+		expect(await fs.readdir(directory)).toEqual(before);
+	});
+
+	test("a linked model directory cannot redirect quarantine outside the cache", async () => {
+		const directory = path.dirname(modelFile);
+		const foreign = path.join(root, "cache-sibling");
+		await fs.writeFile(modelFile, "broken graph");
+		await fs.rename(directory, foreign);
+		await fs.symlink(foreign, directory, process.platform === "win32" ? "junction" : "dir");
+		const before = await fs.readdir(foreign);
+
+		await expect(defaultLocalModelInitializer({ model, cacheDir })).rejects.toThrow();
+
+		expect(await fs.readFile(path.join(foreign, path.basename(modelFile)), "utf8")).toBe("broken graph");
+		expect(await fs.readdir(foreign)).toEqual(before);
 	});
 });

@@ -10,6 +10,7 @@ export interface MnemopiLlmCompleteOptions {
 	maxTokens?: number;
 	temperature?: number;
 	timeout?: number;
+	signal?: AbortSignal;
 	provider?: string | null;
 	model?: string | null;
 	task?: MnemopiLlmCompletionTask;
@@ -21,10 +22,9 @@ export type MnemopiLlmCompletion = (
 ) => string | null | Promise<string | null>;
 
 /**
- * What an embedding provider's `embed` returns: the embedding matrix streamed as async batches,
- * matching fastembed's `embed()` (`AsyncGenerator<number[][]>`). Each yielded batch is a list of
- * rows; each row is one number per dimension. Yield the whole matrix as a single batch when not
- * streaming: `async *embed(texts) { yield texts.map(embedOne); }`.
+ * The embedding matrix streamed as async batches. Each yielded batch is a list of
+ * rows; each row is one number per dimension. Yield the whole matrix as a single
+ * batch when not streaming: `async *embed(texts) { yield texts.map(embedOne); }`.
  */
 export type EmbeddingOutput = AsyncIterable<number[][]>;
 
@@ -59,6 +59,8 @@ export interface MnemopiLlmRuntimeOptions {
 	model?: string | Model<Api>;
 	maxTokens?: number;
 	complete?: MnemopiLlmCompletion;
+	/** Second opinion for uncertain contradictions only. Never enables the primary LLM. */
+	review?: MnemopiLlmCompletion;
 	/** Override the fact-extraction prompt template ({text}/{lang}). Used to feed small local models a friendlier format. */
 	extractionPrompt?: string;
 	/** Override the consolidation/sleep prompt template ({memories}/{source}/{memory_count}). */
@@ -93,6 +95,7 @@ export interface ResolvedMnemopiLlmRuntimeOptions {
 	model?: string | Model<Api>;
 	maxTokens?: number;
 	complete?: MnemopiLlmCompletion;
+	review?: MnemopiLlmCompletion;
 	extractionPrompt?: string;
 	consolidationPrompt?: string;
 }

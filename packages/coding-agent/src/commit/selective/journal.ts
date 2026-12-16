@@ -9,8 +9,10 @@
  *
  * `draft.ts` reads the journal to preselect an agent's own lines when committing.
  */
+import type { BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { gunzipSync } from "node:zlib";
 import { isEnoent, isRecord, logger } from "@oh-my-soup/pi-utils";
 
 /** Journal file name inside the artifacts directory. */
@@ -110,6 +112,40 @@ export async function readSnapshot(file: string): Promise<FileSnapshot | undefin
 
 const journals = new Map<string, ChangeJournal>();
 
+/** Read only a single, stable regular file below a canonical inspection root.
+ * Missing paths retain ENOENT (a deletion); links and raced files are unsafe.
+ * Oversized files keep their metadata but are never opened. */
+export async function readInspectionFile(
+	root: string,
+	file: string,
+	limit: number,
+): Promise<{ stat: BigIntStats; bytes?: Buffer } | undefined> {
+	const absolute = path.join(root, file);
+	const relative = path.relative(root, absolute);
+	if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return;
+	const stat = await fs.lstat(absolute, { bigint: true });
+	if (!stat.isFile() || stat.nlink !== 1n || path.relative(root, await fs.realpath(absolute)) !== relative) return;
+	if (stat.size > limit) return { stat };
+	const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+	const handle = await fs.open(absolute, O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0));
+	try {
+		const opened = await handle.stat({ bigint: true });
+		if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.nlink !== 1n) return;
+		const bytes = Buffer.allocUnsafe(Number(stat.size));
+		let offset = 0;
+		while (offset < bytes.length) {
+			const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+			if (!bytesRead) return;
+			offset += bytesRead;
+		}
+		const after = await handle.stat({ bigint: true });
+		if (after.size !== stat.size || after.ctimeNs !== stat.ctimeNs || after.mtimeNs !== stat.mtimeNs) return;
+		return { stat, bytes };
+	} finally {
+		await handle.close();
+	}
+}
+
 /** Journal for one artifacts directory, shared by every session writing to it. */
 export class ChangeJournal {
 	readonly dir: string;
@@ -171,12 +207,23 @@ export class ChangeJournal {
 		return this.#queue;
 	}
 
+	async #inspectArtifact(file: string, limit: number): Promise<Buffer | undefined> {
+		if (!(await fs.lstat(this.dir)).isDirectory()) return;
+		return (await readInspectionFile(await fs.realpath(this.dir), file, limit))?.bytes;
+	}
+
 	/** Every record, oldest first. Waits for queued appends. */
-	async read(): Promise<JournalRecord[]> {
+	async read(inspectOnly = false): Promise<JournalRecord[]> {
 		await this.flush();
 		let text: string;
 		try {
-			text = await Bun.file(path.join(this.dir, JOURNAL_FILE)).text();
+			if (inspectOnly) {
+				const bytes = await this.#inspectArtifact(JOURNAL_FILE, 64 * 1024 * 1024);
+				if (!bytes) throw new Error("Cannot safely inspect the session change journal.");
+				text = bytes.toString("utf8");
+			} else {
+				text = await Bun.file(path.join(this.dir, JOURNAL_FILE)).text();
+			}
 		} catch (error) {
 			if (isEnoent(error)) return [];
 			throw error;
@@ -194,8 +241,15 @@ export class ChangeJournal {
 	}
 
 	/** Content for a blob key; `undefined` when the blob is missing. */
-	async blob(key: string): Promise<string | undefined> {
+	async blob(key: string, inspectOnly = false): Promise<string | undefined> {
 		try {
+			if (inspectOnly) {
+				if (typeof key !== "string" || !/^[0-9a-z]+-[0-9a-z]+$/.test(key)) return;
+				// Allow gzip framing and deflate overhead even for incompressible input.
+				const bytes = await this.#inspectArtifact(path.join(BLOB_DIR, key), MAX_BLOB_BYTES + 64 * 1024);
+				if (!bytes) return;
+				return UTF8.decode(gunzipSync(bytes, { maxOutputLength: MAX_BLOB_BYTES }));
+			}
 			const bytes = await fs.readFile(path.join(this.dir, BLOB_DIR, key));
 			return UTF8.decode(Bun.gunzipSync(bytes));
 		} catch (error) {

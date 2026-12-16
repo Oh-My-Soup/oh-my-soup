@@ -12,6 +12,7 @@ import {
 	sendRequest,
 } from "./client";
 import { getConfig, getServersForFile } from "./config";
+import type { WriteDiagnosticEvidence } from "./diagnostic-evidence";
 import {
 	captureDiagnosticVersions,
 	captureOpenFileVersions,
@@ -89,6 +90,8 @@ export interface WritethroughOptions {
 	enableFormat?: boolean;
 	/** Whether to get LSP diagnostics after writing */
 	enableDiagnostics?: boolean;
+	/** Per-mutation observer, kept separate from display transforms and batch summaries. */
+	evidence?: WriteDiagnosticEvidence;
 	/** Called when diagnostics arrive after the main timeout. */
 	onDeferredDiagnostics?: (diagnostics: FileDiagnosticsResult) => void;
 	/** Signal to cancel a pending deferred diagnostics fetch. */
@@ -158,6 +161,7 @@ interface PendingWritethrough {
 	dst: string;
 	file?: BunFile;
 	changeType: FileChangeType;
+	evidence?: WriteDiagnosticEvidence;
 	/**
 	 * The bytes this entry committed. The flush prefers a fresh read of `dst` so
 	 * post-processing sees whatever else in the batch touched the file, and falls
@@ -168,6 +172,7 @@ interface PendingWritethrough {
 
 interface RunLspWritethroughOptions {
 	contentAlreadyWritten?: boolean;
+	evidence?: WriteDiagnosticEvidence;
 	onCommitted?: WritethroughCommitHook;
 }
 
@@ -338,6 +343,8 @@ async function scheduleDeferredDiagnosticsFetch(args: {
  */
 async function fetchDiagnosticsWithDeferral(args: {
 	dst: string;
+	content: string;
+	evidence?: WriteDiagnosticEvidence;
 	cwd: string;
 	servers: Array<[string, ServerConfig]>;
 	minVersions: ServerVersionMap | undefined;
@@ -360,6 +367,7 @@ async function fetchDiagnosticsWithDeferral(args: {
 	} = args;
 	const apply = (d: FileDiagnosticsResult | undefined) =>
 		d && transformDiagnostics ? transformDiagnostics(dst, d) : d;
+	const evidence = args.evidence?.capture(dst, args.content);
 
 	if (!deferred) {
 		// No late-injection channel: block for the standard budget and return inline.
@@ -368,6 +376,7 @@ async function fetchDiagnosticsWithDeferral(args: {
 				signal,
 				minVersions,
 				expectedDocumentVersions,
+				evidence,
 			}),
 		);
 	}
@@ -377,6 +386,7 @@ async function fetchDiagnosticsWithDeferral(args: {
 		signal: deferred.signal,
 		minVersions,
 		expectedDocumentVersions,
+		evidence,
 		timeoutMs: deferredWaitMs,
 	});
 	const INLINE_TIMEOUT = Symbol("inline-diagnostics-timeout");
@@ -612,6 +622,8 @@ async function runLspWritethrough(
 	if (synced && enableDiagnostics) {
 		diagnostics = await fetchDiagnosticsWithDeferral({
 			dst,
+			content: finalContent,
+			evidence: runOptions?.evidence,
 			cwd,
 			servers,
 			minVersions,
@@ -685,7 +697,11 @@ async function flushWritethroughBatch(
 			entry.file,
 			deferredInner,
 			// Earlier entries ran their own calls' hooks when those calls wrote them.
-			{ contentAlreadyWritten: true, onCommitted: entry.dst === requestedDst ? onCommitted : undefined },
+			{
+				contentAlreadyWritten: true,
+				evidence: entry.content === content ? entry.evidence : undefined,
+				onCommitted: entry.dst === requestedDst ? onCommitted : undefined,
+			},
 		);
 		finalContents.set(entry.dst, diag.finalContent);
 		bundle?.finalize(diag.diagnostics);
@@ -735,7 +751,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 				signal,
 				file,
 				deferredInner,
-				{ onCommitted },
+				{ onCommitted, evidence: options?.evidence },
 			);
 			bundle?.finalize(diagnostics.diagnostics);
 			return diagnostics;
@@ -771,7 +787,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 		}
 
 		const state = getOrCreateWritethroughBatch(batch.id, resolvedOptions);
-		state.entries.set(dst, { dst, file, changeType, content });
+		state.entries.set(dst, { dst, file, changeType, content, evidence: options?.evidence });
 		if (!batch.flush) {
 			// The flush formats and diagnoses this entry after this call returns, so
 			// these bytes are the call's result: run its hook on them now.

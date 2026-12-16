@@ -51,8 +51,6 @@ jobs:
               "LIBCLANG_PATH=$(Split-Path (Get-Command clang.exe -ErrorAction Stop).Source)" >> $env:GITHUB_ENV
               "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
          - run: bun install --frozen-lockfile --ignore-scripts
-         # Canary's minifier produces different viewer bytes than the release Bun pin.
-         - run: bun run gen:export-viewer --write
          - run: bun run build:native
          - run: bun --cwd=packages/coding-agent run build
          - name: Smoke test standalone binary

@@ -1620,8 +1620,15 @@ export async function getActiveOrPendingClient(
  * Signature of the document text last handed to the server, used to detect when
  * disk contents have diverged (e.g. an external edit) from the server's copy.
  */
-function documentSignature(content: string): number | bigint {
+export function documentSignature(content: string): number | bigint {
 	return Bun.hash(content);
+}
+
+/** A matching version is still uncommitted while an OMS write owns the overlay. */
+export function currentDiagnosticDocument(client: LspClient, uri: string, version: number | undefined) {
+	if (version === undefined || pendingDiskWrites.has(uri)) return;
+	const document = client.openFiles.get(uri);
+	if (document?.version === version) return document;
 }
 
 /**

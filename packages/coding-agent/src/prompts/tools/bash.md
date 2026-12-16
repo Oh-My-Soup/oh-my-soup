@@ -1,5 +1,6 @@
 Persistent bash 5.3.
 cwd will reset after each turn, don't rely on cd; `pty` = interactive.
+`environment: "env://node"` uses a resolved toolchain in a fresh local shell for one call. No SSH, service, PTY or ACP terminal.
 Remote: `cwd: "/ssh:user@host#2222:/path"` connects lazily; or `target: "<name>"` uses an SSH session/`ssh.json` host. POSIX shell state persists per owner/connection; omitted `cwd` retains it. TRAMP `~/` resolves remote home. Target/cwd conflicts fail; remote service/async/PTY unsupported. Timeout/abort closes the shell; next call starts fresh, never replays.
 Internal URIs work as paths for builtins/coreutils, redirects, globs.
 In-process builtins, ahead of PATH: {{join builtins ", "}}.
@@ -7,6 +8,7 @@ In-process builtins, ahead of PATH: {{join builtins ", "}}.
 `async` defers finite results but keeps the deadline (default {{defaultTimeoutSec}}s); `timeout: 0` for watchers and long jobs.
 {{/if}}
 Don't trunc output by habit, result will be summarized and saved as an artifact.
+`raw: true` skips summaries, not output limits. For `#N` groups, use `digest` expand on the raw artifact (resolved groups: baseline artifact).
 {{#if hasLaunch}}
 Long-lived services:
 - unique name; ready requires name; no async/timeout; pty defaults true.

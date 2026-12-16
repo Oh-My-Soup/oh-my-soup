@@ -533,12 +533,13 @@
 		"gen:export-viewer": "bun --cwd=../tool-views run gen:export-viewer",
 		"gen:bundle": "bun scripts/bundle-dist.ts",
 		"gen:rpc": "bun scripts/gen-rpc/index.ts",
-		"prepack": "bun run gen:export-viewer && bun run gen:bundle",
+		"prepack": "bun run gen:bundle",
 		"bench:guard": "bun scripts/bench-guard.ts"
 	},
 	"dependencies": {
 		"@babel/parser": "catalog:",
-		"@bufbuild/protobuf": "2.15.0",
+		"@huggingface/jinja": "catalog:",
+		"@huggingface/tokenizers": "catalog:",
 		"@noble/ciphers": "catalog:",
 		"@oh-my-soup/oms-stats": "catalog:",
 		"@oh-my-soup/omstype": "catalog:",

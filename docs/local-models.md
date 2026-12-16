@@ -26,86 +26,89 @@ Inspect the catalog with `oms models --kind tiny`, `oms models --kind tts`, and 
 
 The tiny-model CLI and source registry retain **title** and **memory** groupings because those are the workloads used to benchmark and recommend model sizes. They are not runtime model classes: every entry in both groups has catalog kind `tiny`, and any compatible entry can be assigned to `tiny`, `memory`, or `judge`. Choose based on quality and resource needs rather than the CLI grouping alone.
 
-## Runtime / environment findings
+## Native inference and downloads
 
-- **Text/Whisper stack**: `@huggingface/transformers` (transformers.js) v4 running in a Bun
-  worker, using the native `onnxruntime-node` backend by default. Kokoro uses a separate
-  `kokoro-js` side runtime in an isolated worker. Parakeet and Nemotron use
-  [native Vulkan or sherpa-onnx-node on CPU](#speech-to-text).
-- **Non-FHS distros (NixOS, and any host without `libstdc++.so.6` on the loader path)**: the
-  on-demand `onnxruntime-node` / `sherpa-onnx-node` / `sharp` addons are prebuilt binaries that
-  `dlopen` `libstdc++.so.6` and `libgcc_s.so.1`, and they carry their own `DT_RUNPATH`, so nothing in
-  the oms executable's own RPATH can resolve them. Set `OMS_NATIVE_LIBRARY_PATH` to the
-  colon-separated directories holding those libraries; oms appends it to `LD_LIBRARY_PATH` for the
-  inference worker subprocesses only (never for shell/eval/daemon children). The Nix package
-  (`nix/package.nix`) sets this by default.
+OMS runs its own inference kernels in workers. No ONNX Runtime installation is needed. Local means the inputs are processed on-device, not that the installer includes the models. On first use or prefetch, OMS downloads the selected Hugging Face assets to `~/.oms/agent/cache/tiny-models/<owner>/<repo>/` by default. Prefetch before going offline.
+
+Native text models require `model.safetensors` (or its index and **all** shards), model and generation configs, tokenizer files and the chat template. A cached quantized graph from a previous release does not replace these files. The table gives approximate decimal download sizes including tokenizer and configuration files, **not** peak RAM or VRAM. `oms tiny-models download all` includes Qwen3 and both multi-shard models.
+
+| Role selector | Native checkpoint repository | Download |
+| --- | --- | ---: |
+| `local/lfm2.5-230m` | `LiquidAI/LFM2.5-230M` | 464 MB |
+| `local/lfm2.5-350m` | `LiquidAI/LFM2.5-350M` | 714 MB |
+| `local/falcon-h1-90m` | `tiiuae/Falcon-H1-Tiny-90M-Instruct` | 185 MB |
+| `local/qwen3-1.7b` | `Qwen/Qwen3-1.7B` | 4.07 GB |
+| `local/llama3.2:3b` | `unsloth/Llama-3.2-3B-Instruct` | 6.44 GB |
+| `local/gemma-3-1b` | `unsloth/gemma-3-1b-it` | 2.03 GB |
+| `local/qwen2.5-1.5b` | `Qwen/Qwen2.5-1.5B-Instruct` | 3.09 GB |
+| `local/lfm2-1.2b` | `LiquidAI/LFM2-1.2B` | 2.35 GB |
+
+### Device and precision
+
+Set `providers.tinyModelDevice` persistently or `PI_TINY_DEVICE` for one run. The setting's `default` leaves the override unset.
+
+- `auto` (built-in): try Slang/Vulkan, then use CPU if initialization fails.
+- `vulkan`: require GPU acceleration. Install a Vulkan driver and make the Slang compiler library discoverable by setting `SLANG_DIR` to the SDK root or putting `slangc` on `PATH`. On Linux, `OMS_NATIVE_LIBRARY_PATH` appends colon-separated library directories to `LD_LIBRARY_PATH` for inference workers only.
+- `cpu`: use the OMS CPU kernels without the Slang SDK.
+- `mlx`: opt into a separate Apple silicon **text** worker, described below. Speech still uses the native engines.
+
+Vulkan accelerates matrix projections; it does not move the entire application or decoder to the GPU. The CPU still handles tokenization, generation control and token selection. Device fallback does not change the model or route inputs to a cloud provider.
+
+`providers.tinyModelDtype` (`PI_TINY_DTYPE` per run) controls how native text, Whisper and Kokoro linear weights are represented **after loading**. It does not select a smaller download. Allow memory for checkpoint loading, intermediate tensors and caches as well as packed weights. The setting's `default` uses each model's precision: `q4` for text, and the defaults [below](#local-speech-and-dictation-models) for speech. Explicit `auto` instead selects `fp16`. Other choices are `fp32`, `fp16`, `q8`, `int8`, `uint8`, `q4`, `bnb4`, `q4f16`, `q2`, `q2f16`, `q1`, `q1f16`.
+
+### GPU residency
+
+The interactive CLI warms [numeric compute](tools/gpu.md) and eligible native diff
+pipelines after its first frame. That step neither downloads nor loads model weights.
+Text inference, embeddings, speech and prediction workers keep their own runtime
+state. `gpu.idleMinutes` (default 15) controls how long idle workers stay resident.
+Active requests and live speech streams prevent eviction. The next call may pay model
+loading costs again. Disconnecting or shutting down can release resources earlier.
+
+### Text worker lifetime
+
 - **One text worker per model/backend, keep-alive not persistent**: each tiny text model/backend
   pair is served by one machine-wide worker owning
   `~/.oms/run/tiny/<model>-<backend>.sock` (Windows: a named pipe).
-  ONNX and MLX workers for the same model can coexist. The first oms process that needs
+  Native and MLX workers for the same model can coexist. The first oms process that needs
   the pair spawns it detached (log next to the socket, `<model>-<backend>.log`);
   other oms processes connect, so weights are not duplicated per oms instance.
-  The worker exits after 15 minutes without a request (`OMS_TINY_WORKER_IDLE_MS` overrides
+  The worker exits after the configured idle window (`OMS_TINY_WORKER_IDLE_MS` overrides
   the window for tests). With no connected clients, it finishes any in-flight work and
   allows five seconds for reconnection before exiting (MLX checks every five seconds).
   The next request starts a fresh worker. A per-worker OS lock serializes startup through
   the first successful ping: a Windows named mutex, a Linux abstract Unix socket, or
   `flock` on other Unix systems. The OS releases the lock if the starter dies.
-  `ping` returns a launch tag (`<oms version>|onnx|<device>|<dtype>` or
+  `ping` returns a launch tag (`<oms version>|native|<device>|<dtype>` with empty fields for unset overrides, or
   `mlx|<mlx-lm version>|<script crc>`), so an oms upgrade or a changed
-  `providers.tinyModelDevice`/`providers.tinyModelDtype` replaces a stale ONNX worker;
-  MLX replacement follows its runtime version/script tag. Concurrent ONNX clients with
+  `providers.tinyModelDevice`/`providers.tinyModelDtype` replaces a stale native worker;
+  MLX replacement follows its runtime version/script tag. Concurrent native clients with
   conflicting device/dtype settings can replace each other's worker, so agree on those settings.
   The protocol is message-level (`load`, `chat` with messages / prefill /
   stop / max tokens); prompt construction and title extraction live in the client so both worker
   kinds are interchangeable.
-- **Device policy**: local tiny models default to CPU-only inference and retry once on CPU if an
-  explicit accelerated provider cannot initialize.
-   - Pick a provider persistently with the `providers.tinyModelDevice` setting (`default` keeps CPU),
-     or per-run with the `PI_TINY_DEVICE` env var (which overrides the setting).
-   - Accepted values are `cpu`, `gpu`, `mlx`/`metal`, `webgpu`, `auto`, `cuda`, `dml`, `coreml`,
-     `wasm`, `webnn`, `webnn-gpu`, `webnn-cpu`, and `webnn-npu`.
-   - Direct `coreml` remains opt-in via `PI_TINY_DEVICE=coreml`; it is not part of the default because
-     cached decoder-LLM ONNX loads can fail during session initialization.
-   - WebGPU/Metal works for the single-process eval harness, but the production worker forces
-     Darwin `gpu`/`webgpu`/`auto` requests back to CPU because ONNX Runtime/Bun currently
-     hard-crashes on worker teardown after WebGPU inference.
-   - Use `providers.tinyModelDevice` or `PI_TINY_DEVICE` only when explicitly opting out of the CPU
-     default.
-- **MLX backend (Apple silicon)**: `PI_TINY_DEVICE=mlx` (or `metal`) swaps the worker itself, not
-  the ONNX provider: the per-model worker is `mlx-server.py` running from a pinned `mlx-lm` venv
+- **MLX (Apple silicon only)**: `PI_TINY_DEVICE=mlx` selects `mlx-server.py` running from a pinned `mlx-lm` venv
   that oms installs under `~/.oms/agent/cache/tiny-mlx-runtime/` on first use (via `uv`, else
   `python3 -m venv` with Python ≥ 3.10). It downloads the model's pre-quantized 4-bit MLX export
   (`mlxRepo` in the registry) into `~/.oms/agent/cache/tiny-models/mlx/` with per-byte progress,
-  loads it with `mlx_lm.load`, and speaks the exact protocol the ONNX worker speaks, so titles,
-  memory completions, and local typed judgments use the same backend. Inference runs in the
-  Python worker. `PI_TINY_DTYPE` is ignored by MLX. If the venv bootstrap fails (no Python,
-  install error, non-Apple host) oms logs a warning and uses the ONNX CPU worker for the rest of
-  the process. Measured on an M4 Max: cold venv install + LFM2.5-230M download + load 15.7s; a
-  second oms instance attaches to a running worker in well under a second; titles 15–60ms after
-  warmup; Qwen3-1.7B (blocked on onnxruntime-node) downloads 984MB and answers a memory
-  extraction in ~200ms.
-- **Quantization: q4 is the sweet spot** — smaller on disk, faster to load, and fast at inference.
-  q8/int8 loads slower _and_ infers slower on CPU. Every shipped model defaults to `q4`; override the
-  precision persistently with the `providers.tinyModelDtype` setting (`default` keeps `q4`, e.g. `fp16`
-  for higher fidelity), or per-run with `PI_TINY_DTYPE` (which overrides the setting). Accepts `auto`,
-  `fp32`, `fp16`, `q8`, `int8`, `uint8`, `q4`, `bnb4`, `q4f16`, `q2`, `q2f16`, `q1`, `q1f16`; an
-  unrecognized value fails loudly at worker startup.
-- **Load-time correction (important).** An earlier belief that "q4 >=1B models take minutes to load"
-  was a **measurement artifact** caused by running ~5 multi-GB HuggingFace downloads in parallel
-  (I/O saturation). Clean, isolated **warm** loads are all sub-3s:
+  loads it with `mlx_lm.load`, and serves the same message protocol. MLX ignores `PI_TINY_DTYPE`.
+  On an unsupported host or if MLX worker startup fails, OMS uses native CPU inference, which
+  requires the native checkpoint even if the MLX export is already cached.
+
+## Historical measurements
+
+The load times, title benchmark and memory experiments below used earlier exports and execution paths. They explain the model recommendations, **not** current cache sizes, native latency or device defaults.
+
+On an M4 Max, the optional MLX worker took 15.7 s for cold environment setup, LFM2.5-230M download and load. Warm titles took 15–60 ms. The 984 MB Qwen3-1.7B MLX export answered a memory extraction in about 200 ms.
+
+In the earlier q4 CPU runs, parallel multi-GB downloads saturated I/O and made loads appear to take minutes. Isolated warm loads were much shorter:
+
    - TinyLlama-1.1B q4: ~0.5s
-   - Llama-3.2-1B q4: ~2.8s (`graphOpt=all`) / ~0.5s (`disabled`)
+   - Llama-3.2-1B q4: ~2.8s with graph optimization / ~0.5s without
    - LFM2-1.2B q4: ~0.36s
    - Qwen2.5-1.5B q4: ~1.5s
    - Qwen3-1.7B q4: ~1.6s
    - gemma-3-1b q4: ~1.1s
-   - Conclusion: **1B–1.7B models are viable on CPU.**
-- **`session_options.graphOptimizationLevel`** trades load vs inference speed: `disabled` = fastest
-  load, slightly slower inference; `all` = default.
-- **First run** downloads weights from the HF Hub to a cache dir (q4 weights ~150MB–1.1GB depending
-  on model); subsequent **warm** loads are sub-second to ~3s. Inference is async and
-  background-friendly for memory tasks; titles are semi-interactive.
 
 ## Task 1: Session title generation (`modelRoles.tiny`)
 
@@ -126,7 +129,7 @@ The tiny-model CLI and source registry retain **title** and **memory** groupings
 - **Token biasing (`bad_words_ids`) is a confirmed no-op** here — the prefill already controls the
   opener.
 
-**Replacement benchmark** (30 recent first-session prompts, q4 CPU, no examples):
+**Historical title benchmark** (30 recent first-session prompts, previous q4 CPU exports, no examples; cache column refers to those exports):
 
 | Model              | Cache | Warm mean / p95 | 3–7 words | Observed tradeoff                               |
 | ------------------ | ----: | --------------: | --------: | ----------------------------------------------- |
@@ -144,8 +147,7 @@ Mnemopi runs two small-LLM tasks:
 1. **Extraction** — pull durable, structured items from a single message.
 2. **Consolidation** — summarize a list of memories into 1–3 faithful sentences.
 
-These need **bigger models than titles: 1B–1.7B**. We tested LFM2-1.2B, Qwen2.5-1.5B, Qwen3-1.7B,
-and gemma-3-1b (q4, CPU) via four parallel agents each running 27–31 experiments.
+The historical comparison focused on models larger than the title candidates: LFM2-1.2B, Qwen2.5-1.5B, Qwen3-1.7B and Gemma-3-1B (q4, CPU), with four parallel agents each running 27–31 experiments.
 
 ### Extraction findings
 
@@ -184,18 +186,13 @@ recognized text fields; it no longer coerces arbitrary objects to strings.
 
 ### Recommendation and current availability
 
-The experiments favored **Qwen3-1.7B** for extraction precision. Its shipped ONNX export is
-disabled because `onnxruntime-node` does not support its RotaryEmbedding cache updates;
-the ONNX worker rejects it before loading the runtime. It is available through the MLX
-backend on Apple silicon (`providers.tinyModelDevice: mlx` or `PI_TINY_DEVICE=mlx`).
-`oms tiny-models download all` skips ONNX-disabled models unless MLX is active.
+The experiments favored **`local/qwen3-1.7b`** for extraction precision. It runs on native CPU or Vulkan as well as optional MLX. OMS disables thinking in the chat template. `local/lfm2-1.2b` is an all-rounder, `local/gemma-3-1b` favors consolidation, and `local/qwen2.5-1.5b` favors fine-grained extraction. `local/llama3.2:3b` is a larger alternative outside that comparison.
 
-Of the runnable options, `lfm2-1.2b` loads fastest and is a solid all-rounder; nothing selects it automatically.
-`gemma-3-1b` favors consolidation quality, while `qwen2.5-1.5b` favors fine-grained extraction.
+An unset `modelRoles.memory` follows the effective `tiny` role and then the built-in smol priority list. Choosing a local `tiny` model can therefore make memory local too. Set `modelRoles.memory` explicitly to use a different model for memory.
 
-**Configured local options**: `llama3.2:3b`, `qwen3-1.7b` (ONNX-disabled as described above),
-`gemma-3-1b`, `qwen2.5-1.5b`, `lfm2-1.2b`.
-When `modelRoles.memory` is unset, it resolves through the effective `tiny` role and then the built-in smol priority list; no local weights are downloaded automatically.
+### Memory embeddings
+
+`modelRoles.memory` selects the language model, not the embedding encoder. Local embeddings default to `BAAI/bge-small-en-v1.5`. `MNEMOPI_EMBEDDING_BACKEND=auto` tries Slang GPU kernels and falls back to native CPU; use `slang`, `dx12` (Windows), or `cpu` to require a backend. GPU and CPU read the same cached model data under `~/.oms/cache/fastembed/` by default. The `.onnx` file stores weights; OMS reads them directly.
 
 ### Mnemopi parser behavior
 
@@ -211,33 +208,31 @@ The `speech` role accepts TTS catalog models and the `dictation` role accepts ST
 
 ### Text to speech
 
-| Selector       | Repository                            | Precision | Download | Notes                                   |
-| -------------- | ------------------------------------- | --------- | -------- | --------------------------------------- |
-| `local/kokoro` | `onnx-community/Kokoro-82M-v1.0-ONNX` | q8        | ~100 MB  | 24 kHz Kokoro-82M, fully local ONNX TTS |
+`local/kokoro` synthesizes 24 kHz mono audio. The worker downloads about **333 MB** from `mlx-community/Kokoro-82M-bf16`: `config.json`, the 327 MB **F32** `kokoro-v1_0.safetensors` checkpoint and 12 `voices/<id>.safetensors` files. Despite the repository name, this does not require MLX. The default projection precision is `q8`. First use also installs `phonemizer@1.2.1` for text processing under `~/.oms/agent/cache/tts-runtime/phonemizer-1.2.1/`. Kokoro follows the native device setting, treating `mlx` as `auto`.
 
 Kokoro voice selection remains independent of the model role. Set `tts.localVoice` for the `tts` tool and `speech.voice` for assistant-output vocalization. Available local voice ids are `af_heart` (default), `af_bella`, `af_nicole`, `af_aoede`, `af_kore`, `af_sarah`, `am_michael`, `am_fenrir`, `am_puck`, `bf_emma`, `bm_george`, and `bm_fable`. Changing voices does not download another model. Speaking rate is likewise split: `tts.localSpeed` for the `tts` tool and `oms say`, `speech.speed` for vocalization (both default `1`, clamped to `0.5`–`2.5`).
 
 ### Speech to text
 
-Use these canonical catalog model ids:
+Use the following catalog selectors. Sizes are approximate decimal downloads, including configuration and tokenizer or token files.
 
-| Selector                           | Repository                                                                        | Runtime / precision | Download | Notes                                      |
-| ---------------------------------- | --------------------------------------------------------------------------------- | ------------------- | -------- | ------------------------------------------ |
-| `local/whisper-base`               | `onnx-community/whisper-base`                                                     | transformers.js q8  | ~60 MB   | Smallest multilingual Whisper option       |
-| `local/whisper-small`              | `onnx-community/whisper-small`                                                    | transformers.js q8  | ~190 MB  | Balanced multilingual Whisper option       |
-| `local/whisper-large-v3-turbo`     | `onnx-community/whisper-large-v3-turbo`                                           | transformers.js q4  | ~600 MB  | Whisper large-v3-turbo, 99 languages       |
-| `local/parakeet-tdt-0.6b-v3`       | `csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8`                           | sherpa-onnx int8    | ~680 MB  | Default; fast multilingual Parakeet TDT v3 |
-| `local/nemotron-streaming-en-0.6b` | `csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-160ms-int8-2026-04-25` | sherpa-onnx int8    | ~630 MB  | Native streaming; English only             |
+| Selector | Repository | Stored weights | Default projections | Download |
+| --- | --- | --- | --- | ---: |
+| `local/whisper-base` | `openai/whisper-base` | F32 safetensors | q8 | 293 MB |
+| `local/whisper-small` | `openai/whisper-small` | F32 safetensors | q8 | 970 MB |
+| `local/whisper-large-v3-turbo` | `openai/whisper-large-v3-turbo` | F16 safetensors | q4 | 1.62 GB |
+| `local/parakeet-tdt-0.6b-v3` | `csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8` | int8 ONNX files | fixed | 672 MB |
+| `local/nemotron-streaming-en-0.6b` | `csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-160ms-int8-2026-04-25` | int8 ONNX files | fixed | 662 MB |
 
-Kokoro and the transformers.js Whisper models read `providers.tinyModelDevice` / `PI_TINY_DEVICE` and `providers.tinyModelDtype` / `PI_TINY_DTYPE`; the default precision comes from each speech model's spec, not the text models' q4 default. Kokoro maps the device preference to its narrower CPU/WASM/WebGPU set. MLX is a text-model backend, so selecting it leaves Kokoro and Whisper on CPU. Keep `stt.language`, `stt.submitTrigger`, `tts.localVoice`, and the other speech/live settings for behavior; only model selection moved into roles.
+Whisper requires `model.safetensors`, `config.json`, `generation_config.json`, `tokenizer.json` and `tokenizer_config.json`. Parakeet and Nemotron instead reuse `encoder.int8.onnx`, `decoder.int8.onnx`, `joiner.int8.onnx` and `tokens.txt`. The ONNX files supply weights to OMS kernels on both devices; no external recognizer runs, and `PI_TINY_DTYPE` does not change these models.
 
-Parakeet and Nemotron use the same shipped int8 model files on either device. Set `PI_STT_DEVICE` to choose the recognizer:
+`PI_STT_DEVICE` controls **all** local recognizers, not synthesis:
 
-- `auto` (default) respects an explicit `PI_TINY_DEVICE=cpu` or `providers.tinyModelDevice: cpu`, not the implicit tiny-model CPU default. Otherwise, on Windows and Linux it tries Vulkan if it finds the Slang SDK at runtime (set `SLANG_DIR` or put `slangc` on `PATH`). It uses sherpa-onnx on CPU on other platforms, when the SDK is absent, or if Vulkan initialization fails.
-- `cpu` forces sherpa-onnx on CPU.
-- `vulkan` overrides the tiny-model CPU preference and reports a load error if the Slang compiler is missing or Vulkan initialization fails.
+- Unset: inherit an explicit `cpu` or `vulkan` tiny device; otherwise use automatic selection.
+- `auto`: honor a tiny `cpu` preference, otherwise try Vulkan on Windows and Linux and fall back to CPU. Other platforms use CPU. Unlike leaving the variable unset, this does not inherit a requirement for Vulkan.
+- `cpu` or `vulkan`: override the tiny device and require that backend. Missing Slang or failed Vulkan initialization is an error in `vulkan` mode.
 
-Vulkan runs all neural stages (subsampling, FastConformer encoder, LSTM decoder, and joiner) on the GPU with quantized weights and f32 activations. The CPU handles audio signal processing and greedy decoding decisions. The Vulkan recognizer processes Parakeet audio in windows of up to 30 seconds. CPU and GPU transcripts can differ by individual tokens.
+The transducer Vulkan path runs subsampling, the FastConformer encoder, LSTM decoder and joiner on the GPU with quantized weights and f32 activations. CPU code handles audio processing and greedy decoding decisions. CPU mode runs the neural stages on CPU too. Parakeet processes windows of up to 30 seconds. CPU and GPU transcripts can differ by individual tokens.
 
 Choose Nemotron for live English dictation. It processes new audio in 160 ms chunks and updates the draft while recording, without repeatedly decoding the whole phrase. The chunk size is not a guarantee of word-display latency. The first recording waits for the recognizer to load; later recordings reuse it. Audio stays on your machine. The multilingual default remains Parakeet.
 

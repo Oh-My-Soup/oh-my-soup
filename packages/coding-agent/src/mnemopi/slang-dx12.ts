@@ -8,8 +8,14 @@ import {
 	type Device,
 	openDevice,
 } from "./dx12-api";
-import { compileSlang } from "./slang-compiler";
-import { groupsY, type Kernel, kernels, type SlangPlan, type SlangRunner } from "./slang-plan";
+import { compileSlang } from "@oh-my-soup/pi-mnemopi/core/slang-compiler";
+import {
+	groupsY,
+	type Kernel,
+	kernels,
+	type SlangPlan,
+	type SlangRunner,
+} from "@oh-my-soup/pi-mnemopi/core/slang-plan";
 
 const CONSTANTS = 9;
 const STRIDE = CONSTANTS + 3; // DWORDs: b0, then D3D12_DISPATCH_ARGUMENTS

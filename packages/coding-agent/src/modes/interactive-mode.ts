@@ -14,7 +14,7 @@ import {
 import type { CompactionOutcome } from "@oh-my-soup/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Model, Usage, UsageReport } from "@oh-my-soup/pi-ai";
 import { modelsAreEqual } from "@oh-my-soup/pi-catalog/models";
-import { execReplace } from "@oh-my-soup/pi-natives";
+import { execReplace, prewarmDiffGpu } from "@oh-my-soup/pi-natives";
 import type {
 	AutocompleteProvider,
 	Component,
@@ -234,6 +234,7 @@ import { loadSlashCommands } from "../extensibility/slash-commands";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../goals/settings";
 import type { GoalModeState } from "../goals/state";
 import { goalContinuationActivity, goalFromModeData } from "../goals/state";
+import { gpuClient } from "../gpu/client";
 import { rebindMemoryBackendForCwd } from "../hindsight/backend";
 import { copyLocalArtifacts, resolveLocalRoot } from "../internal-urls";
 import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../internal-urls/cfg-protocol";
@@ -317,7 +318,7 @@ import type { LspStartupServerInfo } from "../tools";
 import { isMCPToolName } from "../tools/builtin-names";
 import { resolveToCwd } from "../tools/path-utils";
 import { setAutoQaConsentHandler } from "../tools/report-tool-issue";
-import { cfgTasksTodoClearDelay } from "../tools/settings";
+import { cfgGpuEnabled, cfgTasksTodoClearDelay } from "../tools/settings";
 import {
 	createTodoHudStateData,
 	getTodoHudVisibility,
@@ -2892,6 +2893,22 @@ export class InteractiveMode implements InteractiveModeContext {
 			);
 		}
 
+		// Warm independent device owners, not their model consumers.
+		// A stale native addon or unavailable driver must not prevent startup.
+		const setComputeEnabled = (enabled: boolean) => {
+			if (!enabled) {
+				void gpuClient.terminate().catch(error => logger.debug("GPU worker shutdown failed", { error }));
+				return;
+			}
+			void gpuClient.warm().catch(error => logger.debug("GPU warmup failed", { error }));
+			try {
+				prewarmDiffGpu();
+			} catch (error) {
+				logger.debug("Diff GPU warmup unavailable", { error });
+			}
+		};
+		this.#eventBusUnsubscribers.push(cfgGpuEnabled.listen(this.settings, setComputeEnabled));
+
 		// Prewarm the local tiny-title worker off the submit hot path: spawn it
 		// now, idle and unref'd, so the first submit reuses a live subprocess
 		// instead of paying spawn latency ahead of the first frame (issue #6462).
@@ -2900,6 +2917,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		// callback requestRender(true) queued above (immediates are FIFO) — the
 		// spawn syscall never lands in the same loop turn ahead of the first paint.
 		setImmediate(() => {
+			if (this.session.isDisposed || this.#dialogLifetime.signal.aborted) return;
+			setComputeEnabled(cfgGpuEnabled.get(this.settings));
 			// Resumed sessions paint their restored transcript (code blocks, diffs)
 			// right after init; warm the native syntax set (~60ms, ~24 MiB) off-thread
 			// so that paint does not build it on the JS thread. Fresh sessions skip it

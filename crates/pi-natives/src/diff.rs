@@ -129,6 +129,19 @@ pub struct DiffStreamResult {
 // Line diff
 // ═══════════════════════════════════════════════════════════════════════════
 
+/// Schedule Vulkan diff warmup in the background, even in forced Vulkan mode.
+/// Disabled on CPU-only hosts. The default idle window is 15 minutes.
+#[napi]
+pub fn prewarm_diff_gpu() {
+	pi_diff::prewarm_gpu();
+}
+
+/// Adjust the live idle window without warming or interrupting the diff device.
+#[napi]
+pub fn set_diff_gpu_idle_ms(ms: u32) {
+	pi_diff::set_gpu_idle_ms(ms);
+}
+
 /// Line diff with jsdiff `diffLines(oldText, newText)` semantics (default
 /// options). Change values keep line terminators, and common runs are joined
 /// from the new text.

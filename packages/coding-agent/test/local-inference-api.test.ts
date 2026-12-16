@@ -331,7 +331,7 @@ describe("tiny model chat client", () => {
 			current.emit({
 				type: "progress",
 				id: request.id,
-				event: { modelKey: "lfm2.5-230m", status: "initiate", name: "onnxruntime-node@1.0.0" },
+				event: { modelKey: "lfm2.5-230m", status: "initiate", name: "mlx-lm" },
 			});
 			loading.resolve();
 		});
@@ -361,7 +361,7 @@ describe("tiny model chat client", () => {
 			if (activity.state !== "running") failed.resolve(activity);
 		});
 		const client = new TinyTitleClient(async () => {
-			throw new Error("tiny onnx worker for lfm2.5-230m exited with code 3");
+			throw new Error("tiny native worker for lfm2.5-230m exited with code 3");
 		});
 
 		try {
@@ -369,7 +369,7 @@ describe("tiny model chat client", () => {
 
 			expect(await failed.promise).toMatchObject({
 				state: "failed",
-				error: "tiny onnx worker for lfm2.5-230m exited with code 3",
+				error: "tiny native worker for lfm2.5-230m exited with code 3",
 			});
 		} finally {
 			stop();

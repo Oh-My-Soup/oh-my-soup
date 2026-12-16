@@ -140,10 +140,8 @@ export async function buildExportViewer(options: ExportViewerBuildOptions = {}):
 }
 
 /**
- * Whether the command line asks to verify rather than update the manifest. CI=true
- * implies a check so installs in CI verify the committed manifest; `--write`
- * overrides that, since shells that export CI=true (oms's bash tool among them)
- * could otherwise never regenerate it. An explicit `--check` always wins.
+ * Whether the command line asks to verify rather than update the manifest.
+ * `--write` overrides CI=true for explicit regeneration; `--check` always wins.
  */
 export function isExportViewerCheck(argv: readonly string[], env: Record<string, string | undefined>): boolean {
 	if (argv.includes("--check")) return true;
@@ -151,6 +149,13 @@ export function isExportViewerCheck(argv: readonly string[], env: Record<string,
 }
 
 if (import.meta.main) {
+	// Bun's minifier changes between releases. Never write a host-specific
+	// manifest that the pinned CI generator cannot reproduce.
+	if (Bun.version !== "1.4.4") {
+		throw new Error(
+			"Export viewer generation requires Bun 1.4.4. Run bunx bun@1.4.4 packages/tool-views/scripts/build-export-viewer.ts from the repo root with the same flags.",
+		);
+	}
 	const metadata = await buildExportViewer({ check: isExportViewerCheck(process.argv, process.env) });
 	console.log(`Generated ${metadata.file} (${(metadata.size / 1024).toFixed(1)} KiB)`);
 }

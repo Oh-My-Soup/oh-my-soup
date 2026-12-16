@@ -1,10 +1,10 @@
-//! One synchronous submission interns every file in a batch. The queue,
-//! pipelines and buffers persist; automatic callers never wait for the queue.
+//! One synchronous submission interns every file in a batch.
+//! Automatic callers never wait for initialization or a busy queue.
 
-use std::{cell::OnceCell, slice, sync::Mutex, thread};
+use std::slice;
 
 use anyhow::Result;
-use pi_vulkan::{Compute, spirv};
+use pi_vulkan::{Compute, Resident, spirv};
 
 use crate::{BatchMode, Device, LinePair, MAX_BYTES, MAX_PAIRS, MAX_TOKENS, Matched, TextToken};
 
@@ -26,12 +26,15 @@ const _: () = {
 	assert!(MAX_BYTES <= u32::MAX as usize);
 };
 
-struct Cache {
-	scheduled: bool,
-	device:    OnceCell<Option<Compute>>,
+static DEVICE: Resident<Compute> = Resident::new(create);
+
+pub(super) fn set_idle_timeout(ms: u32) {
+	DEVICE.set_idle_ms(ms);
 }
 
-static DEVICE: Mutex<Cache> = Mutex::new(Cache { scheduled: false, device: OnceCell::new() });
+pub(super) fn prewarm() {
+	DEVICE.prewarm();
+}
 
 fn create() -> Option<Compute> {
 	// SAFETY: CODE is the embedded SPIR-V 1.3 module compiled from diff.slang,
@@ -61,41 +64,17 @@ pub(super) fn try_match<T: TextToken + ?Sized>(
 		return None;
 	}
 
-	let mut cache = match device {
-		Device::Cpu => return None,
-		Device::Vulkan => {
-			let cache = DEVICE.lock().ok()?;
-			// A forced request may beat the background thread to the lock.
-			cache.device.get_or_init(create);
-			cache
-		},
-		Device::Auto => {
-			let mut cache = DEVICE.try_lock().ok()?;
-			if cache.device.get().is_none() {
-				if !cache.scheduled {
-					cache.scheduled = true;
-					// Spawn failure leaves Auto on CPU without retrying every batch.
-					let _ = thread::Builder::new().spawn(|| {
-						if let Ok(cache) = DEVICE.lock() {
-							cache.device.get_or_init(create);
-						}
-					});
-				}
-				return None;
-			}
-			cache
-		},
-	};
-	let cached = cache.device.get_mut()?;
-	let gpu = cached.as_mut()?;
-	let words = pack(gpu.io_mut(), pairs, tokens)?;
-	if submit(gpu, words, tokens, pairs.len(), mode).is_err() {
-		// Never reuse a failed recording or a potentially in-flight mapping.
-		*cached = None;
+	if device == Device::Cpu {
 		return None;
 	}
-	// A probe budget miss is input-specific, not a device failure.
-	decode(gpu.io(), pairs, tokens, mode)
+	DEVICE.with(device == Device::Vulkan, |gpu| {
+		let Some(words) = pack(gpu.io_mut(), pairs, tokens) else {
+			return Ok(None);
+		};
+		submit(gpu, words, tokens, pairs.len(), mode)?;
+		// A probe budget miss is input-specific, not a device failure.
+		Ok(decode(gpu.io(), pairs, tokens, mode))
+	})?
 }
 
 fn pack<T: TextToken + ?Sized>(

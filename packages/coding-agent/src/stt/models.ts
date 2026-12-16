@@ -1,29 +1,15 @@
 import type { TinyModelDtype } from "../tiny/dtype";
 
-/**
- * On-device speech-to-text model registry. Each tier maps a stable settings key
- * onto a locally-runnable ASR model and the engine that loads it:
- *
- * - `transformers` — a transformers.js / ONNX Whisper repo, loaded by the
- *   `@huggingface/transformers` `automatic-speech-recognition` pipeline.
- * - `sherpa` — a sherpa-onnx (Next-gen Kaldi) offline or native streaming model,
- *   loaded by the native `sherpa-onnx-node` addon. Used for NVIDIA Parakeet
- *   and Nemotron.
- *
- * The worker resolves the spec by key and loads the model lazily (kept warm
- * afterwards). Both engines run inside the hard-killed subprocess worker.
- */
-
-/** ASR runtime that loads a given tier's model. */
-export type SttEngine = "transformers" | "sherpa";
+/** On-device model families, each with CPU and Vulkan execution. */
+export type SttEngine = "whisper" | "transducer";
 
 interface SttModelBase {
 	/** Canonical catalog model id sent over the worker protocol. */
 	key: string;
 	engine: SttEngine;
-	/** Hugging Face repo id (transformers.js ONNX repo, or sherpa-onnx model repo). */
+	/** Hugging Face repository containing the model weights and tokenizer. */
 	repo: string;
-	/** English-only checkpoint: rejects a configured source `language`. */
+	/** English-only checkpoints do not accept a source language. */
 	englishOnly: boolean;
 	label: string;
 	description: string;
@@ -31,68 +17,59 @@ interface SttModelBase {
 	sizeHint: string;
 }
 
-/** A Whisper-family tier loaded via the transformers.js ASR pipeline. */
-export interface TransformersSttModelSpec extends SttModelBase {
-	engine: "transformers";
-	/** ONNX precision used unless overridden by `PI_TINY_DTYPE` / `providers.tinyModelDtype`. */
+export interface WhisperSttModelSpec extends SttModelBase {
+	engine: "whisper";
+	/** Inference precision unless overridden by `PI_TINY_DTYPE` / `providers.tinyModelDtype`. */
 	dtype: TinyModelDtype;
 }
 
-/** A sherpa-onnx tier loaded natively, with offline or online recognition. */
-export interface SherpaSttModelSpec extends SttModelBase {
-	engine: "sherpa";
+export interface TransducerSttModelSpec extends SttModelBase {
+	engine: "transducer";
 	/** Recognizer API: offline utterance decoding or native online streaming. */
 	mode: "offline" | "online";
-	/** sherpa-onnx model family (e.g. `nemo_transducer`); empty for automatic detection. */
-	modelType: string;
 	/** Model files (relative to the repo root) fetched into the local cache. */
 	files: { encoder: string; decoder: string; joiner: string; tokens: string };
 }
 
-export type SttModelSpec = TransformersSttModelSpec | SherpaSttModelSpec;
+export type SttModelSpec = WhisperSttModelSpec | TransducerSttModelSpec;
 
-/**
- * Speech models. Defaults to the multilingual {@link DEFAULT_STT_MODEL_KEY}.
- * Whisper uses transformers.js; Parakeet and native streaming Nemotron use
- * sherpa-onnx.
- */
+/** Stable settings keys for the models loaded lazily by the speech worker. */
 export const STT_MODELS = [
 	{
 		key: "whisper-base",
-		engine: "transformers",
-		repo: "onnx-community/whisper-base",
+		engine: "whisper",
+		repo: "openai/whisper-base",
 		dtype: "q8",
 		englishOnly: false,
 		label: "Fast (Whisper base)",
 		description: "Whisper base, multilingual. Smallest + fastest; lowest accuracy. Best for low-resource machines.",
-		sizeHint: "~60 MB",
+		sizeHint: "~290 MB",
 	},
 	{
 		key: "whisper-small",
-		engine: "transformers",
-		repo: "onnx-community/whisper-small",
+		engine: "whisper",
+		repo: "openai/whisper-small",
 		dtype: "q8",
 		englishOnly: false,
 		label: "Balanced (Whisper small)",
 		description: "Whisper small, multilingual. More accurate than Fast, still light on CPU/RAM.",
-		sizeHint: "~190 MB",
+		sizeHint: "~970 MB",
 	},
 	{
 		key: "whisper-large-v3-turbo",
-		engine: "transformers",
-		repo: "onnx-community/whisper-large-v3-turbo",
+		engine: "whisper",
+		repo: "openai/whisper-large-v3-turbo",
 		dtype: "q4",
 		englishOnly: false,
 		label: "Turbo (Whisper large-v3)",
 		description: "Whisper large-v3-turbo, 99 languages. Widest language coverage; large download, slower.",
-		sizeHint: "~600 MB",
+		sizeHint: "~1.6 GB",
 	},
 	{
 		key: "parakeet-tdt-0.6b-v3",
-		engine: "sherpa",
+		engine: "transducer",
 		mode: "offline",
 		repo: "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
-		modelType: "nemo_transducer",
 		files: {
 			encoder: "encoder.int8.onnx",
 			decoder: "decoder.int8.onnx",
@@ -101,16 +78,14 @@ export const STT_MODELS = [
 		},
 		englishOnly: false,
 		label: "Parakeet TDT v3 (SoTA)",
-		description:
-			"NVIDIA Parakeet TDT 0.6B v3, 25 languages. Open ASR Leaderboard leader — best accuracy and far fastest decoding. Default.",
+		description: "NVIDIA Parakeet TDT 0.6B v3, 25 languages. Offline utterance recognition. Default.",
 		sizeHint: "~680 MB",
 	},
 	{
 		key: "nemotron-streaming-en-0.6b",
-		engine: "sherpa",
+		engine: "transducer",
 		mode: "online",
 		repo: "csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-160ms-int8-2026-04-25",
-		modelType: "",
 		files: {
 			encoder: "encoder.int8.onnx",
 			decoder: "decoder.int8.onnx",
@@ -125,10 +100,6 @@ export const STT_MODELS = [
 	},
 ] as const satisfies readonly SttModelSpec[];
 
-/**
- * SoTA default — NVIDIA Parakeet TDT 0.6B v3 (sherpa-onnx). Tops the Open ASR
- * Leaderboard on accuracy while decoding ~20× faster than Whisper large-v3.
- */
 export const DEFAULT_STT_MODEL_KEY = "parakeet-tdt-0.6b-v3";
 
 export type SttModelKey = (typeof STT_MODELS)[number]["key"];

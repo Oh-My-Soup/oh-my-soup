@@ -180,7 +180,7 @@ export class STTController {
 			// otherwise the first words queue behind a cold model load. Buffered
 			// models can still warm in the background while recording.
 			const spec = resolveSttModelSpec(modelKey);
-			const online = spec.engine === "sherpa" && spec.mode === "online";
+			const online = spec.engine === "transducer" && spec.mode === "online";
 			if (!online && (await isSttModelCached(modelKey))) {
 				this.#warmModel(modelKey);
 			} else {

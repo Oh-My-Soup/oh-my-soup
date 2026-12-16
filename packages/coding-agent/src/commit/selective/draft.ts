@@ -34,7 +34,7 @@ import {
 	toLines,
 	UNRECORDED,
 } from "./attribution";
-import type { CallRecord, ChangeJournal, ChangeRecord } from "./journal";
+import { type CallRecord, type ChangeJournal, type ChangeRecord, readInspectionFile } from "./journal";
 import { formatTextPatch } from "./patch";
 
 /** Files above this size are selected whole, without line attribution. */
@@ -62,6 +62,8 @@ export interface DraftSource {
 	/** Whether an agent is still running (its edits may not be finished). */
 	isRunning?: (agent: string) => boolean;
 	signal?: AbortSignal;
+	/** Restrict read-only reports to approved paths at the workspace root; never follow links. */
+	inspectOnly?: (relativePath: string) => boolean;
 }
 
 /** A file's text and git mode (`100644`, `100755`) on one side of a change. */
@@ -91,25 +93,32 @@ export interface SelectionTarget {
 	grep?: string;
 }
 
-interface FileChange {
-	path: string;
-	head: string | null;
-	work: string | null;
+/** HEAD and worktree evidence, independent of the draft's mutable selection. */
+export interface DraftChange {
+	readonly path: string;
+	readonly head: string | null;
+	readonly work: string | null;
 	/** Git mode at HEAD; `null` when HEAD lacks the path. */
-	headMode: string | null;
+	readonly headMode: string | null;
 	/** Git mode in the worktree; `null` when the file is deleted. */
-	mode: string | null;
+	readonly mode: string | null;
 	/** Set exactly when `attribution` is absent: the file selects whole. */
-	whole?: WholeReason;
+	readonly whole?: WholeReason;
 	/** Line attribution of the content change. */
-	attribution?: Attribution;
+	readonly attribution?: Attribution;
+	readonly classification?: Classification;
+	/** Agents with recorded edits of this path. */
+	readonly editors: readonly string[];
+	/** Journal writes in chronological order, including edits whose blobs were unavailable. */
+	readonly records: readonly ChangeRecord[];
+	/** Call window covering the last modification of a file no usable record explains. */
+	readonly hint?: CallRecord;
+}
+
+interface FileChange extends DraftChange {
 	classification?: Classification;
 	selected: Set<number>;
 	wholeSelected: boolean;
-	/** Agents with recorded edits of this path. */
-	editors: string[];
-	/** Call window covering the last modification of a file no usable record explains. */
-	hint?: CallRecord;
 }
 
 /**
@@ -223,12 +232,13 @@ async function loadEdits(
 	journal: ChangeJournal,
 	records: readonly ChangeRecord[],
 	windowAgent: (ms: number | undefined) => string | undefined,
+	inspectOnly: boolean,
 ): Promise<RecordedEdit[] | undefined> {
 	const edits: RecordedEdit[] = [];
 	for (const record of records) {
 		if (record.before === undefined || record.after === undefined) return undefined;
-		const before = record.before === null ? null : await journal.blob(record.before);
-		const after = record.after === null ? null : await journal.blob(record.after);
+		const before = record.before === null ? null : await journal.blob(record.before, inspectOnly);
+		const after = record.after === null ? null : await journal.blob(record.after, inspectOnly);
 		if (before === undefined || after === undefined) return undefined;
 		edits.push({
 			actor: record.agent,
@@ -249,10 +259,16 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 	const repo = vcs.git(source.cwd);
 	if (!repo) throw new Error(`Not inside a git repository: ${source.cwd}`);
 	const root = repo.info().repoRoot;
+	const approve = source.inspectOnly;
+	const inspectOnly = approve !== undefined;
+	const realRoot = inspectOnly ? await fs.realpath(root) : await fs.realpath(root).catch(() => root);
+	if (inspectOnly && path.relative(realRoot, await fs.realpath(source.cwd)) !== "") {
+		throw new Error("Change inspection requires the repository root as cwd.");
+	}
 	const [headSha, branch] = await Promise.all([repo.headSha(source.signal), repo.currentBranch(source.signal)]);
 	const head = headSha ?? null;
 
-	const records = source.journal ? await source.journal.read() : [];
+	const records = source.journal ? await source.journal.read(inspectOnly) : [];
 	const parents = new Map<string, string | undefined>();
 	for (const record of records) {
 		if (!parents.has(record.agent) || record.parent !== undefined) parents.set(record.agent, record.parent);
@@ -267,7 +283,6 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 		return covering[covering.length - 1];
 	};
 
-	const realRoot = await fs.realpath(root).catch(() => root);
 	// Journaled paths keep the spelling the agent used, which may run through a symlinked
 	// directory (`~/.agent` → `~/.dotfiles/agent`). Resolve the directory, not the file: the
 	// file may be a symlink itself or already deleted.
@@ -275,7 +290,14 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 	const byPath = new Map<string, ChangeRecord[]>();
 	for (const record of records) {
 		if (record.type !== "change") continue;
+		if (inspectOnly && (typeof record.path !== "string" || !path.isAbsolute(record.path))) continue;
 		let rel = path.relative(root, record.path);
+		if (inspectOnly && (rel.startsWith("..") || path.isAbsolute(rel))) {
+			// Accept the cwd alias or canonical root, but never resolve an arbitrary journal path.
+			rel = path.relative(source.cwd, record.path);
+			if (rel.startsWith("..") || path.isAbsolute(rel)) rel = path.relative(realRoot, record.path);
+			if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
+		}
 		if (rel.startsWith("..") || path.isAbsolute(rel)) {
 			const dir = path.dirname(record.path);
 			let realDir = realDirs.get(dir);
@@ -296,7 +318,15 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 		repo.statusPorcelain({ untracked: "all", nulTerminated: true }, source.signal),
 		repo.changedFiles({ cached: true }, source.signal),
 	]);
-	const dirty = parseDirtyPathsWithStatus(statusText);
+	const skipped: string[] = [];
+	let dirty = parseDirtyPathsWithStatus(statusText);
+	if (approve) {
+		dirty = dirty.filter(entry => {
+			if (approve(entry.path)) return true;
+			skipped.push(entry.path);
+			return false;
+		});
+	}
 	const tracked = dirty.filter(entry => !entry.untracked).map(entry => entry.path);
 	const headModes = new Map(
 		head && tracked.length > 0
@@ -304,16 +334,16 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 			: [],
 	);
 	const files: FileChange[] = [];
-	const skipped: string[] = [];
 	const load = async (entry: { path: string }) => {
 		const result = await loadFile(
 			repo,
-			root,
+			inspectOnly ? realRoot : root,
 			{ sha: head, mode: headModes.get(entry.path) ?? null },
 			entry.path,
 			byPath.get(entry.path) ?? [],
 			source.journal,
 			windowCall,
+			inspectOnly,
 		);
 		if (result === "skip") skipped.push(entry.path);
 		else if (result) files.push(result);
@@ -345,7 +375,7 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 		scope,
 		agents,
 		files,
-		staged,
+		staged: approve ? staged.filter(approve) : staged,
 		skipped,
 	});
 }
@@ -362,19 +392,30 @@ async function loadFile(
 	records: readonly ChangeRecord[],
 	journal: ChangeJournal | null,
 	windowCall: (ms: number | undefined) => CallRecord | undefined,
+	inspectOnly: boolean,
 ): Promise<FileChange | "skip" | undefined> {
-	const absolute = path.join(root, file);
 	let workBytes: Uint8Array | null = null;
 	let mtimeMs: number | undefined;
 	let mode: string | null = null;
+	let oversized = false;
 	try {
-		const stat = await fs.lstat(absolute);
-		mtimeMs = stat.mtimeMs;
-		if (stat.isSymbolicLink()) mode = SYMLINK_MODE;
-		else if (!stat.isFile()) return "skip";
-		else {
-			mode = stat.mode & 0o111 ? "100755" : "100644";
-			workBytes = await fs.readFile(absolute);
+		if (inspectOnly) {
+			const inspected = await readInspectionFile(root, file, MAX_TEXT_BYTES);
+			if (!inspected) return "skip";
+			mtimeMs = Number(inspected.stat.mtimeMs);
+			mode = inspected.stat.mode & 0o111n ? "100755" : "100644";
+			oversized = !inspected.bytes;
+			workBytes = inspected.bytes ?? null;
+		} else {
+			const absolute = path.join(root, file);
+			const stat = await fs.lstat(absolute);
+			mtimeMs = stat.mtimeMs;
+			if (stat.isSymbolicLink()) mode = SYMLINK_MODE;
+			else if (!stat.isFile()) return "skip";
+			else {
+				mode = stat.mode & 0o111 ? "100755" : "100644";
+				workBytes = await fs.readFile(absolute);
+			}
 		}
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
@@ -386,6 +427,7 @@ async function loadFile(
 		mode,
 		selected: new Set<number>(),
 		wholeSelected: false,
+		records,
 		editors: [...new Set(records.map(record => record.agent))],
 	};
 	const whole = (reason: WholeReason): FileChange => ({
@@ -397,6 +439,7 @@ async function loadFile(
 	});
 	// Symlinks commit as their link target, whole; this also covers a file replaced by a link and back.
 	if (head.mode === SYMLINK_MODE || mode === SYMLINK_MODE) return whole("symlink");
+	if (oversized) return whole("content");
 	const headBytes = head.sha && head.mode ? (await repo.showBlob(`${head.sha}:${file}`)).data : null;
 	const headText = headBytes === null ? null : decodeText(headBytes);
 	const workText = workBytes === null ? null : decodeText(workBytes);
@@ -405,7 +448,8 @@ async function loadFile(
 	const headLines = toLines(headText);
 	const workLines = toLines(workText);
 	const windowAgent = (ms: number | undefined) => windowCall(ms)?.agent;
-	const edits = journal && records.length > 0 ? await loadEdits(journal, records, windowAgent) : undefined;
+	const edits =
+		journal && records.length > 0 ? await loadEdits(journal, records, windowAgent, inspectOnly) : undefined;
 	const steps = historySteps(headLines, edits ?? [], workLines, windowAgent(mtimeMs));
 	return {
 		...base,
@@ -438,7 +482,7 @@ interface Counts {
  * Line counts of `file`'s ops (all of them, or `ops`). A created or deleted file's final newline
  * is an op of its own (an empty last line, see `toLines`) and is not counted as a line.
  */
-function countOps(file: FileChange, ops: Iterable<ChangeOp> = file.attribution?.ops ?? []): Counts {
+export function countOps(file: DraftChange, ops: Iterable<ChangeOp> = file.attribution?.ops ?? []): Counts {
 	const last = file.attribution?.ops.at(-1);
 	const newline = (file.head === null || file.work === null) && last?.text === "" ? last : undefined;
 	const counts = { added: 0, removed: 0 };
@@ -505,6 +549,11 @@ export class Draft {
 	/** Changed paths in the draft. */
 	get paths(): string[] {
 		return this.#files.map(file => file.path);
+	}
+
+	/** Borrow the draft's full change evidence without applying or adjusting selection. */
+	inspect(): readonly DraftChange[] {
+		return this.#files;
 	}
 
 	/** Exact content to commit per path with anything selected. */

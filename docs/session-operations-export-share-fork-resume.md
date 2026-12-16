@@ -69,7 +69,7 @@ Behavior details:
 Caveat:
 
 - Parsing is whitespace-based, so quoted paths with spaces are not preserved. Use a path without spaces.
-- After changing viewer source, run `bun gen:export-viewer` (or `bun gen:export-viewer --write` under `CI=true`). The generated manifest is included in source, npm and binary distributions; exported HTML needs no separately hosted assets.
+- After changing viewer source, [regenerate the manifest with Bun 1.4.4](../packages/coding-agent/DEVELOPMENT.md#local-development). Installs, npm packages and binary builds consume it unchanged, including on Bun Canary.
 
 ### `--export <inputSessionFile> [outputPath]` (CLI)
 
