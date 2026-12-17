@@ -21,7 +21,7 @@ import {
 	withLiveElement,
 } from "./interactions";
 import { readPageViewport } from "./launch";
-import { clickOpTimeout } from "./op-timeouts";
+import { clickOpTimeout, stopZeroMatchWatch } from "./op-timeouts";
 import { emitScreenshot, type ScreenshotRun, whileDrawing } from "./screenshot";
 import { selectorWaitOptions, type SelectorWaitOptions, waitForDetached, waitForSelectorHandle } from "./selector-wait";
 import {
@@ -260,7 +260,10 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 			signal => untilAborted(signal, () => frame.$eval(hooks.normalizeSelector(selector), read, ...args)),
 			matchOptions(selector),
 		);
-	/** An input action on the handle `resolve` finds for `selector`, disposed afterwards. */
+	/**
+	 * An input action on the handle `resolve` finds for `selector`, disposed afterwards. The op's zero-match watchdog
+	 * stops looking at the page before the action starts ({@link stopZeroMatchWatch}).
+	 */
 	const actOn = <T>(
 		label: string,
 		selector: string,
@@ -270,7 +273,11 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 		hooks.act(
 			label,
 			hooks.actionOpMs,
-			async signal => await withHandle(await resolve(signal), handle => run(handle, signal)),
+			async signal =>
+				await withHandle(await resolve(signal), async handle => {
+					await stopZeroMatchWatch(signal);
+					return await run(handle, signal);
+				}),
 			matchOptions(selector),
 		);
 	/**
@@ -338,13 +345,14 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 					withLiveElement(
 						() => actionHandle(label, selector, signal),
 						handle =>
-							withHandle(handle, live =>
-								clickElement(live, label, signal, {
+							withHandle(handle, async live => {
+								await stopZeroMatchWatch(signal);
+								await clickElement(live, label, signal, {
 									button: options?.button,
 									count: options?.count,
 									waitUnobscured: options?.waitUnobscured,
-								}),
-							),
+								});
+							}),
 						signal,
 					),
 				matchOptions(selector),
