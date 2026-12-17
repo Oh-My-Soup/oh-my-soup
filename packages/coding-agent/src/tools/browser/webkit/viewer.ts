@@ -8,7 +8,7 @@
  * steps, and windows that went away. It exits when its stdin closes, so it
  * never outlives oms.
  */
-import { ToolError } from "@oh-my-soup/pi-tui/tools/tool-errors";
+import { ToolError } from "../../tool-errors";
 import { isRecord, logger, readLines } from "@oh-my-soup/pi-utils";
 import type { Subprocess } from "bun";
 import type { TernInputStep } from "../tern/keys";

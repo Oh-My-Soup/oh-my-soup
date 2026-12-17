@@ -14,7 +14,7 @@ import {
 } from "../src/lsp/mux/protocol";
 import { LspMuxServer } from "../src/lsp/mux/server";
 import { FileChangeType, type FileEvent } from "../src/lsp/types";
-import { fileToUri } from "../src/lsp/utils";
+import { fileToUri } from "../src/lsp/uri";
 
 interface RpcMessage {
 	jsonrpc: "2.0";

@@ -188,6 +188,7 @@ describe("keep-alive idle adoption", () => {
 			keepAlive: true,
 			isolated: false,
 			agentIdleTtlMs: 0,
+			maxIdleAgents: 0,
 			reviveSession: null,
 		});
 

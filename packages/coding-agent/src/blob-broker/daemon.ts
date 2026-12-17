@@ -7,9 +7,9 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { logger } from "@oh-my-soup/pi-utils";
+import { getDaemonRuntimeDir, logger } from "@oh-my-soup/pi-utils";
 import { BLOB_BROKER_WORKER_ARG } from "../cli/worker-selectors";
-import { canonicalProjectDir, daemonRuntimeDir } from "../launch/paths";
+import { canonicalProjectDir } from "../daemon/paths";
 import { ensureServiceThread, stopServiceThread } from "../subprocess/service-thread";
 import { SMOKE_TEST_TIMEOUT_MS } from "../subprocess/worker-client";
 import type { BlobBackend } from "./broker";
@@ -26,6 +26,7 @@ import {
 	type BlobBrokerWorkerConfig,
 	blobBrokerEndpoint,
 	type EnsureBlobResponse,
+	type EnsureLazyCallbackRequest,
 } from "./protocol";
 import type { BlobPublication } from "./publication";
 import type { LazyBlobFetcher } from "./store";
@@ -63,7 +64,7 @@ async function probeDaemon(socket: string): Promise<BlobBrokerInstance | null> {
 }
 
 async function projectSocket(projectDir: string): Promise<string> {
-	return blobBrokerEndpoint(daemonRuntimeDir(await canonicalProjectDir(projectDir)));
+	return blobBrokerEndpoint(getDaemonRuntimeDir(await canonicalProjectDir(projectDir)));
 }
 
 async function liveBlobBrokerSocket(projectDir: string): Promise<string | null> {
@@ -138,7 +139,7 @@ async function ensureBlobDaemon(
 ): Promise<BlobBrokerInstance | null> {
 	await fs.mkdir(path.dirname(socket), { recursive: true, mode: 0o700 });
 	const configJson = JSON.stringify(config);
-	const wantKey = blobBrokerConfigKey(configJson);
+	const wantKey = blobBrokerConfigKey(config);
 	let stopping: string | undefined;
 	let matched: BlobBrokerInstance | undefined;
 	const probe = async () => {
@@ -234,7 +235,7 @@ class DaemonBlobBackend implements BlobBackend {
 					mimeType,
 					callbackPort: callback.port,
 					callbackToken: callback.token,
-				}),
+				} satisfies EnsureLazyCallbackRequest),
 			});
 			return publication ?? null;
 		} catch (error) {

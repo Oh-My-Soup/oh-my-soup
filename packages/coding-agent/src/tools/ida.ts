@@ -7,28 +7,26 @@ import type {
 	AgentToolUpdateCallback,
 	ToolApprovalDecision,
 } from "@oh-my-soup/pi-agent-core";
-import { shortenPath } from "@oh-my-soup/pi-tui/render/render-utils";
-import type { OutputMeta } from "@oh-my-soup/pi-tui/tools/output-meta";
-import { enforceInlineByteCap } from "@oh-my-soup/pi-tui/tools/streaming-output";
-import { ToolError } from "@oh-my-soup/pi-tui/tools/tool-errors";
 import { prompt } from "@oh-my-soup/pi-utils";
-import {
-	acquireIdaDatabase,
-	cfgIdaAvailable,
-	findOpenIdaDatabase,
-	type IdaDatabase,
-	listIdaDatabases,
-	locateIdb,
-	splitSliceRef,
-} from "../ida";
+import { DISASM_BACKENDS } from "../disasm/backend";
+import { acquireDatabase, type DisasmDatabase, findOpenDatabase, listDatabases } from "../disasm/client";
+import { locateDatabase, splitSliceRef } from "../disasm/store";
+import { cfgIdaAvailable } from "../ida/install";
 import idaDescription from "../prompts/tools/ida.md" with { type: "text" };
+import { shortenPath } from "../utils/render-utils";
 import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
 import { saveArtifactText } from "./gh-common";
+import type { OutputMeta } from "./output-meta-format";
 import { resolveToCwd } from "./path-utils";
 import { cfgToolsMaxTimeout } from "./settings";
+import { enforceInlineByteCap } from "./streaming-output";
+import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout } from "./tool-timeouts";
+
+/** The tool always drives IDA, whichever backend `disassembler.backend` selects for `read` and `dsm`. */
+const BACKEND = DISASM_BACKENDS.ida;
 
 /** Timeout for structured edit/save RPCs against the IDA worker. */
 const IDA_EDIT_TIMEOUT_MS = 120_000;
@@ -75,7 +73,7 @@ function requireArg(value: string | undefined, name: string, action: IdaAction):
 	return value;
 }
 
-/** IDA Pro tool: lifecycle, structured edits, and Python `exec` against process-wide shared IDBs. */
+/** IDA Pro tool: lifecycle, structured edits, and Python `exec` against daemon-hosted IDBs shared by every oms process. */
 export class IdaTool implements AgentTool<typeof idaSchema, IdaToolDetails> {
 	readonly name = "ida";
 	readonly approval = (args: unknown): ToolApprovalDecision => {
@@ -105,7 +103,7 @@ export class IdaTool implements AgentTool<typeof idaSchema, IdaToolDetails> {
 		this.description = prompt.render(idaDescription);
 	}
 
-	/** Create the tool when `ida.enabled` is on. */
+	/** Create the tool when `ida.enabled` is on and an IDA install is found. */
 	static createIf(session: ToolSession): IdaTool | null {
 		return cfgIdaAvailable.get(session.settings) ? new IdaTool(session) : null;
 	}
@@ -121,7 +119,7 @@ export class IdaTool implements AgentTool<typeof idaSchema, IdaToolDetails> {
 		const result = toolResult(details);
 		switch (params.action) {
 			case "list": {
-				const dbs = await listIdaDatabases(this.session);
+				const dbs = await listDatabases(BACKEND.id);
 				if (dbs.length === 0) return result.text("No IDA databases open.").done();
 				const lines = dbs.map(db => {
 					const { state, info, current } = db.status;
@@ -138,7 +136,7 @@ export class IdaTool implements AgentTool<typeof idaSchema, IdaToolDetails> {
 				const { module, format, arch, bitness } = db.info;
 				return result
 					.text(
-						`Opened ${db.id} (${module}, ${format}, ${arch} ${bitness}-bit) → ${shortenPath(db.idbPath)}. read ${shortenPath(db.ref)} for the overview.`,
+						`Opened ${db.id} (${module}, ${format}, ${arch} ${bitness}-bit) → ${shortenPath(db.idbPath)}. read ${shortenPath(db.ref)}:overview for the overview.`,
 					)
 					.done();
 			}
@@ -214,7 +212,7 @@ export class IdaTool implements AgentTool<typeof idaSchema, IdaToolDetails> {
 				if (res.value !== null) parts.push(`=> ${res.value}`);
 				if (res.error !== null) parts.push(res.error.trimEnd());
 				const text = await enforceInlineByteCap(parts.length > 0 ? parts.join("\n") : "(no output)", {
-					saveArtifact: full => saveArtifactText(this.session, "ida", full).catch(() => undefined),
+					saveArtifact: full => saveArtifactText(this.session, full).catch(() => undefined),
 				});
 				return result
 					.text(text)
@@ -224,24 +222,24 @@ export class IdaTool implements AgentTool<typeof idaSchema, IdaToolDetails> {
 		}
 	}
 
-	/** Resolve `db` (id, path, or omitted) to an open database; `open` opens/creates it when needed. */
-	async #resolveDb(ref: string | undefined, open: boolean, signal?: AbortSignal): Promise<IdaDatabase> {
+	/** Resolve `db` (id, unit key, path, or omitted) to an open database; `open` opens/creates it when needed. */
+	async #resolveDb(ref: string | undefined, open: boolean, signal?: AbortSignal): Promise<DisasmDatabase> {
 		if (!ref) {
-			const dbs = (await listIdaDatabases(this.session)).filter(db => db.status.state === "open");
+			const dbs = (await listDatabases(BACKEND.id)).filter(db => db.status.state === "open");
 			if (dbs.length === 0) throw new ToolError("No IDA database open; pass db=<binary path>");
 			if (dbs.length > 1)
 				throw new ToolError(`Multiple IDA databases open (${dbs.map(db => db.id).join(", ")}); pass db`);
 			return dbs[0];
 		}
-		const byId = await findOpenIdaDatabase(this.session, ref);
+		const byId = await findOpenDatabase(BACKEND.id, ref);
 		if (byId) return byId;
 		const { path: sourcePath, arch } = splitSliceRef(ref);
 		const abs = resolveToCwd(sourcePath, this.session.cwd);
 		const stat = await fs.stat(abs).catch(() => null);
 		if (!stat?.isFile()) throw new ToolError(`db not found: ${ref}`);
-		if (open) return acquireIdaDatabase(this.session, abs, { arch, signal });
-		const loc = await locateIdb(abs, { arch });
-		const db = await findOpenIdaDatabase(this.session, loc.id);
+		if (open) return acquireDatabase(this.session, BACKEND.id, abs, { arch, signal });
+		const loc = await locateDatabase(BACKEND, abs, { arch });
+		const db = await findOpenDatabase(BACKEND.id, loc.id);
 		if (!db) throw new ToolError(`${ref} is not open`);
 		return db;
 	}

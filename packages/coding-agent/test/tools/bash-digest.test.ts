@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import { type AgentToolContext, type AgentToolResult, validateAgentToolArguments } from "@oh-my-soup/pi-agent-core";
 import type { ToolResultMessage } from "@oh-my-soup/pi-ai";
 import { AsyncJobManager } from "@oh-my-soup/pi-coding-agent/async";
@@ -9,7 +10,7 @@ import { BUILTIN_TOOLS, type ToolSession } from "@oh-my-soup/pi-coding-agent/too
 import { BashTool, type BashToolInput } from "@oh-my-soup/pi-coding-agent/tools/bash";
 import { readDigestArtifact } from "@oh-my-soup/pi-coding-agent/tools/insight/digest-artifacts";
 import { resolveToolEnvironment } from "@oh-my-soup/pi-coding-agent/tools/insight/environment";
-import { TempDir } from "@oh-my-soup/pi-utils";
+import { spillUrl, TempDir } from "@oh-my-soup/pi-utils";
 
 const line = "src/example.ts:12:3 error TS2304: Cannot find name 'missing'.\n";
 const command = "bun emit.js";
@@ -21,15 +22,14 @@ let messages: ToolResultMessage[];
 
 beforeEach(async () => {
 	dir = await TempDir.create("@bash-digest-");
-	artifacts = new ArtifactManager(dir.join("artifacts"));
+	artifacts = new ArtifactManager(dir.join("artifacts"), null);
 	jobs = new AsyncJobManager({});
 	messages = [];
 	session = {
 		cwd: dir.absolute(),
 		hasUI: false,
+		timedPromotion: false,
 		settings: Settings.isolated({
-			"async.enabled": true,
-			"bash.autoBackground.enabled": false,
 			"bashInterceptor.enabled": false,
 			"shellMinimizer.enabled": true,
 		}),
@@ -40,10 +40,19 @@ beforeEach(async () => {
 		getEnabledToolNames: () => ["bash", "environment", "digest"],
 		getContextMessages: () => messages,
 		getArtifactManager: () => artifacts,
-		allocateOutputArtifact: kind => artifacts.allocatePath(kind),
+		allocateOutputArtifact: () => artifacts.allocatePath(),
 		asyncJobManager: jobs,
 	};
 });
+
+/** Spill files under a manager's `local://` root; none before the first spill. */
+async function spillFiles(manager: ArtifactManager): Promise<string[]> {
+	try {
+		return await fs.readdir(manager.dir);
+	} catch {
+		return [];
+	}
+}
 
 afterEach(async () => {
 	await jobs.dispose();
@@ -58,9 +67,18 @@ async function emit(count: number, status = 0) {
 	);
 }
 
-function call(id: string, input: BashToolInput = { command }) {
+/** `background` promotes the run to a job at once, as an incoming message does. */
+function call(id: string, input: BashToolInput = { command }, background = false) {
+	const steering = new AbortController();
+	if (background) steering.abort();
 	const context = {
-		toolCall: { batchId: id, total: 1, index: 0, toolCalls: [{ name: "bash", id }] },
+		toolCall: {
+			batchId: id,
+			total: 1,
+			index: 0,
+			toolCalls: [{ name: "bash", id }],
+			steeringSignal: steering.signal,
+		},
 	} as AgentToolContext;
 	return new BashTool(session).execute(id, input, undefined, undefined, context);
 }
@@ -77,11 +95,11 @@ describe("bash model output", () => {
 		expect(first.isError).toBe(true);
 		expect(first.details?.exitCode).toBe(3);
 		expect(text(first)).toContain("#1 error ×100");
-		expect(text(first).match(/Command exited with code 3/g)).toHaveLength(1);
-		expect(text(first).match(/\[raw output: artifact:\/\/\d+\]/g)).toHaveLength(1);
+		expect(text(first).match(/\[exit code 3\]/g)).toHaveLength(1);
+		expect(text(first).match(/\[raw output: local:\/\/\d+\.log\]/g)).toHaveLength(1);
 		expect(meta).toMatchObject({ filter: "digest", inputBytes: Buffer.byteLength(line) * 100 });
 		expect(meta!.outputBytes).toBeLessThan(meta!.inputBytes);
-		expect(await readDigestArtifact(session, `artifact://${meta!.artifactId}`)).toBe(line.repeat(100));
+		expect(await readDigestArtifact(session, spillUrl(meta!.artifactId))).toBe(line.repeat(100));
 		messages.push({
 			role: "toolResult",
 			toolName: "bash",
@@ -93,7 +111,7 @@ describe("bash model output", () => {
 		});
 		await emit(80, 3);
 		const second = await call("two");
-		expect(text(second)).toContain(`[baseline: artifact://${meta!.artifactId}]`);
+		expect(text(second)).toContain(`[baseline: ${spillUrl(meta!.artifactId)}]`);
 		expect(text(second)).toContain("changed #1 error 100 -> 80");
 		// The prior result was never delivered in this branch.
 		const third = await call("three");
@@ -117,17 +135,17 @@ describe("bash model output", () => {
 
 	it("reuses the complete spill for a worker's background completion without a second notice", async () => {
 		await emit(2000);
-		const pending = await call("job", { command, async: true });
+		const pending = await call("job", { command }, true);
 		const job = jobs.getJob(pending.details!.async!.jobId)!;
 		await job.promise;
 		expect(job.status).toBe("completed");
 		expect(job.ownerId).toBe("Worker");
 		expect(job.latestDetails?.meta?.truncation).toBeUndefined();
 		expect(job.resultText).toContain("#1 error ×2000");
-		expect(job.resultText?.match(/\[raw output: artifact:\/\/\d+\]/g)).toHaveLength(1);
+		expect(job.resultText?.match(/\[raw output: local:\/\/\d+\.log\]/g)).toHaveLength(1);
 		const id = job.latestDetails!.meta!.minimized!.artifactId;
-		expect(await artifacts.listFiles()).toEqual([`${id}.bash.log`]);
-		expect(await readDigestArtifact(session, `artifact://${id}`)).toBe(line.repeat(2000));
+		expect(await spillFiles(artifacts)).toEqual([`${id}.log`]);
+		expect(await readDigestArtifact(session, spillUrl(id))).toBe(line.repeat(2000));
 	});
 
 	it("leaves raw, bridged, excluded, machine-directed and unsavable outputs intact", async () => {
@@ -146,16 +164,16 @@ describe("bash model output", () => {
 		expect(text(await call("disabled"))).toStartWith(line.repeat(60));
 		session.settings = settings;
 		// A writable path outside the session artifact store is not a recoverable original.
-		const other = new ArtifactManager(dir.join("unrelated-session"));
-		session.allocateOutputArtifact = kind => other.allocatePath(kind);
+		const other = new ArtifactManager(dir.join("unrelated-session"), null);
+		session.allocateOutputArtifact = () => other.allocatePath();
 		expect(text(await call("unreadable"))).toStartWith(line.repeat(60));
-		expect(await other.listFiles()).toHaveLength(1);
-		expect(await artifacts.listFiles()).toEqual([]);
+		expect(await spillFiles(other)).toHaveLength(1);
+		expect(await spillFiles(artifacts)).toEqual([]);
 	});
 
 	it("keeps the unminimized capture and explicit status on raw job completion", async () => {
 		await emit(100);
-		const pending = await call("raw-job", { command, async: true, raw: true });
+		const pending = await call("raw-job", { command, raw: true }, true);
 		const job = jobs.getJob(pending.details!.async!.jobId)!;
 		await job.promise;
 		expect(job.latestDetails?.exitCode).toBe(0);
@@ -166,9 +184,10 @@ describe("bash model output", () => {
 
 describe("bash toolchain environments", () => {
 	it("passes both options through all schema variants", async () => {
-		for (const enabled of [true, false]) {
+		for (const hasUI of [true, false]) {
 			for (const services of [true, false]) {
-				session.settings = Settings.isolated({ "async.enabled": enabled, "launch.enabled": services });
+				session.hasUI = hasUI;
+				session.settings = Settings.isolated({ "launch.enabled": services });
 				const args = { command: "true", environment: "env://node", raw: true };
 				const bash = await BUILTIN_TOOLS.bash(session);
 				if (!bash) throw new Error("Missing built-in bash tool");

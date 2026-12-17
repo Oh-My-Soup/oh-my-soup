@@ -26,8 +26,8 @@ describe("wait accepted-agent watchdog", () => {
 			kind: "sub",
 			parentId: SELF_ID,
 			session: {
-				get isStreaming(): boolean {
-					return streaming;
+				get runStartedAt(): number | undefined {
+					return streaming ? 1 : undefined;
 				},
 			} as never,
 			status: "running",
@@ -60,8 +60,8 @@ describe("wait accepted-agent watchdog", () => {
 			kind: "sub",
 			parentId: "Other",
 			session: {
-				get isStreaming(): boolean {
-					return streaming;
+				get runStartedAt(): number | undefined {
+					return streaming ? 1 : undefined;
 				},
 			} as never,
 			status: "running",

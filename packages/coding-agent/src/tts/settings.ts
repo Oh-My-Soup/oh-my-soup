@@ -23,7 +23,7 @@ export const cfgTtsLocalModel = register({
 		tab: "providers",
 		group: "Services",
 		label: "Local TTS Model",
-		description: "On-device neural TTS model (Kokoro-82M) used by the local TTS backend",
+		description: "On-device neural TTS model (Kokoro-82M by default, or Phonon 31M) used by the local TTS backend",
 		options: TTS_LOCAL_MODEL_OPTIONS,
 	},
 });
@@ -37,7 +37,8 @@ export const cfgTtsLocalVoice = register({
 		tab: "providers",
 		group: "Services",
 		label: "Local TTS Voice",
-		description: "Kokoro voice used by the local TTS backend (American/British, female/male)",
+		description:
+			"Voice used by the local TTS backend (American/British, female/male); a voice of another model falls back to the model's default",
 		options: TTS_LOCAL_VOICE_OPTIONS,
 	},
 });
@@ -64,6 +65,19 @@ export const cfgSpeechEnabled = register({
 		group: "Services",
 		label: "Speech Vocalization",
 		description: "Speak the assistant's output aloud through the speakers as it streams",
+	},
+});
+
+export const cfgSpeechCloud = register({
+	id: "speech.cloud",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Cloud Speech Vocalization",
+		description:
+			"Vocalize through the configured cloud speech models (openai-speech/xai-tts/xiaomi-tts) in modelRoles.speech and its fallbacks, sending each spoken segment to that endpoint. Off keeps vocalization on local synthesis",
 	},
 });
 
@@ -108,7 +122,7 @@ export const cfgSpeechVoice = register({
 		tab: "providers",
 		group: "Services",
 		label: "Speech Vocalization Voice",
-		description: "Kokoro voice used when speaking the assistant's output aloud",
+		description: "Local TTS voice used when speaking the assistant's output aloud",
 		options: TTS_LOCAL_VOICE_OPTIONS,
 	},
 });

@@ -8,7 +8,7 @@
 - Store: `packages/coding-agent/src/beads/repository.ts`
 - Git synchronization: `packages/coding-agent/src/beads/sync.ts`
 - Model-facing prompt: `packages/coding-agent/src/prompts/tools/beads.md`
-- Settings: `packages/coding-agent/src/config/settings-schema.ts`
+- Settings: `packages/coding-agent/src/session/settings.ts` (`beads.*`)
 
 ## Availability and initialization
 

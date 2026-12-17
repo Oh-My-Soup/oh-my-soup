@@ -7,14 +7,14 @@ import { ArtifactManager } from "@oh-my-soup/pi-coding-agent/session/artifacts";
 import { SessionManager } from "@oh-my-soup/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-soup/pi-coding-agent/tools";
 import { resolveApproval } from "@oh-my-soup/pi-coding-agent/tools/approval";
-import { approvalGrantKey, SessionApprovals } from "@oh-my-soup/pi-coding-agent/tools/approval-cache";
+import { ApprovalCache, ApprovalGrants, approvalGrantKey } from "@oh-my-soup/pi-coding-agent/tools/approval-cache";
 import { DigestTool } from "@oh-my-soup/pi-coding-agent/tools/insight/digest";
 import { readDigestArtifact } from "@oh-my-soup/pi-coding-agent/tools/insight/digest-artifacts";
+import { OutputSink } from "@oh-my-soup/pi-coding-agent/tools/streaming-output";
 import { ToolAbortError } from "@oh-my-soup/pi-coding-agent/tools/tool-errors";
 import { dispatchXdevTool } from "@oh-my-soup/pi-coding-agent/tools/xdev";
 import { countTokens, Encoding } from "@oh-my-soup/pi-natives";
-import { OutputSink } from "@oh-my-soup/pi-tui/tools/streaming-output";
-import { TempDir } from "@oh-my-soup/pi-utils";
+import { spillFileName, spillUrl, TempDir } from "@oh-my-soup/pi-utils";
 
 function session(dir: TempDir): ToolSession {
 	return {
@@ -33,14 +33,13 @@ function text(result: AgentToolResult): string {
 describe("digest", () => {
 	it("expands persisted stack traces by occurrence, not the inline preview or a rerun", async () => {
 		await using dir = await TempDir.create("@digest-expand-");
-		const artifacts = new ArtifactManager(dir.join("artifacts"));
-		const { id, path } = await artifacts.allocatePath("bash");
-		const sink = new OutputSink({ artifactPath: path, artifactId: id });
+		const artifacts = new ArtifactManager(dir.join("artifacts"), null);
+		const sink = new OutputSink({ allocateArtifact: () => artifacts.allocatePath() });
 		const record = "error: invalid header\n    at parse (src/header.ts:27:11)\n";
 		sink.push(record.repeat(30), { inline: "compact preview" });
 		const output = await sink.dump();
 		expect(output.output).not.toContain("src/header.ts");
-		const source = `artifact://${output.artifactId}`;
+		const source = spillUrl(output.artifactId!);
 		const tool = new DigestTool({ ...session(dir), getArtifactManager: () => artifacts });
 		const { result, xdev } = await dispatchXdevTool(
 			{
@@ -69,14 +68,14 @@ describe("digest", () => {
 		await using dir = await TempDir.create("@digest-delta-");
 		const manager = SessionManager.inMemory(dir.absolute());
 		try {
-			const compare = `artifact://${await manager.saveArtifact("error: obsolete import\n", "bash")}`;
-			const source = `artifact://${await manager.saveArtifact("error: missing header\n", "bash")}`;
-			const tool = new DigestTool({ ...session(dir), sessionManager: manager });
-			const grants = new SessionApprovals();
+			const compare = spillUrl((await manager.saveArtifact("error: obsolete import\n"))!);
+			const source = spillUrl((await manager.saveArtifact("error: missing header\n"))!);
+			const tool = new DigestTool({ ...session(dir), getArtifactManager: () => manager.getArtifactManager() });
+			const grants = new ApprovalGrants(new Set(), new ApprovalCache(dir.join("agent")));
 			const params = { source, compare };
-			grants.record(approvalGrantKey("read", source));
+			grants.record(approvalGrantKey("read", source), tool.name, "session");
 			expect(resolveApproval(tool, params, "always-ask-cached", {}, grants).policy).toBe("prompt");
-			grants.record(approvalGrantKey("read", compare));
+			grants.record(approvalGrantKey("read", compare), tool.name, "session");
 			expect(resolveApproval(tool, params, "always-ask-cached", {}, grants).policy).toBe("allow");
 			const delta = await tool.execute("delta", params);
 			expect(delta.details).toMatchObject({ source, compare, mode: "delta", groups: 2 });
@@ -94,11 +93,11 @@ describe("digest", () => {
 		await using dir = await TempDir.create("@digest-memory-");
 		const manager = SessionManager.inMemory(dir.absolute());
 		try {
-			const tool = new DigestTool({ ...session(dir), sessionManager: manager });
-			const binary = await manager.saveArtifact("trailing\0", "bash");
-			await expect(tool.execute("binary", { source: `artifact://${binary}` })).rejects.toThrow("binary");
-			const oversized = await manager.saveArtifact("é".repeat(4 * 1024 * 1024 + 1), "bash");
-			await expect(tool.execute("oversized", { source: `artifact://${oversized}` })).rejects.toThrow("8 MiB");
+			const tool = new DigestTool({ ...session(dir), getArtifactManager: () => manager.getArtifactManager() });
+			const binary = (await manager.saveArtifact("trailing\0"))!;
+			await expect(tool.execute("binary", { source: spillUrl(binary) })).rejects.toThrow("binary");
+			const oversized = (await manager.saveArtifact("é".repeat(4 * 1024 * 1024 + 1)))!;
+			await expect(tool.execute("oversized", { source: spillUrl(oversized) })).rejects.toThrow("8 MiB");
 		} finally {
 			await manager.close();
 		}
@@ -106,22 +105,29 @@ describe("digest", () => {
 
 	it("never falls back to another registered session, staged writes, links or arbitrary paths", async () => {
 		await using dir = await TempDir.create("@digest-access-");
-		const other = new ArtifactManager(dir.join("foreign"));
-		const id = await other.save("other session", "bash");
+		const other = new ArtifactManager(dir.join("foreign"), null);
+		const id = await other.save("other session");
 		const unregister = registerArtifactsDir(other.dir);
 		try {
-			const own = dir.join("own");
-			await fs.mkdir(own);
-			const caller = { ...session(dir), getArtifactsDir: () => own };
-			const source = `artifact://${id}`;
+			const own = new ArtifactManager(dir.join("own"), null);
+			await fs.mkdir(own.dir);
+			const caller = { ...session(dir), getArtifactManager: () => own };
+			const source = spillUrl(id);
 			const file = (await other.getPath(id))!;
-			for (const invalid of [file, `${source}:1-5`, `${source}/../0`, "artifact://%30", "local://0"]) {
-				await expect(readDigestArtifact(caller, invalid)).rejects.toThrow("bare session artifact");
+			for (const invalid of [
+				file,
+				`${source}:1-5`,
+				`${source}/../0.log`,
+				"local://%30.log",
+				"local://0",
+				"artifact://0",
+			]) {
+				await expect(readDigestArtifact(caller, invalid)).rejects.toThrow("bare session spill URL");
 			}
 			await expect(readDigestArtifact(caller, source)).rejects.toThrow("not found");
-			await Bun.write(dir.join(`own/${id}.bash.log.tmp-pending`), "partial");
+			await Bun.write(dir.join("own", `${spillFileName(id)}.tmp-pending`), "partial");
 			await expect(readDigestArtifact(caller, source)).rejects.toThrow("not found");
-			await fs.link(file, dir.join(`own/${id}.bash.log`));
+			await fs.link(file, dir.join("own", spillFileName(id)));
 			await expect(readDigestArtifact(caller, source)).rejects.toThrow("without links");
 		} finally {
 			unregister();
@@ -130,20 +136,26 @@ describe("digest", () => {
 
 	it("refuses capped, binary and oversized evidence, including comparison inputs", async () => {
 		await using dir = await TempDir.create("@digest-input-");
-		const artifacts = new ArtifactManager(dir.join("artifacts"));
+		const artifacts = new ArtifactManager(dir.join("artifacts"), null);
 		const caller = { ...session(dir), getArtifactManager: () => artifacts };
 		const tool = new DigestTool(caller);
-		const source = `artifact://${await artifacts.save("error: current", "bash")}`;
-		const { id, path } = await artifacts.allocatePath("bash");
-		const sink = new OutputSink({ artifactPath: path, artifactId: id, artifactMaxBytes: 256, spillThreshold: 64 });
+		const source = spillUrl(await artifacts.save("error: current"));
+		const sink = new OutputSink({
+			allocateArtifact: () => artifacts.allocatePath(),
+			artifactMaxBytes: 256,
+			spillThreshold: 64,
+		});
 		sink.push("error: repeated\n".repeat(100));
-		expect((await sink.dump()).artifactElidedBytes).toBeGreaterThan(0);
-		await expect(tool.execute("delta", { source, compare: `artifact://${id}` })).rejects.toThrow("truncated");
-		const binary = await artifacts.allocatePath("bash");
+		const capped = await sink.dump();
+		expect(capped.artifactElidedBytes).toBeGreaterThan(0);
+		await expect(tool.execute("delta", { source, compare: spillUrl(capped.artifactId!) })).rejects.toThrow(
+			"truncated",
+		);
+		const binary = await artifacts.allocatePath();
 		await Bun.write(binary.path, Uint8Array.of(0xff));
-		await expect(readDigestArtifact(caller, `artifact://${binary.id}`)).rejects.toThrow("UTF-8");
+		await expect(readDigestArtifact(caller, spillUrl(binary.id))).rejects.toThrow("UTF-8");
 		await fs.truncate(binary.path, 8 * 1024 * 1024 + 1);
-		await expect(readDigestArtifact(caller, `artifact://${binary.id}`)).rejects.toThrow("8 MiB");
+		await expect(readDigestArtifact(caller, spillUrl(binary.id))).rejects.toThrow("8 MiB");
 		await expect(tool.execute("abort", { source }, AbortSignal.abort())).rejects.toThrow(ToolAbortError);
 	});
 });

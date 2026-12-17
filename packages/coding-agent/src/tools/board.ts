@@ -3,22 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-soup/omstype";
 import type { AgentTool, AgentToolResult, ToolApprovalDecision } from "@oh-my-soup/pi-agent-core";
-import {
-	createCachedComponent,
-	formatMoreItems,
-	framedToolCard,
-	PREVIEW_LIMITS,
-	renderStatusLine,
-	replaceTabs,
-	shortenEmbeddedPaths,
-	shortenPath,
-	truncateToWidth,
-} from "@oh-my-soup/pi-tui/render";
-import { text } from "@oh-my-soup/pi-tui/native/describe";
-import type { Theme } from "@oh-my-soup/pi-tui/theme";
-import { errorView, resultText, toolHead } from "@oh-my-soup/pi-tui/tools/native-view";
-import type { NativeToolView } from "@oh-my-soup/pi-tui/tools/renderer";
-import { prompt, sanitizeText, untilAborted } from "@oh-my-soup/pi-utils";
+import { prompt, untilAborted } from "@oh-my-soup/pi-utils";
 import { boardMounts, relativeSymbolName, requireSymbol } from "../board/boards";
 import { boardEnabled, boardSessionFor, type BoardSessionHandle } from "../board/client";
 import { assertPerm, findTripcodeByHandle, requireTripcode } from "../board/identity";
@@ -40,7 +25,6 @@ import {
 	type XrefEnd,
 	stampMs,
 } from "../board/types";
-import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import boardDescription from "../prompts/tools/board.md" with { type: "text" };
 import type { ToolSession } from "./index";
 import { truncateForPrompt } from "./approval";
@@ -261,7 +245,7 @@ function result(
 	return { content: [{ type: "text", text: bounded }], details: { op, text: bounded, ...details } };
 }
 
-export class BoardTool implements AgentTool<typeof boardSchema, BoardToolDetails, Theme> {
+export class BoardTool implements AgentTool<typeof boardSchema, BoardToolDetails> {
 	readonly name = "board";
 	readonly label = "Board";
 	readonly summary = "Share findings, questions, and file ownership across directory boards";
@@ -271,10 +255,6 @@ export class BoardTool implements AgentTool<typeof boardSchema, BoardToolDetails
 	readonly description = prompt.render(boardDescription);
 	readonly approval = (args: unknown): ToolApprovalDecision =>
 		READ_OPS[stringArg(args, "op") ?? ""] ? "read" : "write";
-	readonly renderCall = boardToolRenderer.renderCall;
-	readonly renderResult = boardToolRenderer.renderResult;
-	readonly describeCall = boardToolRenderer.describeCall;
-	readonly describeResult = boardToolRenderer.describeResult;
 
 	constructor(private readonly session: ToolSession) {}
 
@@ -813,78 +793,3 @@ function stringArg(args: unknown, key: string): string | undefined {
 	const value: unknown = Reflect.get(args, key);
 	return typeof value === "string" ? value : undefined;
 }
-
-function displayLine(value: string): string {
-	return shortenEmbeddedPaths(replaceTabs(sanitizeText(value))).replace(/[\r\n]/g, " ");
-}
-
-export const boardToolRenderer = {
-	renderCall(args: unknown, options: RenderResultOptions, uiTheme: Theme) {
-		const meta = [stringArg(args, "op"), stringArg(args, "title"), stringArg(args, "symbol"), stringArg(args, "path")]
-			.filter((value): value is string => value !== undefined)
-			.map(value => displayLine(shortenPath(value)));
-		return createCachedComponent(
-			() => options.expanded,
-			width => [
-				truncateToWidth(
-					renderStatusLine({ icon: "pending", title: "Board", meta, spinnerFrame: options.spinnerFrame }, uiTheme),
-					width,
-				),
-			],
-		);
-	},
-	renderResult(
-		result: { content: Array<{ type: string; text?: string }>; details?: BoardToolDetails; isError?: boolean },
-		options: RenderResultOptions,
-		uiTheme: Theme,
-	) {
-		const text = result.content.find(entry => entry.type === "text")?.text ?? "";
-		const lines = replaceTabs(sanitizeText(text)).split(/\r?\n/);
-		return framedToolCard(uiTheme, ({ contentWidth }) => {
-			const cap = options.expanded ? PREVIEW_LIMITS.EXPANDED_LINES : PREVIEW_LIMITS.COLLAPSED_ITEMS;
-			const visible = lines.slice(0, cap).map(line => truncateToWidth(displayLine(line), contentWidth));
-			if (lines.length > cap)
-				visible.push(truncateToWidth(formatMoreItems(lines.length - cap, "line"), contentWidth));
-			const header = renderStatusLine(
-				{
-					icon: result.isError ? "error" : "done",
-					title: "Board",
-					meta: result.details?.op ? [displayLine(result.details.op)] : [],
-				},
-				uiTheme,
-			);
-			return {
-				header: truncateToWidth(header, contentWidth),
-				phase: result.isError ? "error" : "success",
-				sections: [{ content: visible }],
-				applyBg: false,
-			};
-		});
-	},
-	/** Native (TSP) call head: the same sanitized meta as the ANSI status line. */
-	describeCall(args: unknown): NativeToolView {
-		const meta = [stringArg(args, "op"), stringArg(args, "title"), stringArg(args, "symbol"), stringArg(args, "path")]
-			.filter((value): value is string => value !== undefined)
-			.map(value => displayLine(shortenPath(value)));
-		return { head: toolHead("Board", ...meta), inline: true };
-	},
-	/** Native (TSP) result view: sanitized, tab-free, home-shortened lines; errors as an error card. */
-	describeResult(
-		result: { content: Array<{ type: string; text?: string }>; details?: BoardToolDetails; isError?: boolean },
-		options: RenderResultOptions,
-	): NativeToolView | undefined {
-		const lines = replaceTabs(sanitizeText(resultText(result)))
-			.split(/\r?\n/)
-			.map(line => displayLine(line));
-		const body = lines.join("\n").trimEnd();
-		if (result.isError) return errorView("Board", body, result.details?.op);
-		if (!body) return undefined;
-		const cap = options.expanded ? PREVIEW_LIMITS.EXPANDED_LINES : PREVIEW_LIMITS.COLLAPSED_ITEMS;
-		const visible = lines.slice(0, cap);
-		if (lines.length > cap) visible.push(formatMoreItems(lines.length - cap, "line"));
-		return {
-			head: toolHead("Board", result.details?.op ? displayLine(result.details.op) : undefined),
-			body: [text(visible.join("\n"), { wrap: "word" })],
-		};
-	},
-};

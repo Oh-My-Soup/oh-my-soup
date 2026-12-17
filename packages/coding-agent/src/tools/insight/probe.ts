@@ -1,7 +1,7 @@
 import { type } from "@oh-my-soup/omstype";
 import type { AgentTool, AgentToolResult } from "@oh-my-soup/pi-agent-core";
 import { countTokens } from "@oh-my-soup/pi-natives";
-import { TempDir } from "@oh-my-soup/pi-utils";
+import { spillUrl, TempDir } from "@oh-my-soup/pi-utils";
 import probeDescription from "../../prompts/tools/probe.md" with { type: "text" };
 import { writeArtifact } from "../../session/artifacts";
 import type { ToolSession } from "..";
@@ -125,15 +125,15 @@ export class ProbeTool implements AgentTool<typeof probeSchema> {
 			await dir.remove();
 		}
 		throwIfAborted(bounded);
-		const artifact = await (this.session.allocateOutputArtifact?.(this.name) ??
-			this.session.getArtifactManager?.()?.allocatePath(this.name));
+		const artifact = await (this.session.allocateOutputArtifact?.() ??
+			this.session.getArtifactManager?.()?.allocatePath());
 		throwIfAborted(bounded);
 		if (!artifact?.id || !artifact.path) {
 			throw new ToolError("No session artifact storage for the probe transcript.");
 		}
 		await writeArtifact(artifact.path, transcript.join("\n"));
 		throwIfAborted(bounded);
-		rows.push(`${total}t total; ${failed} failed; artifact://${artifact.id}`);
+		rows.push(`${total}t total; ${failed} failed; ${spillUrl(artifact.id)}`);
 		return toolResult()
 			.text(rows.join("\n"))
 			.error(failed > 0)

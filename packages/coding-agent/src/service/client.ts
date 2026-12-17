@@ -5,7 +5,7 @@
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import type * as net from "node:net";
 import { APP_NAME } from "@oh-my-soup/pi-utils/dirs";
-import { stopPendingStartupComposer } from "../modes/startup-composer";
+import { stopPendingStartupComposer } from "../modes/startup-frame";
 import { connectService, readServiceToken } from "./control";
 import {
 	encodeServiceFrame,

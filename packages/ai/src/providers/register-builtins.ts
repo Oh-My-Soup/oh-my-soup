@@ -85,6 +85,18 @@ const GOOGLE_GEMINI_CLI_STREAM_LIMITS: StreamLimits = {
 	providerHandlesFirstEventTimeouts: true,
 };
 
+/**
+ * Gemini Interactions: a signature-only thought step can be the only event for
+ * minutes, but a stream Google answered and then held open on keep-alive
+ * comments alone (which are not events) has gone on for Google's whole 3600 s
+ * deadline. Both watchdogs fail a stream silent for 5 minutes as a retryable
+ * stall. Env and caller overrides still win.
+ */
+const GOOGLE_INTERACTIONS_STREAM_LIMITS: StreamLimits = {
+	defaultFirstEventTimeoutMs: 300_000,
+	defaultIdleTimeoutMs: 300_000,
+};
+
 const PROVIDER_HANDLED_STREAM_TIMEOUTS: StreamLimits = {
 	providerHandlesStreamTimeouts: true,
 };
@@ -102,6 +114,12 @@ function forwardStream<TApi extends Api>(
 	limits?: StreamLimits,
 ): void {
 	(async () => {
+		// A caller-declared stall fails the request like an idle timeout: abort the
+		// provider locally and stop awaiting it (the iterator races `requestSignal`).
+		const stallSignal = options.stallSignal;
+		const onStall = () => abortTracker.abortLocally(new AIError.StreamTimeoutError(STREAM_IDLE_TIMEOUT_ERROR));
+		if (stallSignal?.aborted) onStall();
+		else stallSignal?.addEventListener("abort", onStall, { once: true });
 		try {
 			const providerHandlesStreamTimeouts = limits?.providerHandlesStreamTimeouts === true;
 			const providerHandlesFirstEventTimeouts = limits?.providerHandlesFirstEventTimeouts === true;
@@ -141,7 +159,7 @@ function forwardStream<TApi extends Api>(
 				onIdle: () => abortTracker.abortLocally(new AIError.StreamTimeoutError(STREAM_IDLE_TIMEOUT_ERROR)),
 				onFirstItemTimeout: () =>
 					abortTracker.abortLocally(new AIError.StreamTimeoutError(STREAM_FIRST_EVENT_TIMEOUT_ERROR)),
-				abortSignal: options.signal,
+				abortSignal: abortTracker.requestSignal,
 				// The synthetic `start` event is yielded immediately by every provider before
 				// the upstream model has emitted any tokens. Treating it as the first "real"
 				// item would flip the watchdog from `firstItemTimeoutMs` to the much shorter
@@ -164,6 +182,8 @@ function forwardStream<TApi extends Api>(
 			const message = createProviderStreamError(model, error, stopReason);
 			target.push({ type: "error", reason: stopReason, error: message });
 			target.end(message);
+		} finally {
+			stallSignal?.removeEventListener("abort", onStall);
 		}
 	})();
 }
@@ -252,6 +272,13 @@ export const streamGoogle = createLazyProviderStream(
 	mod => mod.streamGoogle,
 );
 
+/** Stream Gemini Interactions (per-user quota) through the shared watchdog. */
+export const streamGoogleInteractions = createLazyProviderStream(
+	() => import("./google-interactions"),
+	mod => mod.streamGoogleInteractions,
+	GOOGLE_INTERACTIONS_STREAM_LIMITS,
+);
+
 /** Stream Cloud Code Assist while retaining its first-event watchdog. */
 export const streamGoogleGeminiCli = createLazyProviderStream(
 	() => import("./google-gemini-cli"),
@@ -263,6 +290,17 @@ export const streamGoogleGeminiCli = createLazyProviderStream(
 export const streamGoogleVertex = createLazyProviderStream(
 	() => import("./google-vertex"),
 	mod => mod.streamGoogleVertex,
+);
+
+/**
+ * Stream Kiro with provider-owned timeout handling. Loaded on first use like
+ * every other built-in provider in this table (see `createLazyProviderStream`):
+ * a static import would pull the Kiro transport into every process's startup.
+ */
+export const streamKiro = createLazyProviderStream(
+	() => import("./kiro/stream"),
+	(mod): ProviderStream<"kiro-api"> => mod.streamKiro,
+	PROVIDER_HANDLED_STREAM_TIMEOUTS,
 );
 
 /** Stream Codex with provider-owned timeout handling. */

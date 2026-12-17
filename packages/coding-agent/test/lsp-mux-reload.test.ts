@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ipcEndpoint } from "@oh-my-soup/pi-natives";
-import { TempDir } from "@oh-my-soup/pi-utils";
-import { canonicalProjectDir, daemonRuntimeDir } from "../src/launch/paths";
+import { getDaemonRuntimeDir, TempDir } from "@oh-my-soup/pi-utils";
+import { canonicalProjectDir } from "../src/daemon/paths";
 import * as lspClient from "../src/lsp/client";
 import { LspMuxServer } from "../src/lsp/mux/server";
 import type { ServerConfig } from "../src/lsp/types";
@@ -44,7 +44,7 @@ describe("lsp reload through the shared mux", () => {
 
 	beforeEach(async () => {
 		tempDir = await TempDir.create("@oms-lsp-mux-reload-");
-		runtimeDir = daemonRuntimeDir(await canonicalProjectDir(tempDir.path()));
+		runtimeDir = getDaemonRuntimeDir(await canonicalProjectDir(tempDir.path()));
 		endpoint = ipcEndpoint(runtimeDir, "lsp-mux");
 		shared = lspClient.holdSharedLsp(true);
 	});

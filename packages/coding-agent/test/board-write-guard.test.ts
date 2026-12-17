@@ -2,12 +2,12 @@ import { afterEach, beforeEach, describe, expect, spyOn, test, vi } from "bun:te
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { shortenPath } from "@oh-my-soup/pi-tui/render/render-utils";
 import { logger, removeWithRetries } from "@oh-my-soup/pi-utils";
 import { type BoardSessionHandle, boardSessionFor, overrideBoardRepositoryForTests } from "../src/board/client";
 import { materializeBoard } from "../src/board/materialize";
 import { BoardRepository } from "../src/board/repository";
 import type { RfcRow, ThreadRow } from "../src/board/types";
+import { shortenPath } from "../src/utils/render-utils";
 import { assertBoardWriteAllowed } from "../src/board/write-guard";
 import { Settings } from "../src/config/settings";
 import { EditTool } from "../src/edit";

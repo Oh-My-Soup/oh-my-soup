@@ -4,9 +4,9 @@ const DEFAULT_MODEL_PROVIDER_ORDER = [
 	"openai-codex",
 	"anthropic",
 	"openai",
-	"google-gemini-cli",
 	"google",
 	"google-vertex",
+	"kimi-code-global",
 	"kimi-code",
 	"moonshot",
 	"qwen-portal",
@@ -15,6 +15,7 @@ const DEFAULT_MODEL_PROVIDER_ORDER = [
 	"xai-oauth",
 	"xai",
 	"mistral",
+	"coralbricks-subscription",
 	"deepseek",
 	"groq",
 

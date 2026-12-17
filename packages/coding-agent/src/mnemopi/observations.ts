@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
 import * as path from "node:path";
 import type { BeliefClaim, BeliefLedger, BeliefObservation } from "@oh-my-soup/pi-mnemopi/core/beliefs";
-import { getLanguageFromPath } from "@oh-my-soup/pi-tui/lang-from-path";
 import { isRecord } from "@oh-my-soup/pi-utils";
 import { redactMemorySecrets } from "../memory-backend/redact";
+import { getLanguageFromPath } from "../utils/lang-from-path";
 import type { MnemopiRememberInput, MnemopiRememberOptions } from "./state";
 
 function structuredClaim(raw: unknown): BeliefClaim | undefined {

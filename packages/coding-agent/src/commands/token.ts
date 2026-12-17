@@ -78,7 +78,7 @@ export default class Token extends Command {
 	static examples = [
 		"# Get API key for Anthropic\n  oms token anthropic",
 		"# Get raw Copilot credential JSON\n  oms token github-copilot --raw",
-		"# Force refresh and get Gemini CLI token\n  oms token google-gemini-cli --force-refresh",
+		"# Force refresh and get an Antigravity token\n  oms token google-antigravity --force-refresh",
 		"# List Anthropic OAuth accounts\n  oms token anthropic --list",
 		"# Get the 2nd Anthropic OAuth account's token\n  oms token anthropic --account 2",
 	];

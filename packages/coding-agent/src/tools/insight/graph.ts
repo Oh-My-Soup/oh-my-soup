@@ -1,12 +1,12 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { FileType, listWorkspace } from "@oh-my-soup/pi-natives";
+import { FileType, isCredentialFileName, listWorkspace } from "@oh-my-soup/pi-natives";
 import { isRecord } from "@oh-my-soup/pi-utils";
 import { isStatOutsideRacyWindow } from "@oh-my-soup/pi-utils/fs-stat";
 import { EXCLUDED_LOCK_FILES } from "../../commit/agentic/lock-files";
 import { normalizeToLF } from "../../edit/normalize";
 import type { ToolSession } from "../index";
-import { eligibleFile, secret } from "../jfind/tree";
+import { eligibleFile } from "../jfind/tree";
 import { getReadTextFileBridge } from "../read-summary";
 import { throwIfAborted, ToolError } from "../tool-errors";
 import { getToolConversationState, type ToolConversationState } from "../tool-state";
@@ -146,7 +146,7 @@ function resolveModules(
 /** Inspection admission is independent of source extensions, size and build exclusions. */
 export function safeSourcePath(file: string): boolean {
 	if (!file || /[\\:\p{Cc}\p{Cf}]|(?:^|\/)\.{0,2}(?:\/|$)/u.test(file) || SENSITIVE.test(file)) return false;
-	return !file.split("/").some(part => secret(part.toLowerCase()));
+	return !file.split("/").some(part => isCredentialFileName(part.toLowerCase()));
 }
 
 function candidateKind(file: string): Candidate["kind"] | undefined {

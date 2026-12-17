@@ -104,9 +104,13 @@ async function captureProviderContext(options: {
 	};
 }
 
+/**
+ * Text of the first user turn. Hidden developer notices (e.g. the eval-prelude notice a fixed
+ * `systemPrompt` triggers, since it carries no prelude guidance) may precede it on the system channel.
+ */
 function firstMessageText(context: Context): string {
-	const first = context.messages[0];
-	if (first?.role !== "user") throw new Error("Expected a leading user message");
+	const first = context.messages.find(message => message.role === "user");
+	if (first?.role !== "user") throw new Error("Expected a user message");
 	if (typeof first.content === "string") return first.content;
 	return first.content
 		.map(part => (part.type === "text" ? part.text : ""))

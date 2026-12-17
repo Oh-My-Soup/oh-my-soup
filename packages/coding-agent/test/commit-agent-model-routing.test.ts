@@ -1,6 +1,5 @@
-import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { AuthStorage, Effort, SqliteAuthCredentialStore } from "@oh-my-soup/pi-ai";
+import { type AuthStorage, Effort } from "@oh-my-soup/pi-ai";
 import { getBundledModel } from "@oh-my-soup/pi-catalog/models";
 import { runAgenticCommit } from "@oh-my-soup/pi-coding-agent/commit/agentic";
 import * as agentModule from "@oh-my-soup/pi-coding-agent/commit/agentic/agent";
@@ -12,6 +11,8 @@ import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
 import * as sdkModule from "@oh-my-soup/pi-coding-agent/sdk";
 import type { VcsGitRepo } from "@oh-my-soup/pi-natives";
 import * as vcs from "@oh-my-soup/pi-natives/vcs";
+
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 let authStorage: AuthStorage | undefined;
 
@@ -27,7 +28,7 @@ describe("agentic commit model routing", () => {
 		const smolModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!primaryModel || !smolModel) throw new Error("Expected bundled commit test models");
 
-		authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+		authStorage = createInMemoryAuthStorage();
 		await authStorage.credentials.reload();
 		vi.spyOn(Settings, "init").mockResolvedValue(Settings.isolated());
 		vi.spyOn(ModelRegistry.prototype, "refresh").mockResolvedValue(undefined);

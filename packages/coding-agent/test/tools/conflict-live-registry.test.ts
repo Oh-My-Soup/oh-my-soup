@@ -8,6 +8,7 @@ import { reconcileRegisteredConflicts } from "@oh-my-soup/pi-coding-agent/tools/
 import { ReadTool } from "@oh-my-soup/pi-coding-agent/tools/read";
 import { WriteTool } from "@oh-my-soup/pi-coding-agent/tools/write";
 import { removeWithRetries } from "@oh-my-soup/pi-utils";
+import { toolSession } from "../helpers/ucodingagen7";
 
 const CONFLICT = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> topic\n";
 
@@ -27,14 +28,7 @@ describe("registered conflicts follow live marker blocks", () => {
 
 	beforeEach(async () => {
 		cwd = await fs.mkdtemp(path.join(os.tmpdir(), "conflict-live-registry-"));
-		session = {
-			cwd,
-			hasUI: false,
-			enableLsp: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => null,
-			settings: Settings.isolated(),
-		};
+		session = toolSession(cwd, { enableLsp: false });
 		read = new ReadTool(session);
 		write = new WriteTool(session);
 	});

@@ -66,7 +66,6 @@ async function workspace(dir: TempDir, initial: Record<string, string> = {}) {
 			tool: snapshot.text === null ? "write" : "edit",
 			path: absolute,
 			before: snapshot.text,
-			beforeMtimeMs: snapshot.mtimeMs,
 			after,
 		});
 	}
@@ -114,22 +113,14 @@ describe("changes", () => {
 		expect(await Bun.file(file("over.txt")).text()).toBe("unrecorded replacement\n");
 	});
 
-	it("counts creation and deletion without newline sentinels and keeps unknown work separate from timing hints", async () => {
+	it("counts creation and deletion without newline sentinels and keeps unknown work unrecorded", async () => {
 		await using dir = await TempDir.create("@changes-provenance-");
-		const { file, tool, edit, journal } = await workspace(dir, { "gone.ts": "export function removed() {}\n" });
+		const { file, tool, edit } = await workspace(dir, { "gone.ts": "export function removed() {}\n" });
 		await edit("Worker", "gone.ts", null);
 		await edit("Peer", "new.ts", 'export function added() { return "PRIVATE_VALUE"; }\n');
 		await Bun.write(file("mixed.txt"), "already there\n");
 		await edit("Worker", "mixed.txt", "already there\nnew line\n");
 		await Bun.write(file("generated.ts"), 'export const result = "PRIVATE_LITERAL";\n');
-		const { mtimeMs } = await fs.stat(file("generated.ts"));
-		journal.recordCall({
-			agent: "Worker",
-			tool: "bash",
-			start: mtimeMs - 10,
-			end: mtimeMs + 10,
-			label: "echo PRIVATE_COMMAND",
-		});
 		await Bun.write(file("secrets.ts"), "export function PRIVATE_SYMBOL() {}\n");
 		await Bun.write(file(".env"), "KEY=PRIVATE_ENV\n");
 		await Bun.write(dir.join("external.ts"), "export function PRIVATE_EXTERNAL() {}\n");
@@ -142,7 +133,7 @@ describe("changes", () => {
 		expect(report).toContain("- function removed gone.ts:1");
 		expect(report).toContain("+ function added new.ts:1");
 		expect(report).toContain("pre-existing (possible user)");
-		expect(report).toMatch(/generated\.ts; timing only: Worker\/bash\s+:1 \+1 -0 unrecorded/);
+		expect(report).toMatch(/A generated\.ts\s+:1 \+1 -0 unrecorded/);
 		expect(report).toMatch(/Partial: .*skipped/);
 		expect(report).toMatch(/binary\.bin[^\n]*\n +whole content; no line attribution/);
 		expect(JSON.stringify(result)).not.toMatch(/PRIVATE_|secrets\.ts|linked\.ts|\.env|echo /);

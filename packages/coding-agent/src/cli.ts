@@ -22,39 +22,67 @@ import {
 	APP_NAME,
 	getActiveProfile,
 	MIN_BUN_VERSION,
+	normalizeProfileName,
+	profileOwningPath,
 	resolveProfileEnv,
 	setProfile,
 	VERSION,
 } from "@oh-my-soup/pi-utils/dirs";
 
-import { declareWorkerHostEntry, installWorkerInbox, isWorkerHostSelector } from "@oh-my-soup/pi-utils/worker-host";
+import { materializeDatalessFiles } from "@oh-my-soup/pi-utils/dataless-files";
+import { adoptJitDump } from "@oh-my-soup/pi-utils/jit-dump";
+import { raiseInteractiveQos } from "@oh-my-soup/pi-utils/process-qos";
+import {
+	declareWorkerHostEntry,
+	installWorkerInbox,
+	isWorkerHostSelector,
+	SHELL_PROCESS_SELECTOR,
+} from "@oh-my-soup/pi-utils/worker-host";
 import { installSqliteLockShim } from "@oh-my-soup/pi-natives/sqlite-locks";
+import { commands, resolveCliArgv } from "./cli-commands";
+import type * as LaunchArgs from "./cli/args";
 import { isNativeShell, runNativeShell } from "./cli/native-shell";
+import { isSessionPathArg } from "./cli/flag-tables";
 import { extractProfileFlags } from "./cli/profile-bootstrap";
+import { scanPrepaintArgv } from "./cli/prepaint";
+import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-supervisor";
 import {
 	AUTO_UPDATE_WORKER_ARG,
-	BLOB_BROKER_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
-	DAEMON_BROKER_WORKER_ARG,
-	IDA_HOST_WORKER_ARG,
+	BLOB_BROKER_WORKER_ARG,
 	LSP_MUX_WORKER_ARG,
 	SLANG_EMBED_WORKER_ARG,
-	PARENT_WATCHDOG_WORKER_ARG,
-	STATS_ACTIVITY_WORKER_ARG,
-	SUBAGENT_WORKER_ARG,
-	TERMINAL_OUTPUT_WORKER_ARG,
 	TEXT_PREDICT_WORKER_ARG,
+	PARENT_WATCHDOG_WORKER_ARG,
+	JUDGMENT_CACHE_WORKER_ARG,
+	STATS_ACTIVITY_WORKER_ARG,
+	SESSION_LEASE_WORKER_ARG,
+	SUBAGENT_WORKER_ARG,
+	TRANSCRIPT_INDEX_WORKER_ARG,
+	WRAPPED_GIF_WORKER_ARG,
 } from "./cli/worker-selectors";
 import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
+import { DAEMON_WORKER_ARG } from "./daemon/protocol";
 import type * as GpuClientModule from "./gpu/client";
 import { GPU_WORKER_ARG } from "./gpu/protocol";
 import type * as GpuWorkerModule from "./gpu/worker";
+import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
+import { listenForPerfWindows } from "./perf/thread-listener";
+import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
+import { stopPendingStartupComposer } from "./modes/startup-frame";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
-import type * as ActivityThread from "./stats/activity-worker";
 import type * as BlobThread from "./blob-broker/server";
 import type * as MuxThread from "./lsp/mux/server";
 import type * as PredictionThread from "./predict/daemon";
+import type * as SessionLeaseClient from "./session/lease-client";
+import type * as ActivityThread from "./stats/activity-worker";
+import type * as WorkerClient from "./subprocess/worker-client";
+import { captureProgramResumeToken, getProgramResumeToken } from "./utils/program-resume-token";
+
+// Capture OSC7577_TOKEN into memory and remove it from process.env before any
+// subprocess, worker, or tool can inherit it.
+captureProgramResumeToken();
 
 if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
 	process.stderr.write(
@@ -78,6 +106,7 @@ if (process.platform !== "win32") {
 // CLI builds are unaffected. A compiled binary's entry module is by definition
 // the process entry, so the define-folded PI_COMPILED marker stands in.
 const isProcessEntry = import.meta.main || process.env.PI_COMPILED === "true";
+const supervised = isProcessEntry && Bun.isMainThread && attachRestartSupervisor();
 
 /**
  * Worker inboxes must attach before this entry module reaches its first await,
@@ -90,26 +119,21 @@ function getWorkerParentPort(): MessagePort | null {
 }
 
 /**
- * Launch flags that only switch off discovery or persistence. An argv made of
- * these still enters interactive mode, so the speculative first frame is
- * valid; anything else (subcommands, `-p`, model/session selectors) skips it.
+ * Start the speculative first frame when `--prepaint` and the launch allow it: `force` always, `off`
+ * never, and the default `on` for prepaint-safe flags whose config overlays leave the cached frame
+ * valid. Returns whether it started.
  */
-const PREPAINT_SAFE_FLAGS: Record<string, true> = {
-	"--no-session": true,
-	"--no-extensions": true,
-	"--no-skills": true,
-	"--no-rules": true,
-	"--no-context-files": true,
-	"--no-tools": true,
-	"--no-judge": true,
-	"--no-spotlight": true,
-	"--offline": true,
-	"--no-lsp": true,
-	"--no-title": true,
-	"--no-prewalk": true,
-	"--no-pty": true,
-	"--standalone": true,
-};
+async function beginPrepaint(argv: readonly string[]): Promise<boolean> {
+	const { mode, safe, overlays } = scanPrepaintArgv(argv);
+	if (mode === "off" || (mode === "on" && !safe)) return false;
+	// Intentional exception to the static-import convention: this latency boundary
+	// keeps the TUI graph out of worker, subcommand, help, and version launches.
+	// Loading it statically would erase the measured cold-start improvement.
+	const composer = await import("./modes/startup-composer");
+	if (mode === "on" && !(await composer.overlaysKeepPrepaint(overlays))) return false;
+	composer.beginStartupComposer({ version: VERSION });
+	return true;
+}
 
 /** Complete the OS-visible process-name setup after speculative first paint. */
 async function setFullProcessName(): Promise<void> {
@@ -145,9 +169,8 @@ async function showHelp(config: CliConfig<CommandMetadata>): Promise<void> {
 	}
 }
 /**
- * Smoke-test entry. Spawns bundled workers, serves the stats dashboard once,
- * pings everything, and starts the embedded Antigravity transport when present,
- * then exits.
+ * Smoke-test entry. Exercises bundled workers, serves the stats dashboard once,
+ * and starts the embedded Antigravity transport when present.
  *
  * Purpose: catch the silent worker-load, bundled-asset, and extracted-helper
  * regressions that hit compiled binaries and the npm CLI bundle. Version/help
@@ -163,60 +186,78 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestMnemopiEmbedWorker } = await import("./mnemopi/embed-client");
 	const { smokeTestGpuWorker }: typeof GpuClientModule = require("./gpu/client");
 	const { smokeTestStatsActivityWorker } = await import("./stats/activity-client");
+	const { smokeTestJudgmentCacheWorker } = await import("./judgment/cache-worker-client");
+	const { smokeTestWrappedGifWorker } = await import("./wrapped/share");
+	const { smokeTestTranscriptIndexWorker } = await import("./session/transcript-index-client");
 	const { smokeTestJsEvalWorker } = await import("./eval/js/context-manager");
 	// Other smoke dependencies stay lazy so normal CLI startup does not load their worker clients.
-	const { smokeTestDaemonBroker } = await import("./launch/client");
-	const { smokeTestLspMux } = await import("./lsp/mux/daemon");
-	const { smokeTestIdaHost } = await import("./ida/client");
-	const { smokeTestBlobBroker } = await import("./blob-broker/daemon");
-	const { smokeTestTerminalOutputWorker } = await import("./launch/terminal-output-worker-client");
-	const { smokeTestTextPredictDaemon } = await import("./predict/client");
+	const { isolateDaemonForSmokeTest, probeDaemon, smokeTestDaemon } = await import("./daemon/client");
+	const { smokeTestSessionLeaseWorker }: typeof SessionLeaseClient = require("./session/lease-client");
 	const { smokeTestSubagentWorker } = await import("./thread/subagent-worker");
+	// Prediction, blob serving and shared LSP routing run on OMS worker threads, not daemon units.
+	const { smokeTestLspMux } = await import("./lsp/mux/daemon");
+	const { smokeTestBlobBroker } = await import("./blob-broker/daemon");
+	const { smokeTestTextPredictDaemon } = await import("./predict/client");
 	const { smokeTestCamoufoxAssets } = await import("./tools/browser/launch");
-	await smokeTestSyncWorker();
-	await smokeTestSpotlightWorker();
-	await smokeTestStatsActivityWorker();
-	await smokeTestCamoufoxAssets();
-
-	const statsServer = await startServer(0);
+	// Every smoke that reaches the daemon must start this build's own, never the user's live one.
+	const cleanupDaemon = await isolateDaemonForSmokeTest();
 	try {
-		const response = await fetch(`http://127.0.0.1:${statsServer.port}/`);
-		if (!response.ok) throw new Error(`stats dashboard smoke failed: HTTP ${response.status}`);
-		const html = await response.text();
-		if (!html.includes('<div id="root"></div>') || !html.includes("index.js")) {
-			throw new Error("stats dashboard smoke failed: dashboard HTML was not served");
+		await smokeTestSyncWorker();
+		await smokeTestSpotlightWorker();
+		await smokeTestStatsActivityWorker();
+		await smokeTestJudgmentCacheWorker();
+		await smokeTestWrappedGifWorker();
+		await smokeTestTranscriptIndexWorker();
+
+		await smokeTestCamoufoxAssets();
+
+		const statsServer = await startServer(0);
+		try {
+			const response = await fetch(`http://127.0.0.1:${statsServer.port}/`);
+			if (!response.ok) throw new Error(`stats dashboard smoke failed: HTTP ${response.status}`);
+			const html = await response.text();
+			if (!html.includes('<div id="root"></div>') || !html.includes("index.js")) {
+				throw new Error("stats dashboard smoke failed: dashboard HTML was not served");
+			}
+		} finally {
+			statsServer.stop();
+		}
+
+		await smokeTestTinyTitleWorker();
+		await smokeTestSttWorker();
+		await smokeTestJsEvalWorker();
+		const { smokeTestComputerWorker } = await import("./tools/computer/supervisor");
+		await smokeTestComputerWorker();
+		await smokeTestTtsWorker();
+		await smokeTestMnemopiEmbedWorker();
+		await smokeTestGpuWorker();
+		await smokeTestDaemon();
+		const leasePeer = await probeDaemon({ strict: true });
+		if (!leasePeer) throw new Error("Session lease worker smoke: isolated daemon did not answer");
+		try {
+			await smokeTestSessionLeaseWorker(leasePeer);
+		} finally {
+			leasePeer.close();
+		}
+		await smokeTestLspMux();
+		await smokeTestBlobBroker();
+		await smokeTestTextPredictDaemon();
+		await smokeTestSubagentWorker();
+		// Compiled binaries must prove that the compressed helper is extracted,
+		// executable, and able to initialize native TLS without contacting Google.
+		// Static imports would initialize the provider before profile bootstrap on
+		// every CLI launch; load it only for this distribution smoke.
+		const { embeddedAgyTransport } = await import("@oh-my-soup/pi-ai/providers/agy-embedded");
+		if (!embeddedAgyTransport && process.env.OMS_SMOKE_REQUIRE_AGY_TRANSPORT === "1") {
+			throw new Error("smoke-test: embedded Antigravity transport is missing");
+		}
+		if (embeddedAgyTransport) {
+			const { createAgyFetch } = await import("@oh-my-soup/pi-ai/providers/agy-fetch");
+			const helper = await createAgyFetch();
+			await helper.close();
 		}
 	} finally {
-		statsServer.stop();
-	}
-
-	await smokeTestTinyTitleWorker();
-	await smokeTestSttWorker();
-	await smokeTestJsEvalWorker();
-	const { smokeTestComputerWorker } = await import("./tools/computer/supervisor");
-	await smokeTestComputerWorker();
-	await smokeTestTtsWorker();
-	await smokeTestMnemopiEmbedWorker();
-	await smokeTestGpuWorker();
-	await smokeTestDaemonBroker();
-	await smokeTestLspMux();
-	await smokeTestIdaHost();
-	await smokeTestBlobBroker();
-	await smokeTestTerminalOutputWorker();
-	await smokeTestTextPredictDaemon();
-	await smokeTestSubagentWorker();
-	// Compiled binaries must prove that the compressed helper is extracted,
-	// executable, and able to initialize native TLS without contacting Google.
-	// Static imports would initialize the provider before profile bootstrap on
-	// every CLI launch; load it only for this distribution smoke.
-	const { embeddedAgyTransport } = await import("@oh-my-soup/pi-ai/providers/agy-embedded");
-	if (!embeddedAgyTransport && process.env.OMS_SMOKE_REQUIRE_AGY_TRANSPORT === "1") {
-		throw new Error("smoke-test: embedded Antigravity transport is missing");
-	}
-	if (embeddedAgyTransport) {
-		const { createAgyFetch } = await import("@oh-my-soup/pi-ai/providers/agy-fetch");
-		const helper = await createAgyFetch();
-		await helper.close();
+		await cleanupDaemon();
 	}
 	process.stdout.write("smoke-test: ok\n");
 }
@@ -229,7 +270,6 @@ const JS_EVAL_WORKER_ARG = "__oms_worker_js_eval";
 const JS_EVAL_PROCESS_ARG = "__oms_worker_js_eval_process";
 const STT_WORKER_ARG = "__oms_worker_stt";
 const TTS_WORKER_ARG = "__oms_worker_tts";
-const MNEMOPI_EMBED_WORKER_ARG = "__oms_worker_mnemopi_embed";
 
 async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 	if (arg === TINY_WORKER_ARG) {
@@ -306,13 +346,13 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		return true;
 	}
 	if (arg === STT_WORKER_ARG) {
-		const { startSttWorker } = await import("./stt/asr-worker");
-		await runIpcSubprocessWorker(startSttWorker);
+		const { runSttWorker } = await import("./stt/asr-worker");
+		await runSttWorker();
 		return true;
 	}
 	if (arg === TTS_WORKER_ARG) {
-		const { startTtsWorker } = await import("./tts/tts-worker");
-		await runIpcSubprocessWorker(startTtsWorker);
+		const { runTtsWorker } = await import("./tts/tts-worker");
+		await runTtsWorker();
 		return true;
 	}
 	if (arg === MNEMOPI_EMBED_WORKER_ARG) {
@@ -325,9 +365,22 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		await runIpcSubprocessWorker(startGpuWorker);
 		return true;
 	}
+	if (arg === JUDGMENT_CACHE_WORKER_ARG) {
+		// Only the selected worker host may load this module: it binds the worker's parent port.
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		await import("./judgment/cache-worker");
+		return true;
+	}
+	if (arg === WRAPPED_GIF_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		await import("./wrapped/gif-worker");
+		return true;
+	}
+	// OMS services hosted on in-process worker threads (`subprocess/service-thread.ts`).
 	if (
 		arg === SLANG_EMBED_WORKER_ARG ||
-		arg === STATS_ACTIVITY_WORKER_ARG ||
 		arg === LSP_MUX_WORKER_ARG ||
 		arg === BLOB_BROKER_WORKER_ARG ||
 		arg === TEXT_PREDICT_WORKER_ARG
@@ -335,12 +388,7 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		const port = getWorkerParentPort();
 		if (!port) throw new Error(`${arg} requires a worker thread`);
 		installWorkerInbox(port);
-		// The stats aggregator can itself start parser threads.
-		if (arg === STATS_ACTIVITY_WORKER_ARG) {
-			declareWorkerHostEntry();
-			const { startStatsActivityThread }: typeof ActivityThread = require("./stats/activity-worker");
-			startStatsActivityThread();
-		} else if (arg === SLANG_EMBED_WORKER_ARG) {
+		if (arg === SLANG_EMBED_WORKER_ARG) {
 			require("./mnemopi/slang-worker");
 		} else if (arg === LSP_MUX_WORKER_ARG) {
 			const { startLspMuxThread }: typeof MuxThread = require("./lsp/mux/server");
@@ -354,11 +402,23 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		}
 		return true;
 	}
-	if (arg === TERMINAL_OUTPUT_WORKER_ARG) {
+	if (arg === STATS_ACTIVITY_WORKER_ARG) {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
-		// This selector is the isolation boundary; a static import would evaluate xterm in normal CLI startup.
-		await import("./launch/terminal-output-worker");
+		const { startStatsActivityThread }: typeof ActivityThread = require("./stats/activity-worker");
+		startStatsActivityThread();
+		return true;
+	}
+	if (arg === SESSION_LEASE_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		require("./session/lease-worker");
+		return true;
+	}
+	if (arg === TRANSCRIPT_INDEX_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		await import("./session/transcript-index-worker");
 		return true;
 	}
 	if (arg === PARENT_WATCHDOG_WORKER_ARG) {
@@ -367,15 +427,10 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		await import("./subprocess/parent-watchdog-worker");
 		return true;
 	}
-	if (arg === DAEMON_BROKER_WORKER_ARG) {
+	if (arg === DAEMON_WORKER_ARG) {
 		// Worker selectors must dispatch before the normal command graph loads.
-		const { startDaemonBrokerFromEnvironment } = await import("./launch/broker");
-		await startDaemonBrokerFromEnvironment();
-		return true;
-	}
-	if (arg === IDA_HOST_WORKER_ARG) {
-		const { startIdaHostFromEnvironment } = await import("./ida/host");
-		await startIdaHostFromEnvironment();
+		const { startDaemonFromEnvironment } = await import("./daemon/server");
+		await startDaemonFromEnvironment();
 		return true;
 	}
 	if (arg === AUTO_UPDATE_WORKER_ARG) {
@@ -493,6 +548,41 @@ async function runTinyWorker(): Promise<void> {
 /** Resolved top-level command name (never its arguments), for the unsettled-entry report. */
 let runningCommand: string | undefined;
 
+/**
+ * Bun's flags to hand the supervised child: all but `--cwd`. Bun already applied it to this
+ * process and the child inherits the result, so a relative `--cwd` passed on would be resolved a
+ * second time from inside it (`bun --cwd=packages/coding-agent` → ENOENT). Other path-valued
+ * flags (`--preload`, `--env-file`) still pass through as given.
+ */
+function runtimeFlagsForRespawn(execArgv: readonly string[]): string[] {
+	const flags: string[] = [];
+	for (let i = 0; i < execArgv.length; i++) {
+		const flag = execArgv[i]!;
+		if (flag === "--cwd") i++;
+		else if (!flag.startsWith("--cwd=")) flags.push(flag);
+	}
+	return flags;
+}
+
+/** Whether this CLI route can enter the terminal UI and use `/restart`. */
+function canRestartFromTerminal(argv: string[]): boolean {
+	const routed = resolveCliArgv(argv);
+	if ("error" in routed) return false;
+	const [command, ...rest] = routed.argv;
+	if (command === "join" || command === "setup") return true;
+	if (command !== "launch" && command !== "acp") return false;
+	const { args, terminalAuth } = prepareAcpTerminalAuthArgs(rest);
+	if (command === "acp" && !terminalAuth) return false;
+	const { parseArgs }: typeof LaunchArgs = require("./cli/args");
+	try {
+		const parsed = parseArgs(args);
+		return !parsed.print && parsed.mode === undefined && !parsed.help && !parsed.version;
+	} catch {
+		// The command owns usage diagnostics and the corresponding exit status.
+		return false;
+	}
+}
+
 /** Run the CLI with the given argv (no `process.argv` prefix). */
 export async function runCli(argv: string[]): Promise<void> {
 	// `oms zsh|bash|sh [args...]`: the whole argv belongs to the shell (`--help`,
@@ -501,12 +591,38 @@ export async function runCli(argv: string[]): Promise<void> {
 	if (isNativeShell(argv[0])) {
 		await runNativeShell(argv);
 	}
+	// A shell process (a named service, a pty command): the argv after the
+	// selector is its own, its command's flags included, so it dispatches
+	// before anything reads flags out of it.
+	if (argv[0] === SHELL_PROCESS_SELECTOR) {
+		// Command boundary: only shell processes load the engine entry here.
+		const { runShellProcess } = await import("./exec/shell-process-worker");
+		await runShellProcess(argv.slice(1));
+	}
 	let resolvedArgv = argv;
 	try {
 		const extracted = extractProfileFlags(resolvedArgv);
 		resolvedArgv = extracted.argv;
+		// A session file under a named profile's root resumes in that profile: its models and
+		// credentials live there (#22120). An ID prefix names no file and picks nothing.
+		const owner =
+			extracted.resume !== undefined && isSessionPathArg(extracted.resume)
+				? profileOwningPath(extracted.resume)
+				: undefined;
 		if (extracted.profile !== undefined) {
+			const requested = normalizeProfileName(extracted.profile);
+			if (owner !== undefined && requested !== owner) {
+				throw new Error(
+					`${extracted.resume} belongs to profile "${owner}"; pass --profile ${owner} or drop --profile ${extracted.profile}`,
+				);
+			}
 			setProfile(extracted.profile);
+		} else if (owner !== undefined) {
+			const inherited = resolveProfileEnv(process.env.OMS_PROFILE, process.env.PI_PROFILE);
+			if (inherited !== undefined && inherited !== owner) {
+				process.stderr.write(`Resuming in profile "${owner}", which owns the session file (not "${inherited}")\n`);
+			}
+			setProfile(owner);
 		} else {
 			// No explicit --profile: activate any OMS_PROFILE/PI_PROFILE inherited
 			// from the environment. Module-load resolution deliberately swallows an
@@ -544,32 +660,55 @@ export async function runCli(argv: string[]): Promise<void> {
 		return;
 	}
 
-	// Declare this module as the worker-host entry now that the active profile
-	// is resolved. The worker-host module is side-effect-free; importing
-	// `@oh-my-soup/pi-utils/env` here would snapshot the wrong agent `.env`.
-	// Gated on `isProcessEntry`: only the real CLI process entry is a valid
-	// worker host. Worker-thread re-entry has `!Bun.isMainThread` (isProcessEntry === false),
-	// and importers (`runCli` in profile-CLI tests, SDK embedding) have `import.meta.main === false`
-	// — declaring there would poison `workerHostEntry()` for the whole test process, forcing eval/stats/
-	// browser workers onto the same-realm inline fallback.
-	// Selectors that start nested workers also declare the host when re-entered on a thread.
-	if (isProcessEntry) declareWorkerHostEntry();
+	const workerSelector = resolvedArgv[0];
+	const isWorker = isWorkerHostSelector(workerSelector);
+	// A worker thread re-entering the CLI still hosts nested workers, even
+	// though Bun reports import.meta.main as false. SDK importers are not hosts.
+	if (isProcessEntry || (!Bun.isMainThread && isWorker)) declareWorkerHostEntry();
 
 	// Worker-thread entry dispatch must run before the first `await`: the
 	// stats sync worker's buffering onmessage handler is installed in the
 	// synchronous prefix of `runWorkerEntrypoint`, and Bun flushes the
 	// worker's parked initial messages as soon as the entry module's
 	// top-level evaluation finishes.
-	if (isWorkerHostSelector(resolvedArgv[0])) {
+	if (isWorker) {
+		// Worker threads profile themselves when the main thread opens a sampling window (`dev.perfSampling`).
+		if (!Bun.isMainThread) listenForPerfWindows(workerSelector);
 		// Invoke dispatch first so its inbox is installed before asynchronous
 		// process-name setup yields; neither dependency belongs in prepaint.
-		const [dispatched] = await Promise.all([runWorkerEntrypoint(resolvedArgv[0]), setFullProcessName()]);
+		const [dispatched] = await Promise.all([runWorkerEntrypoint(workerSelector), setFullProcessName()]);
 		if (!dispatched) {
-			process.stderr.write(`Error: unknown worker selector: ${resolvedArgv[0]}\n`);
+			process.stderr.write(`Error: unknown worker selector: ${workerSelector}\n`);
 			process.exitCode = 1;
 		}
 		return;
 	}
+
+	if (
+		process.platform === "win32" &&
+		isProcessEntry &&
+		Bun.isMainThread &&
+		!supervised &&
+		process.stdin.isTTY === true &&
+		canRestartFromTerminal(resolvedArgv)
+	) {
+		const { resolveCliEntryCmd }: typeof WorkerClient = require("./subprocess/worker-client");
+		const cmd = resolveCliEntryCmd();
+		if (cmd.length > 1) cmd.splice(1, 0, ...runtimeFlagsForRespawn(process.execArgv));
+		cmd.push(...argv);
+		process.exitCode = await superviseRestarts(cmd, getProgramResumeToken());
+		return;
+	}
+
+	// The user waits on this process (startup, typing, redraws), not on its
+	// workers: on macOS its main thread runs above the default class a busy
+	// machine's builds compete in.
+	if (isProcessEntry) raiseInteractiveQos();
+	// Before anything is spawned: worker subprocesses, shells and tools
+	// inherit the policy, so reads of cloud-only files download everywhere.
+	if (isProcessEntry) materializeDatalessFiles();
+	// Also before anything is spawned: a startup-enabled JSC jitdump stays this process's.
+	if (isProcessEntry) adoptJitDump();
 
 	if (resolvedArgv[0] === "--license") {
 		// Command boundary: bundled notices are read only when requested.
@@ -594,13 +733,8 @@ export async function runCli(argv: string[]): Promise<void> {
 		!process.env.PI_TIMING &&
 		process.stdin.isTTY === true &&
 		process.stdout.isTTY === true &&
-		resolvedArgv.every(arg => PREPAINT_SAFE_FLAGS[arg] === true)
+		(await beginPrepaint(resolvedArgv))
 	) {
-		// Intentional exception to the static-import convention: this latency boundary
-		// keeps the TUI graph out of worker, subcommand, help, and version launches.
-		// Loading it statically would erase the measured cold-start improvement.
-		const { beginStartupComposer, stopPendingStartupComposer } = await import("./modes/startup-composer");
-		beginStartupComposer({ version: VERSION });
 		stopStartupComposer = stopPendingStartupComposer;
 	}
 
@@ -615,10 +749,7 @@ export async function runCli(argv: string[]): Promise<void> {
 	}
 
 	try {
-		const [{ run }, { commands, resolveCliArgv }] = await Promise.all([
-			import("@oh-my-soup/pi-utils/cli"),
-			import("./cli-commands"),
-		]);
+		const { run } = await import("@oh-my-soup/pi-utils/cli");
 		// --help and --version are handled by run() directly; --license returned above.
 		// Everything else that isn't a known subcommand routes to "launch".
 		const resolved = resolveCliArgv(resolvedArgv);

@@ -13,8 +13,8 @@ import { ContextTool } from "@oh-my-soup/pi-coding-agent/tools/insight/increment
 import { visibleLines } from "@oh-my-soup/pi-coding-agent/tools/insight/visible";
 import { ReadTool } from "@oh-my-soup/pi-coding-agent/tools/read";
 import { dispatchXdevTool } from "@oh-my-soup/pi-coding-agent/tools/xdev";
-import { computeFileHash } from "@oh-my-soup/pi-tui/tools/hashline-format";
-import { ToolError } from "@oh-my-soup/pi-tui/tools/tool-errors";
+import { computeFileHash } from "@oh-my-soup/pi-coding-agent/tools/hashline-format";
+import { ToolError } from "@oh-my-soup/pi-coding-agent/tools/tool-errors";
 import { removeSyncWithRetries } from "@oh-my-soup/pi-utils";
 import { SYMLINKS_USABLE } from "../helpers/symlink-support";
 

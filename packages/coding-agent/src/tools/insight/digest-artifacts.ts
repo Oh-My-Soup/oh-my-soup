@@ -1,10 +1,11 @@
 import * as fs from "node:fs/promises";
-import * as path from "node:path";
+import { parseSpillUrl } from "@oh-my-soup/pi-utils";
 import type { ArtifactManagerApi } from "../../session/artifacts";
 import type { ToolSession } from "..";
 import { throwIfAborted, ToolError } from "../tool-errors";
 
-export const digestArtifactPattern = /^artifact:\/\/(?:0|[1-9]\d{0,15})$/;
+/** A bare session spill URL (`local://7.log`): no paths, no selectors. */
+export const digestArtifactPattern = /^local:\/\/(?:0|[1-9]\d{0,15})\.log$/;
 const MAX_BYTES = 8 * 1024 * 1024;
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -19,22 +20,19 @@ function binary(source: string): ToolError {
 }
 
 async function readFile(
-	dir: string,
-	manager: ArtifactManagerApi | null | undefined,
+	manager: ArtifactManagerApi,
 	id: string,
 	source: string,
 	signal?: AbortSignal,
 ): Promise<string> {
-	// A staged write also starts with the id. Only a published session log is a source.
-	const files = await (manager?.listFiles() ?? fs.readdir(dir));
+	// Only the published `<id>.log` is a source; a staged write is `<id>.log.tmp-…`.
+	const file = await manager.getPath(id);
 	throwIfAborted(signal);
-	const prefix = `${id}.`;
-	const name = files.find(file => file.startsWith(prefix) && /^\d+\.[\w-]{1,64}\.log$/.test(file));
-	if (!name) throw new ToolError(`${source} not found. Use a completed artifact from this session.`);
-	const file = path.join(dir, name);
+	if (!file) throw new ToolError(`${source} not found. Use a completed spill from this session.`);
+	const dir = manager.dir;
 	const [root, before] = await Promise.all([fs.lstat(dir), fs.lstat(file, { bigint: true })]);
 	if (!root.isDirectory() || !before.isFile() || before.nlink !== 1n) {
-		throw new ToolError(`${source} must be a regular session artifact without links.`);
+		throw new ToolError(`${source} must be a regular session spill without links.`);
 	}
 	checkSize(source, before.size);
 	const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
@@ -72,30 +70,19 @@ async function readFile(
 /** Never use the URL registry here: another session can own the same numeric id. */
 export async function readDigestArtifact(session: ToolSession, source: string, signal?: AbortSignal): Promise<string> {
 	throwIfAborted(signal);
-	if (!digestArtifactPattern.test(source)) {
-		throw new ToolError("Use a bare session artifact URL such as artifact://0, without paths or selectors.");
+	const id = digestArtifactPattern.test(source) ? parseSpillUrl(source) : undefined;
+	if (id === undefined) {
+		throw new ToolError("Use a bare session spill URL such as local://0.log, without paths or selectors.");
 	}
-	const id = source.slice("artifact://".length);
 	const manager = session.getArtifactManager?.();
-	const dir = manager?.dir ?? session.getArtifactsDir?.();
+	if (!manager) throw new ToolError(`${source} not found. This session has no spill storage.`);
 	let text: string;
-	if (dir) {
-		try {
-			text = await readFile(dir, manager, id, source, signal);
-		} catch (error) {
-			throwIfAborted(signal);
-			if (error instanceof ToolError) throw error;
-			throw new ToolError(`Cannot read ${source}. Use a completed artifact from this session.`);
-		}
-	} else {
-		const content = session.sessionManager?.getArtifactContent?.(id);
-		if (content == null) throw new ToolError(`${source} not found. Use a completed artifact from this session.`);
-		// Each UTF-16 unit accounts for at most three UTF-8 bytes.
-		if (content.length > MAX_BYTES / 3) {
-			checkSize(source, content.length > MAX_BYTES ? content.length : Buffer.byteLength(content));
-		}
-		if (!content.isWellFormed()) throw binary(source);
-		text = content;
+	try {
+		text = await readFile(manager, String(id), source, signal);
+	} catch (error) {
+		throwIfAborted(signal);
+		if (error instanceof ToolError) throw error;
+		throw new ToolError(`Cannot read ${source}. Use a completed spill from this session.`);
 	}
 	throwIfAborted(signal);
 	if (text.includes("\0")) throw binary(source);

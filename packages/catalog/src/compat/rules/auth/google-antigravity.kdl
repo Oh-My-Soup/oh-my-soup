@@ -1,5 +1,6 @@
 auth "google-antigravity" {
 	name "Google Antigravity (Gemini, Claude, GPT-OSS)"
+	connected-name "Google Antigravity"
 	login-warning "Google's Antigravity terms do not allow signing in from third-party tools like oms, and Google has suspended accounts that did (see #18341). If you depend on this Google account, use GEMINI_API_KEY (AI Studio) or google-vertex instead."
 	// AGY's consumer login displays a code on its hosted callback page.
 	paste-code #true

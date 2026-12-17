@@ -39,8 +39,8 @@ allow = [
 # (packages/natives/THIRD-PARTY-NOTICES.txt) rather than globally admitting
 # copyleft dependencies.
 exceptions = [
-    # uluru (via pi-vcs → jj-lib → gix → gix-pack) and challenge-bypass-ristretto
-    # (via pi-natives Celestial Brave PoW) are MPL-2.0: file-level
+    # uluru (via oms-vcs → jj-lib → gix → gix-pack) and challenge-bypass-ristretto
+    # (via oms-natives Celestial Brave PoW) are MPL-2.0: file-level
     # copyleft, satisfied by upstream source availability; no obligations
     # attach to our unmodified use.
     { allow = ["MPL-2.0"], crate = "challenge-bypass-ristretto@2.1.0" },

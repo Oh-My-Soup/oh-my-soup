@@ -14,7 +14,8 @@ import {
 	runRefinementPass,
 } from "../refinement";
 import { convertToLlm } from "../session/messages";
-import { commandConsumed, errorMessage, usage } from "./helpers/parse";
+import { errorMessage } from "@oh-my-soup/pi-utils";
+import { commandConsumed, usage } from "./helpers/parse";
 import type { SlashCommandSpec } from "./types";
 
 export const BUILTIN_REFINE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [

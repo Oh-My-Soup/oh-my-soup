@@ -3,8 +3,6 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-soup/omstype";
-import { PREVIEW_LIMITS } from "@oh-my-soup/pi-tui/render";
-import { getThemeByName } from "@oh-my-soup/pi-tui/theme";
 import { sanitizeText } from "@oh-my-soup/pi-utils";
 import { findSymbol } from "../src/board/boards";
 import { boardSessionFor, overrideBoardRepositoryForTests } from "../src/board/client";
@@ -12,10 +10,11 @@ import { postMentions } from "../src/board/post-rows";
 import { BoardRepository } from "../src/board/repository";
 import { stampMs } from "../src/board/types";
 import { Settings } from "../src/config/settings";
-import { BoardTool, boardToolRenderer, type BoardToolInput, type BoardToolDetails } from "../src/tools/board";
+import { BoardTool, type BoardToolInput, type BoardToolDetails } from "../src/tools/board";
 import { BUILTIN_TOOLS, type ToolSession } from "../src/tools/index";
 import { BUILTIN_TOOL_NAMES } from "../src/tools/builtin-names";
 import { ToolError } from "../src/tools/tool-errors";
+import { boardPresenter } from "../src/ui/tools/board";
 import { seedBoard, testClock, type TestClock } from "./board-fixtures";
 
 let dir: string;
@@ -568,29 +567,33 @@ describe("Board built-in tool", () => {
 			expect(tool.approval({ op })).toBe("write");
 	});
 
-	test("pending, success, and error rendering cannot leak tabs, controls, home paths, or overwide lines", async () => {
-		const theme = await getThemeByName("dark");
-		if (!theme) throw new Error("Dark theme unavailable");
-		const options = { expanded: false, isPartial: false };
+	test("pending, success, and error views cannot leak tabs, controls, home paths, or line breaks", () => {
+		const state = { expanded: false, isPartial: false, argsComplete: true, executionStarted: true };
 		const unsafe = `${os.homedir()}\t\u001b[31munsafe\u0007${"x".repeat(300)}`;
 		const details: BoardToolDetails = { op: "thread" };
 		const content = [{ type: "text", text: Array.from({ length: 30 }, (_, n) => `${n}: ${unsafe}`).join("\n") }];
-		const pending = boardToolRenderer.renderCall({ op: "post", symbol: unsafe }, options, theme).render(70);
-		const success = boardToolRenderer.renderResult({ content, details }, options, theme).render(70);
-		const failed = boardToolRenderer.renderResult({ content, isError: true }, options, theme).render(70);
-		for (const line of [...pending, ...success, ...failed]) {
-			expect(Bun.stringWidth(line)).toBeLessThanOrEqual(70);
-			expect(line).not.toContain("\t");
-			expect(line).not.toContain("\u0007");
-			expect(sanitizeText(line)).not.toContain(os.homedir());
+		const pending = boardPresenter.call?.({ op: "post", symbol: unsafe }, state);
+		const success = boardPresenter.result?.({ content, details }, state);
+		const failed = boardPresenter.result?.({ content, isError: true }, state);
+		for (const view of [pending, success, failed]) {
+			// Labels and terminal facts carry no raw controls; JSON escapes would expose them.
+			const facts = JSON.stringify({ label: view?.label, term: view?.term });
+			expect(facts).not.toContain("\\t");
+			expect(facts).not.toContain("\\u0007");
+			expect(facts).not.toContain("\\u001b");
+			expect(facts).not.toContain(os.homedir().replace(/\\/g, "\\\\"));
 		}
-		expect(sanitizeText(success.join("\n"))).not.toContain(`${PREVIEW_LIMITS.COLLAPSED_ITEMS}:`);
-		const native = boardToolRenderer.describeResult({ content, details }, options);
-		const nativeText = JSON.stringify(native ?? {});
-		expect(nativeText).not.toContain("\\t");
-		expect(nativeText).not.toContain("\\u0007");
-		expect(nativeText).not.toContain(os.homedir().replace(/\\/g, "\\\\"));
-		const nativeError = boardToolRenderer.describeResult({ content, isError: true }, options);
-		expect(nativeError?.tone).toBe("error");
+		const lines = success?.term?.lines;
+		if (!Array.isArray(lines)) throw new Error("Expected board result rows");
+		expect(lines).toHaveLength(30);
+		for (const line of lines) {
+			expect(typeof line).toBe("string");
+			expect(line).not.toMatch(/[\r\n\t]/);
+			expect(sanitizeText(line)).toBe(line);
+		}
+		// The collapsed card clamps below the 30 rows the tool returned.
+		const preview = success?.preview;
+		expect(typeof preview === "object" && "lines" in preview ? preview.lines : undefined).toBeLessThan(30);
+		expect(failed?.tone).toBe("error");
 	});
 });

@@ -50,11 +50,11 @@
 | Local memory embeddings | Mnemopi shares a detached embedding server across processes. | Each OMS process loads its own model. [Slang](docs/mnemosyne-memory-backend.md#optional-local-gpu-embeddings) tries CUDA, Vulkan, Direct3D 12 or WebGPU where available, with automatic fallback to the native BERT CPU encoder. |
 | Background services | A shared daemon handles prediction and blob serving. | Worker threads inside `oms` handle prediction, blob serving, shared LSP routing and Slang inference. Language servers still run separately. |
 | TypeScript and shaders | The native TypeScript server uses `tsc` from TypeScript 7+. | OMS prefers [`tsrs`](docs/lsp-config.md) for TypeScript and JavaScript and can launch `slangd` for `.slang` files. |
-| Patch placement | Hashline edits reject stale anchors and conflicting ranges. | [`pi-edit`](#edit-engine) also checks ambiguous patch placement and suggests candidate lines instead of guessing. |
+| Patch placement | Hashline edits reject stale anchors and conflicting ranges. | [`oms-edit`](#edit-engine) also checks ambiguous patch placement and suggests candidate lines instead of guessing. |
 | Standalone builds | Bun bundles precompiled bytecode. | [Native host builds](#development) compile to machine code ahead of time and trim unused runtime APIs. Cross-compiled releases and Nix still use the JIT. |
 | Distribution | Standalone downloads and npm packages. | [GitHub release binaries](#distribution) only, with a separate AVX2 build for Windows x64. No npm release. |
 
-Comparison: [Oh My Pi 19.6.1](https://github.com/can1357/oh-my-pi/tree/0ba1ad185a1dc7a8950b5afb99832c53c71d184b) and [Oh My Soup 19.0.0](packages/coding-agent/CHANGELOG.md#1900---2026-12-15).
+Comparison: [Oh My Pi 19.7.1](https://github.com/can1357/oh-my-pi/tree/745aa29ba5db65fc6d744c539f344581a7f47d78) and [Oh My Soup 19.7.1](packages/coding-agent/CHANGELOG.md#1971---2026-12-17).
 
 <p align="center">
   <img src="assets/screenshots/01-agent-loop.webp" width="49%" alt="One oms turn: it reads src/http/retry.ts, shows an edit diff adding parseRetryAfter, runs bun test (8 pass, 0 fail) and summarizes the fix.">
@@ -242,7 +242,7 @@ Reference: [disasm](docs/tools/disasm.md), [Binary Ninja backend](docs/tools/dis
 
 ### Edit engine
 
-`pi-edit` refuses ambiguous or unprovable patch placements before writing anything: repeated context, overlapping fuzzy matches, hunks whose order cannot decide placement, and insertions that would move statements to another construct all come back as a refusal listing candidate lines with suggested `@@` anchors, and the file is untouched. A cargo-fuzz workspace (`hashline_semantic`, `hashline_stream`) under `crates/pi-edit/fuzz` checks the hashline parser, streamed previews, and apply atomicity; see [Development](#development).
+`oms-edit` refuses ambiguous or unprovable patch placements before writing anything: repeated context, overlapping fuzzy matches, hunks whose order cannot decide placement, and insertions that would move statements to another construct all come back as a refusal listing candidate lines with suggested `@@` anchors, and the file is untouched. A cargo-fuzz workspace (`hashline_semantic`, `hashline_stream`) under `crates/edit/fuzz` checks the hashline parser, streamed previews, and apply atomicity; see [Development](#development).
 
 ### Distribution
 
@@ -263,7 +263,7 @@ Reference: [disasm](docs/tools/disasm.md), [Binary Ninja backend](docs/tools/dis
 - **GitHub as a filesystem.** `read pr://1428` returns the same shape as `read src/foo.ts`. Diffs, issues, skills, and subagent outputs resolve through the same internal URL schemes every FS tool already accepts.
 - **Merge conflicts as URLs.** Write `@theirs`, `@ours`, or `@base` to `conflict://N` and the file resolves. `conflict://*` for all of them.
 - **Preview, then accept.** `ast_edit` stages structural rewrites as a _(proposed)_ card; a one-line reason written to `xd://resolve` applies them atomically.
-- **Your existing config works.** Rules, skills, and MCP servers are read in place from `.claude`, `.cursor`, `.windsurf`, `.gemini`, `.codex`, `.cline`, `.github/copilot`, and `.vscode`. No migration.
+- **Your existing project config works.** Rules, skills, commands, and MCP servers are read in place from the project files your team already committed: `AGENTS.md`, `CLAUDE.md`, `.claude`, `.codex`, `.opencode`/`opencode.json`, and `.agents`. Other tools' home-directory config is never read; if you relied on it, a one-time prompt offers to copy or symlink it into `~/.oms/agent`.
 - **Time-traveling stream rules.** A regex match on the output aborts the stream mid-token, injects the matching rule, and retries from the same point. Course correction without paying context tax every turn.
 - **Code review with a verdict.** [/review](docs/slash-command-internals.md#15-bundled-command-note-review) spawns reviewer subagents over a branch, commit, or the working tree and ranks findings P0–P3 with confidence; `/annotate` lets you pin notes to diff lines first.
 - **`oms commit`.** Splits unrelated changes into dependency-ordered atomic commits with validated messages; lock files are excluded from analysis.
@@ -471,7 +471,7 @@ bun dev       # run the CLI from source
 | `bun --cwd=packages/coding-agent run build` | Build the host executable at `packages/coding-agent/dist/oms` (`oms.exe` on Windows) with Bun's [ahead-of-time compiler](https://bun.com/docs/compiler/aot), production minification and [unused runtime API trimming](https://bun.com/docs/compiler/size) |
 | `bun run test:rs` | Rust tests (`cargo nextest` plus a doctest pass) |
 | `bun run gen:compat` | Recompile the KDL model-policy tree into `rules.json` |
-| `bash crates/pi-edit/fuzz/run.sh smoke 50` | Regenerate fixture-based edit seeds, sample staging success, and run both coverage-guided fuzz targets |
+| `bash crates/edit/fuzz/run.sh smoke 50` | Regenerate fixture-based edit seeds, sample staging success, and run both coverage-guided fuzz targets |
 
 After `bun setup`, the default binary build requires Bun with `--aot` and `--trim` support. Use Bun canary if your version lacks those flags. Windows builds use Visual Studio C++ Build Tools with the Windows SDK, CMake, Ninja, LLVM and (on x64) NASM. No WSL is required. Run `packages/coding-agent/dist/oms --smoke-test` to check the embedded assets and workers.
 
@@ -483,7 +483,7 @@ Nix users get the pinned toolchains and native build dependencies with `nix deve
 
 The `relay/` submodule holds oms-relay, the collab relay server and browser client. It is private to the Oh My Soup organization: a normal clone skips it, and everything else builds and tests without it. Org members fetch and build it with `bun run relay:init` and `bun run relay:build`.
 
-Edit fuzzing requires `cargo-fuzz`, the repo-pinned nightly from `rust-toolchain.toml` with `rust-src` (`rustup component add rust-src --toolchain <channel>`), and a C++ compiler. On Windows, use Git Bash and add Visual Studio's C++ AddressSanitizer runtime directory to `PATH`. Always invoke the script through `bash`; `bash crates/pi-edit/fuzz/run.sh help` lists every command: `fuzz hashline_semantic 600` (or `hashline_stream`) runs a bounded campaign, `sample semantic --trials 3 --cases 300 --seed 1` reports the staging-success rate, `reduce semantic <artifact>` shrinks a failure into a runnable `.fixture.json`, and `keep semantic <artifact>.min` retains it for replay and promotion into `tests/fixtures/hashline/`.
+Edit fuzzing requires `cargo-fuzz`, the repo-pinned nightly from `rust-toolchain.toml` with `rust-src` (`rustup component add rust-src --toolchain <channel>`), and a C++ compiler. On Windows, use Git Bash and add Visual Studio's C++ AddressSanitizer runtime directory to `PATH`. Always invoke the script through `bash`; `bash crates/edit/fuzz/run.sh help` lists every command: `fuzz hashline_semantic 600` (or `hashline_stream`) runs a bounded campaign, `sample semantic --trials 3 --cases 300 --seed 1` reports the staging-success rate, `reduce semantic <artifact>` shrinks a failure into a runnable `.fixture.json`, and `keep semantic <artifact>.min` retains it for replay and promotion into `tests/fixtures/hashline/`.
 
 Build and smoke-test the distributable Nix package with `nix build .#oms`. Wayland screencast support is off by default (linking libpipewire adds ~750 MB of runtime closure); enable it with `oms.override { withWaylandScreencast = true; }`. Release builds link `pi-natives` with fat LTO; `oms.override { withFatLto = false; }` uses thin LTO for much faster local rebuilds. Rust dependencies and the native addon build in separate derivations, so Rust edits reuse compiled dependencies and TypeScript edits reuse the addon. `nix/bun.nix` is generated only when `bun.lock` changes; releases regenerate it automatically. For dependency changes, run:
 
@@ -541,19 +541,21 @@ Outside `packages/`: [`sdk/`](sdk) holds the Go, Python, and Rust RPC clients, a
 
 | Crate | Description |
 | --- | --- |
-| [pi-natives](crates/pi-natives) | The N-API `cdylib`; aggregates the crates below |
-| [pi-shell](crates/pi-shell) | Embedded bash 5.3 engine (parser, VM, process spawning, sessions), PTY, and process management |
-| [pi-builtins](crates/pi-builtins) | In-process command-line utilities plus process builtins (ps, top, pgrep, pkill, …) |
-| [pi-vfs](crates/pi-vfs) | Virtual filesystem facade for the embedded shell and coreutils |
-| [pi-walker](crates/pi-walker) | Parallel ignore-aware walker, directory-listing cache, glob, and content search for natives and shell |
-| [pi-ast](crates/pi-ast) | tree-sitter summaries and ast-grep rewrites, 50+ grammars |
-| [pi-edit](crates/pi-edit) | Edit engine behind the `edit` tool: hashline/patch modes, streaming previews, atomic apply, fuzz harness |
-| [pi-diff](crates/pi-diff) | jsdiff-compatible Myers diff and structured-patch primitives |
-| [pi-vcs](crates/pi-vcs) | In-process Git and Jujutsu via gitoxide and jj-lib |
-| [pi-iso](crates/pi-iso) | Worktree isolation: APFS clones, reflinks, overlayfs, projfs |
-| [pi-predict](crates/pi-predict) | Prompt-composer word prediction (n-gram, optional SmolLM2, macOS spell checker) |
-| [pi-voice](crates/pi-voice) | Audio capture, Opus, WebRTC |
-| [vendor/](crates/vendor) | Vendored forks including `cfg_aliases`, `napi`, and `tree-sitter-go` |
+| [oms-natives](crates/natives) | The N-API `cdylib`; aggregates the crates below |
+| [oms-shell](crates/shell) | Embedded bash 5.3 engine (parser, VM, process spawning, sessions), PTY, and process management |
+| [oms-builtins](crates/builtins) | In-process command-line utilities plus process builtins (ps, top, pgrep, pkill, …) |
+| [oms-vfs](crates/vfs) | Virtual filesystem facade for the embedded shell and coreutils |
+| [oms-xfs](crates/xfs) | Parallel ignore-aware walker, directory-listing cache, glob, and content search for natives and shell |
+| [oms-ast](crates/ast) | tree-sitter summaries and ast-grep rewrites, 50+ grammars |
+| [oms-edit](crates/edit) | Edit engine behind the `edit` tool: hashline/patch modes, streaming previews, atomic apply, fuzz harness |
+| [oms-diff](crates/diff) | jsdiff-compatible Myers diff and structured-patch primitives |
+| [oms-vcs](crates/vcs) | In-process Git and Jujutsu via gitoxide and jj-lib |
+| [oms-iso](crates/iso) | Worktree isolation: APFS clones, reflinks, overlayfs, projfs |
+| [oms-predict](crates/predict) | Prompt-composer word prediction (n-gram, optional SmolLM2, macOS spell checker) |
+| [oms-voice](crates/voice) | Audio capture, Opus, WebRTC |
+| [oms-web](crates/web) | HTML selection, plain-text/Markdown rendering, and a sans-I/O web reader |
+| [oms-vulkan](crates/vulkan) | Synchronous Vulkan 1.1 compute for the bundled Slang programs (Windows and Linux) |
+| [vendor/](crates/vendor) | Vendored forks including `napi`, `grep-searcher`, and `tree-sitter-go` |
 
 </details>
 
@@ -571,7 +573,7 @@ Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 Oh My Soup is licensed under the [MIT License](LICENSE).
 
 Third-party and vendored code, including the third-party portions identified
-in `crates/pi-builtins/LICENSE`, remains under its respective upstream license.
+in `crates/builtins/LICENSE`, remains under its respective upstream license.
 Each shipped component carries its own `THIRD-PARTY-NOTICES.txt`: the CLI
 (`packages/coding-agent`), the native addon (`packages/natives`), and roboms
 (`python/roboms`). `oms --license` prints the CLI's and the addon's.

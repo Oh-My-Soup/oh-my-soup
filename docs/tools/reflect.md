@@ -19,7 +19,7 @@
 - Tool metadata: `approval = "read"`, `strict = true`, `loadMode = "discoverable"`.
 - The tool is registered only for `memory.backend = "hindsight"` or `"mnemopi"`; it is absent for `"off"` and `"local"`. Hindsight additionally requires a non-empty configured API URL (`isHindsightConfigured(loadHindsightConfig(...))`).
 - In unrestricted sessions with an explicit tool list, registration auto-includes the shared `recall`/`retain`/`reflect` set. Restricted lists are not widened.
-- In an ordinary `tools.xdev` session, discoverable built-ins may be presented as `xd://reflect`; an explicitly requested tool remains top-level.
+- In an ordinary `tools.xdev` session, discoverable built-ins may be presented as `xd://reflect`; with the opt-in `tools.commands` mount (`tools.xdev` off, `bash` active) they are presented as tool commands instead (`reflect --help`, `reflect <args>` in `bash`). An explicitly requested tool remains top-level.
 - Execution is single-shot and emits no progress updates.
 
 ## Inputs

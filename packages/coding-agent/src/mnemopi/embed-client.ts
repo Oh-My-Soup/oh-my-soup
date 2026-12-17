@@ -3,7 +3,7 @@ import { Worker } from "node:worker_threads";
 import { isFastembedModelCached } from "@oh-my-soup/pi-mnemopi/core/fastembed-model-cache";
 import { getMnemopiRuntimeOptions } from "@oh-my-soup/pi-mnemopi/core/runtime-options";
 import { slangLibraryPath } from "@oh-my-soup/pi-mnemopi/core/slang-path";
-import { getFastembedCacheDir, logger, toError, workerHostEntry } from "@oh-my-soup/pi-utils";
+import { $env, getFastembedCacheDir, logger, toError, withTimeout, workerHostEntry } from "@oh-my-soup/pi-utils";
 import { SLANG_EMBED_WORKER_ARG } from "../cli/worker-selectors";
 import { trackDownload } from "../downloads/activity";
 import { GpuIdleTimer } from "../gpu/idle";
@@ -17,13 +17,15 @@ import {
 	SMOKE_TEST_TIMEOUT_MS,
 	type SpawnedSubprocess,
 } from "../subprocess/worker-client";
-import type {
-	MnemopiEmbedModelId,
-	MnemopiEmbedWorkerInbound,
-	MnemopiEmbedWorkerOutbound,
-	SlangWorkerData,
-	SlangWorkerInbound,
-	SlangWorkerOutbound,
+import {
+	MNEMOPI_EMBED_IDLE_MS_ENV,
+	MNEMOPI_EMBED_WORKER_ARG,
+	type MnemopiEmbedModelId,
+	type MnemopiEmbedWorkerInbound,
+	type MnemopiEmbedWorkerOutbound,
+	type SlangWorkerData,
+	type SlangWorkerInbound,
+	type SlangWorkerOutbound,
 } from "./embed-protocol";
 
 export type MnemopiEmbedWorkerHandle = RefCountedWorkerHandle<MnemopiEmbedWorkerInbound, MnemopiEmbedWorkerOutbound>;
@@ -53,11 +55,13 @@ interface KeyedWorker {
 class RetryOnCpu extends Error {}
 
 const EMBED_REQUEST_TIMEOUT_MS = 120_000;
+/**
+ * A first load can include the model download, so this is generous; past it the worker is wedged
+ * (issue #12276). The caller falls back to keyword-only memory and the next load spawns a fresh worker.
+ */
+const EMBED_INIT_TIMEOUT_MS = 15 * 60_000;
 const SLANG_STARTUP_TIMEOUT_MS = 120_000;
 const SLANG_SHUTDOWN_TIMEOUT_MS = 5_000;
-
-/** Keep blocking CPU inference off the agent's event loop. */
-export const MNEMOPI_EMBED_WORKER_ARG = "__oms_worker_mnemopi_embed";
 
 /** The child inherits model download and proxy settings. */
 export function createMnemopiEmbedSubprocess(): SpawnedSubprocess<MnemopiEmbedWorkerOutbound> {
@@ -164,15 +168,18 @@ export class MnemopiEmbedClient {
 	#factory?: WorkerFactory;
 	#requestTimeoutMs: number;
 	#idleMs?: number;
+	#initTimeoutMs: number;
 
 	constructor(
 		factory?: WorkerFactory,
 		requestTimeoutMs = EMBED_REQUEST_TIMEOUT_MS,
-		idleMs: number | undefined = Number(process.env.OMS_MNEMOPI_EMBED_IDLE_MS) || undefined,
+		idleMs: number | undefined = Number($env[MNEMOPI_EMBED_IDLE_MS_ENV]) || undefined,
+		initTimeoutMs = EMBED_INIT_TIMEOUT_MS,
 	) {
 		this.#factory = factory;
 		this.#requestTimeoutMs = requestTimeoutMs;
 		this.#idleMs = idleMs;
+		this.#initTimeoutMs = initTimeoutMs;
 	}
 
 	#worker(model: string, cacheDir: string | undefined, loadedOnly = false): KeyedWorker {
@@ -211,15 +218,24 @@ export class MnemopiEmbedClient {
 		const cached = await isFastembedModelCached(model, cacheDir ?? getFastembedCacheDir());
 		const tracker = cached ? undefined : trackDownload(model.replace(/^fast-/, ""), { detail: "downloading" });
 		try {
-			try {
-				await this.#init(worker);
-			} catch (error) {
-				if (worker.backend !== "auto" || this.#workers.get(worker.key) !== worker) throw error;
-				logger.warn("mnemopi-embed: Slang init failed; using CPU", { model, error: toError(error).message });
-				await this.#disconnect(worker, toError(error));
-				worker.backend = "cpu";
-				await this.#init(worker);
-			}
+			const loading = (async () => {
+				try {
+					await this.#init(worker);
+				} catch (error) {
+					if (worker.backend !== "auto" || this.#workers.get(worker.key) !== worker) throw error;
+					logger.warn("mnemopi-embed: Slang init failed; using CPU", { model, error: toError(error).message });
+					await this.#disconnect(worker, toError(error));
+					worker.backend = "cpu";
+					await this.#init(worker);
+				}
+			})();
+			// A worker that never reports ready must not pin the first turn's recall or the shutdown
+			// consolidation. The catch below drops the wedged worker, so a retry spawns a fresh one.
+			await withTimeout(
+				loading,
+				this.#initTimeoutMs,
+				`mnemopi embed worker did not finish init within ${this.#initTimeoutMs}ms`,
+			);
 			tracker?.done();
 			return { embed: (texts, batchSize) => this.#streamEmbed(model, cacheDir, texts, batchSize) };
 		} catch (cause) {

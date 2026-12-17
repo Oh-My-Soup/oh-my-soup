@@ -9,7 +9,7 @@ import { ModelRegistry } from "@oh-my-soup/pi-coding-agent/config/model-registry
 import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-soup/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-soup/pi-coding-agent/session/session-manager";
-import { getTerminalId } from "@oh-my-soup/pi-tui";
+import { getTerminalId } from "@oh-my-soup/pi-coding-agent/utils/ttyid";
 import { getConfigRootDir, getTerminalSessionsDir, setAgentDir, TempDir } from "@oh-my-soup/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
@@ -94,7 +94,8 @@ describe("SessionManager saved in-memory snapshots", () => {
 			expect(manager.getSessionFile()).toBeUndefined();
 			expect(manager.getSessionDir()).toBe("");
 			expect(manager.isSessionOnDisk()).toBe(false);
-			expect(manager.getArtifactManager()).toBeNull();
+			// Spills go to a session-keyed local root; nothing lands beside the source transcript.
+			expect(manager.getArtifactsDir()).toBeNull();
 			expect(manager.getSessionId()).toBe(source.id);
 			expect(manager.getHeader()?.version).toBe(3);
 			expect(manager.buildSessionContext().messages).toMatchObject([

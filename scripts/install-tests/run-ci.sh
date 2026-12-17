@@ -227,6 +227,12 @@ mkdir -p "$TARBALL_APP_DIR"
       echo "Unexpected @oh-my-soup/omstype probe result: $omstype_probe"
       exit 1
    }
+   # SDK consumers import the package root from the published `src`; any import escaping the tarball fails here.
+   sdk_probe="$(bun -e 'import { z } from "@oh-my-soup/pi-coding-agent"; process.stdout.write(typeof z);')"
+   [ "$sdk_probe" = "object" ] || {
+      echo "Unexpected @oh-my-soup/pi-coding-agent root import probe result: $sdk_probe"
+      exit 1
+   }
    smoke_cli ./node_modules/.bin/oms
 )
 

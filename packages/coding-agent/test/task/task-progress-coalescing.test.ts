@@ -186,7 +186,7 @@ describe("multi-spawn progress coalescing", () => {
 		const tool = await TaskTool.create({
 			cwd: "/tmp",
 			hasUI: false,
-			settings: Settings.isolated({ "async.enabled": true, "task.batch": true }),
+			settings: Settings.isolated({ "task.batch": true }),
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
 			getAgentId: () => null,
@@ -302,7 +302,7 @@ describe("multi-spawn progress coalescing", () => {
 		const tool = await TaskTool.create({
 			cwd: "/tmp",
 			hasUI: false,
-			settings: Settings.isolated({ "async.enabled": true, "task.batch": true }),
+			settings: Settings.isolated({ "task.batch": true }),
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
 			getAgentId: () => null,

@@ -87,7 +87,7 @@ async function parseScriptImports(
 	includeCalls: boolean,
 ): Promise<void> {
 	const { parse } = await loadBabelParser();
-	const plugins: ParserPlugin[] = ["decorators-legacy", "explicitResourceManagement"];
+	const plugins: ParserPlugin[] = ["decorators-legacy"];
 	if (loader !== "jsx") plugins.push("typescript");
 	if (loader !== "ts") plugins.push("jsx");
 	// Never turn error-recovered nodes into evidence. Parse the original syntax,

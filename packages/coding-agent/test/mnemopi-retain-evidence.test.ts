@@ -7,7 +7,8 @@ import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { loadMnemopiConfig } from "../src/mnemopi/config";
 import { evidenceDigest } from "../src/mnemopi/evidence";
-import { loadMnemopi, loadMnemopiCore, MnemopiSessionState } from "../src/mnemopi/state";
+import { loadMnemopi, loadMnemopiCore } from "../src/mnemopi/module";
+import { MnemopiSessionState } from "../src/mnemopi/state";
 import { AgentSession } from "../src/session/agent-session";
 import { SessionManager } from "../src/session/session-manager";
 import type { ToolSession } from "../src/tools";
@@ -129,7 +130,7 @@ describe("structured retain", () => {
 				{ content: "Planetarium lens also has silica.", belief: { ...component, value: "silica" } },
 			],
 		});
-		expect(state.getScopedStats()[0]?.beliefs).toMatchObject({ active: 3, superseded: 1, contradictions: 1 });
+		expect((await state.getScopedStats())[0]?.beliefs).toMatchObject({ active: 3, superseded: 1, contradictions: 1 });
 		const results = await state.collectScopedRecallResults("planetarium");
 		const texts = results.map(row => row.content).join("\n");
 		expect(texts).not.toContain("amber");

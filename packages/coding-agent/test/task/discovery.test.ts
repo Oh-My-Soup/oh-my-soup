@@ -1,54 +1,50 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { disableProvider, enableProvider } from "@oh-my-soup/pi-coding-agent/capability";
 import { clearCache as clearFsCache } from "@oh-my-soup/pi-coding-agent/capability/fs";
 import { clearAgentPluginRootCache } from "@oh-my-soup/pi-coding-agent/discovery/agent-plugin-format";
+import { clearClaudePluginRootsCache, injectPluginDirRoots } from "@oh-my-soup/pi-coding-agent/discovery/helpers";
 import {
 	clearOmsExtensionCliRoots,
 	injectOmsExtensionCliRoots,
 } from "@oh-my-soup/pi-coding-agent/discovery/oms-extension-roots";
-import { clearClaudePluginRootsCache, injectPluginDirRoots } from "@oh-my-soup/pi-coding-agent/discovery/helpers";
+import * as agentParser from "@oh-my-soup/pi-coding-agent/task/agents";
 import { discoverAgents } from "@oh-my-soup/pi-coding-agent/task/discovery";
+import { createAgentFileCache } from "@oh-my-soup/pi-coding-agent/task/discovery-cache";
 import { removeWithRetries } from "@oh-my-soup/pi-utils";
 
-const OMS_AGENT_MD = [
-	"---",
-	"name: oms-test-agent",
-	"description: OMS-native test agent.",
-	"---",
-	"You are an OMS task agent.",
-].join("\n");
+function markdown(
+	name: string,
+	description: string,
+	body: string,
+	model?: string,
+	tools?: string,
+	skills?: string,
+): string {
+	const fields = [`name: ${name}`, `description: ${description}`];
+	if (model) fields.push(`model: ${model}`);
+	if (tools) fields.push(`tools: ${tools}`);
+	if (skills) fields.push(`skills: ${skills}`);
+	return ["---", ...fields, "---", body].join("\n");
+}
 
-const OMS_PLUGIN_AGENT_MD = [
-	"---",
-	"name: loom-verify-spec",
-	"description: Plugin-shipped verification agent.",
-	"---",
-	"You verify the loom spec.",
-].join("\n");
+const OMS_AGENT_MD = markdown("oms-test-agent", "OMS-native test agent.", "You are an OMS task agent.");
+const CLAUDE_AGENT_MD = markdown("cc-test-agent", "Claude Code agent.", "body", "sonnet", "Read, Grep");
 
-const CLAUDE_AGENT_MD = [
-	"---",
-	"name: cc-test-agent",
-	"description: Test Claude Code agent.",
-	"tools: Read, Grep, Glob, Bash",
-	"model: sonnet",
-	"color: purple",
-	"---",
-	"You are a Claude Code custom subagent.",
-].join("\n");
+async function writeAgent(root: string, name: string, body: string): Promise<void> {
+	await Bun.write(path.join(root, "agents", `${name}.md`), body);
+}
 
 async function writeOmsPluginAgent(home: string): Promise<void> {
 	const userPluginsRoot = path.join(home, ".oms", "plugins");
 	const pluginRoot = path.join(userPluginsRoot, "node_modules", "loom");
-	await fs.mkdir(path.join(pluginRoot, "agents"), { recursive: true });
-	await fs.writeFile(
+	await Bun.write(
 		path.join(pluginRoot, "package.json"),
 		JSON.stringify({ name: "loom", version: "1.0.0", oms: { version: "1.0.0" } }),
 	);
-	await fs.writeFile(
+	await Bun.write(
 		path.join(userPluginsRoot, "package.json"),
 		JSON.stringify({
 			name: "oms-plugins-root",
@@ -56,11 +52,7 @@ async function writeOmsPluginAgent(home: string): Promise<void> {
 			dependencies: { loom: "1.0.0" },
 		}),
 	);
-	await fs.writeFile(path.join(pluginRoot, "agents", "loom-verify-spec.md"), OMS_PLUGIN_AGENT_MD);
-}
-
-function agentMd(name: string, model: string): string {
-	return ["---", `name: ${name}`, `description: ${name} probe.`, `model: ${model}`, "---", `body ${name}`].join("\n");
+	await writeAgent(pluginRoot, "loom-verify-spec", markdown("loom-verify-spec", "Plugin agent.", "Verify the spec."));
 }
 
 // Register an oms-installed marketplace plugin via the OMS plugin registry
@@ -75,35 +67,24 @@ async function writeOmsMarketplacePlugin(
 		agentName: string;
 		model: string;
 		manifest: "oms" | "claude" | "both" | "none";
+		tools?: string;
+		skills?: string;
 	},
 ): Promise<void> {
 	const pluginRoot = path.join(home, "marketplace-cache", options.agentName);
-	await fs.mkdir(path.join(pluginRoot, "agents"), { recursive: true });
-	await fs.writeFile(
-		path.join(pluginRoot, "agents", `${options.agentName}.md`),
-		agentMd(options.agentName, options.model),
-	);
-
-	const wantsOms = options.manifest === "oms" || options.manifest === "both";
-	const wantsClaude = options.manifest === "claude" || options.manifest === "both";
-	if (wantsOms) {
-		await fs.mkdir(path.join(pluginRoot, ".oms-plugin"), { recursive: true });
-		await fs.writeFile(
-			path.join(pluginRoot, ".oms-plugin", "plugin.json"),
-			JSON.stringify({ name: options.agentName }),
-		);
-	}
-	if (wantsClaude) {
-		await fs.mkdir(path.join(pluginRoot, ".claude-plugin"), { recursive: true });
-		await fs.writeFile(
-			path.join(pluginRoot, ".claude-plugin", "plugin.json"),
-			JSON.stringify({ name: options.agentName }),
-		);
+	const { agentName, manifest, model, tools, skills } = options;
+	await writeAgent(pluginRoot, agentName, markdown(agentName, "Plugin probe.", "body", model, tools, skills));
+	for (const dialect of ["oms", "claude"]) {
+		if (manifest === dialect || manifest === "both") {
+			await Bun.write(
+				path.join(pluginRoot, `.${dialect}-plugin`, "plugin.json"),
+				JSON.stringify({ name: agentName }),
+			);
+		}
 	}
 
 	const registryDir = path.join(home, ".oms", "plugins");
-	await fs.mkdir(registryDir, { recursive: true });
-	await fs.writeFile(
+	await Bun.write(
 		path.join(registryDir, "installed_plugins.json"),
 		JSON.stringify({
 			version: 1,
@@ -138,12 +119,12 @@ describe("discoverAgents", () => {
 
 	test("loads OMS agents but skips Claude Code custom agents", async () => {
 		await fs.mkdir(path.join(projectDir, ".oms", "agents"), { recursive: true });
-		await fs.writeFile(path.join(projectDir, ".oms", "agents", "oms-test-agent.md"), OMS_AGENT_MD);
+		await Bun.write(path.join(projectDir, ".oms", "agents", "oms-test-agent.md"), OMS_AGENT_MD);
 
 		await fs.mkdir(path.join(tempHome, ".claude", "agents"), { recursive: true });
-		await fs.writeFile(path.join(tempHome, ".claude", "agents", "user-cc-test-agent.md"), CLAUDE_AGENT_MD);
+		await Bun.write(path.join(tempHome, ".claude", "agents", "user-cc-test-agent.md"), CLAUDE_AGENT_MD);
 		await fs.mkdir(path.join(projectDir, ".claude", "agents"), { recursive: true });
-		await fs.writeFile(path.join(projectDir, ".claude", "agents", "project-cc-test-agent.md"), CLAUDE_AGENT_MD);
+		await Bun.write(path.join(projectDir, ".claude", "agents", "project-cc-test-agent.md"), CLAUDE_AGENT_MD);
 
 		const { agents, projectAgentsDir } = await discoverAgents(projectDir, tempHome);
 		const names = agents.map(agent => agent.name);
@@ -153,23 +134,73 @@ describe("discoverAgents", () => {
 		expect(projectAgentsDir).toBe(path.join(projectDir, ".oms", "agents"));
 	});
 
-	test("loads agents from OMS npm plugins under <home>/.oms/plugins/node_modules", async () => {
-		await writeOmsPluginAgent(tempHome);
+	test("reuses a persisted parse, but reparses a same-size edit with a restored mtime", async () => {
+		const file = path.join(projectDir, "probe.md");
+		const snapshot = path.join(tempHome, "cache", "agents.bin");
+		const mtime = new Date("2024-01-01T00:00:00Z");
+		await Bun.write(file, OMS_AGENT_MD);
+		await fs.utimes(file, mtime, mtime);
 
-		const { agents } = await discoverAgents(projectDir, tempHome);
-		const names = agents.map(agent => agent.name);
+		const cold = createAgentFileCache(snapshot);
+		const original = await cold.load(file, "project");
+		await cold.save();
 
-		expect(names).toContain("loom-verify-spec");
+		const parse = spyOn(agentParser, "parseAgent");
+		try {
+			const warm = createAgentFileCache(snapshot);
+			expect(await warm.load(file, "project")).toEqual(original);
+			expect(parse).not.toHaveBeenCalled();
+
+			// The cache signature includes ctimeNs. The same-size edit only shows up
+			// through ctime, so wait until the clock has ticked past the ctime baked
+			// into the persisted signature before making the edit.
+			const signedStat = await fs.stat(file, { bigint: true });
+			for (let i = 0; i < 500; i++) {
+				await fs.utimes(file, mtime, mtime);
+				if ((await fs.stat(file, { bigint: true })).ctimeNs !== signedStat.ctimeNs) break;
+				await Bun.sleep(2);
+			}
+			expect((await fs.stat(file, { bigint: true })).ctimeNs).not.toBe(signedStat.ctimeNs);
+
+			await Bun.write(file, OMS_AGENT_MD.replace("You are", "You use"));
+			await fs.utimes(file, mtime, mtime);
+			const edited = createAgentFileCache(snapshot);
+			expect((await edited.load(file, "project"))?.systemPrompt).toBe("You use an OMS task agent.");
+			expect(parse).toHaveBeenCalledTimes(1);
+
+			await Bun.write(snapshot, "not a cache");
+			const corrupt = createAgentFileCache(snapshot);
+			expect((await corrupt.load(file, "project"))?.systemPrompt).toBe("You use an OMS task agent.");
+			expect(parse).toHaveBeenCalledTimes(2);
+		} finally {
+			parse.mockRestore();
+		}
 	});
 
-	test("excludes OMS npm plugin agents when oms-plugins is disabled", async () => {
+	test("rescans additions and removals and promotes the next definition of the same name", async () => {
+		const dir = path.join(projectDir, ".oms", "agents");
+		const first = path.join(dir, "01-primary.md");
+		await fs.mkdir(dir, { recursive: true });
+		await Bun.write(first, OMS_AGENT_MD);
+		await Bun.write(path.join(dir, "02-fallback.md"), OMS_AGENT_MD.replace("You are", "You were"));
+
+		const before = await discoverAgents(projectDir, tempHome);
+		expect(before.agents.find(agent => agent.name === "oms-test-agent")?.filePath).toBe(first);
+
+		await fs.unlink(first);
+		await Bun.write(path.join(dir, "03-new.md"), OMS_AGENT_MD.replace("oms-test-agent", "oms-new-agent"));
+		const after = await discoverAgents(projectDir, tempHome);
+		expect(after.agents.find(agent => agent.name === "oms-test-agent")?.systemPrompt).toBe(
+			"You were an OMS task agent.",
+		);
+		expect(after.agents.some(agent => agent.name === "oms-new-agent")).toBe(true);
+	});
+
+	test.each([true, false])("discovers npm plugin agents only when oms-plugins=%s", async enabled => {
 		await writeOmsPluginAgent(tempHome);
-		disableProvider("oms-plugins");
-
+		if (!enabled) disableProvider("oms-plugins");
 		const { agents } = await discoverAgents(projectDir, tempHome);
-		const names = agents.map(agent => agent.name);
-
-		expect(names).not.toContain("loom-verify-spec");
+		expect(agents.some(agent => agent.name === "loom-verify-spec")).toBe(enabled);
 	});
 
 	test("CLI extension agents win over project `extensions:` settings on dedup", async () => {
@@ -179,27 +210,39 @@ describe("discoverAgents", () => {
 		// the skills/hooks/tools surface in discovery/oms-plugins.ts.
 		const cliExt = path.join(tempHome, "cli-ext");
 		const projectExt = path.join(tempHome, "project-ext");
-		await fs.mkdir(path.join(cliExt, "agents"), { recursive: true });
-		await fs.mkdir(path.join(projectExt, "agents"), { recursive: true });
-		await fs.writeFile(
-			path.join(cliExt, "agents", "collide.md"),
-			["---", "name: collide", "description: from-cli", "---", "cli body"].join("\n"),
-		);
-		await fs.writeFile(
-			path.join(projectExt, "agents", "collide.md"),
-			["---", "name: collide", "description: from-project-settings", "---", "project body"].join("\n"),
-		);
-
-		await fs.mkdir(path.join(projectDir, ".oms"), { recursive: true });
-		await fs.writeFile(path.join(projectDir, ".oms", "settings.json"), JSON.stringify({ extensions: [projectExt] }));
+		await writeAgent(cliExt, "collide", markdown("collide", "from-cli", "cli body"));
+		await writeAgent(projectExt, "collide", markdown("collide", "from-project-settings", "project body"));
+		await Bun.write(path.join(projectDir, ".oms", "settings.json"), JSON.stringify({ extensions: [projectExt] }));
 		injectOmsExtensionCliRoots([cliExt], tempHome, projectDir);
 
 		const { agents } = await discoverAgents(projectDir, tempHome);
 		const collide = agents.find(agent => agent.name === "collide");
 
-		expect(collide).toBeDefined();
 		expect(collide?.description).toBe("from-cli");
 		expect(collide?.filePath).toBe(path.join(cliExt, "agents", "collide.md"));
+	});
+
+	// An extension package keeps the OMS dialect, but Claude Code's `skills` preloads skills rather than limiting them,
+	// so a package whose manifest declares the Claude format drops it as a Claude plugin root does.
+	test.each([
+		{ manifest: "none", expectedSkills: ["alpha", "review-*"] },
+		{ manifest: "claude", expectedSkills: undefined },
+	] as const)("an extension package's agent keeps `skills` unless its manifest is Claude's ($manifest)", async row => {
+		const ext = path.join(tempHome, "skills-ext");
+		await writeAgent(
+			ext,
+			"ext-probe",
+			markdown("ext-probe", "Extension probe.", "body", undefined, undefined, "alpha, review-*"),
+		);
+		if (row.manifest === "claude") {
+			await Bun.write(path.join(ext, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "skills-ext" }));
+		}
+		injectOmsExtensionCliRoots([ext], tempHome, projectDir);
+
+		const { agents } = await discoverAgents(projectDir, tempHome);
+		const found = agents.find(agent => agent.name === "ext-probe");
+		if (!found) throw new Error("Expected extension package agent");
+		expect(found.skills).toEqual(row.expectedSkills && [...row.expectedSkills]);
 	});
 
 	test("explicit-only CLI roots expose only explicitly named package agents", async () => {
@@ -211,14 +254,9 @@ describe("discoverAgents", () => {
 			[explicitExt, "explicit-agent"],
 			[settingsExt, "settings-agent"],
 		] as const) {
-			await fs.mkdir(path.join(root, "agents"), { recursive: true });
-			await fs.writeFile(
-				path.join(root, "agents", `${name}.md`),
-				["---", `name: ${name}`, `description: ${name}`, "---", `${name} body`].join("\n"),
-			);
+			await writeAgent(root, name, markdown(name, name, "body"));
 		}
-		await fs.mkdir(path.join(projectDir, ".oms"), { recursive: true });
-		await fs.writeFile(path.join(projectDir, ".oms", "settings.json"), JSON.stringify({ extensions: [settingsExt] }));
+		await Bun.write(path.join(projectDir, ".oms", "settings.json"), JSON.stringify({ extensions: [settingsExt] }));
 		await writeOmsPluginAgent(tempHome);
 
 		injectOmsExtensionCliRoots([staleExt], tempHome, projectDir);
@@ -231,21 +269,14 @@ describe("discoverAgents", () => {
 		const names = agents.map(agent => agent.name);
 
 		expect(names).toContain("explicit-agent");
-		expect(names).not.toEqual(expect.arrayContaining(["stale-agent", "settings-agent", "loom-verify-spec"]));
+		for (const name of ["stale-agent", "settings-agent", "loom-verify-spec"]) expect(names).not.toContain(name);
 	});
 
-	test("discovers agents from a --plugin-dir root with the foreign claude-plugins opt-in off (#11151)", async () => {
+	test("discovers agents from a user-scope --plugin-dir root (#11151)", async () => {
 		// `--plugin-dir` roots ride the shared plugin registry as user-scope, origin
-		// "plugin-dir" entries. The claude-plugins foreign opt-in is off by default, so
-		// gating user-scope roots purely on scope (as before) dropped these agents.
+		// "plugin-dir" entries; user-scope roots must not be dropped.
 		const pluginDir = path.join(tempHome, "my-plugin");
-		await fs.mkdir(path.join(pluginDir, "agents"), { recursive: true });
-		await fs.writeFile(
-			path.join(pluginDir, "agents", "plugin-dir-agent.md"),
-			["---", "name: plugin-dir-agent", "description: agent shipped in a --plugin-dir plugin.", "---", "body"].join(
-				"\n",
-			),
-		);
+		await writeAgent(pluginDir, "plugin-dir-agent", markdown("plugin-dir-agent", "Explicit plugin agent.", "body"));
 		await injectPluginDirRoots(tempHome, [pluginDir], projectDir);
 
 		const { agents } = await discoverAgents(projectDir, tempHome);
@@ -254,55 +285,43 @@ describe("discoverAgents", () => {
 		expect(names).toContain("plugin-dir-agent");
 	});
 
-	test("honors model frontmatter of OMS-native oms-installed marketplace plugin agents (#12028)", async () => {
-		// oms-installed marketplace plugins ride the shared plugin registry as
-		// origin "oms" roots. An OMS-native package (no Claude manifest) uses OMS
-		// model selectors, so `model:` must survive discovery.
-		enableProvider("claude-plugins");
-		await writeOmsMarketplacePlugin(tempHome, {
-			agentName: "oms-probe",
-			model: '["@advisor", "@smol"]',
-			manifest: "none",
-		});
-
-		const { agents } = await discoverAgents(projectDir, tempHome);
-		const agent = agents.find(candidate => candidate.name === "oms-probe");
-
-		expect(agent).toBeDefined();
-		expect(agent?.model).toEqual(["@advisor", "@smol"]);
-	});
-
-	test("drops model frontmatter of a Claude-format plugin installed via the OMS registry (#12031 review)", async () => {
-		// origin "oms" but a `.claude-plugin` package: its `model: sonnet` is a
-		// Claude alias, not an OMS selector, so it must still be stripped.
-		enableProvider("claude-plugins");
-		await writeOmsMarketplacePlugin(tempHome, {
-			agentName: "claude-probe",
-			model: "sonnet",
+	// oms-installed marketplace plugins use their manifest dialect, not the install origin (#12028, #12031).
+	// Claude Code's `skills` preloads skills rather than limiting them, so only the Claude dialect drops it.
+	const requestedTools = "Read, WebFetch, TodoWrite, AskUserQuestion, MultiEdit, Agent";
+	const skillsAllowlist = ["alpha", "review-*"];
+	test.each([
+		{ manifest: "none", expectedModel: ["@advisor", "@smol"], expectedSkills: skillsAllowlist },
+		{ manifest: "both", expectedModel: ["@advisor", "@smol"], expectedSkills: skillsAllowlist },
+		{
 			manifest: "claude",
-		});
-
-		const { agents } = await discoverAgents(projectDir, tempHome);
-		const agent = agents.find(candidate => candidate.name === "claude-probe");
-
-		expect(agent).toBeDefined();
-		expect(agent?.model).toBeUndefined();
-	});
-
-	test("honors model frontmatter when a plugin declares both OMS and Claude manifests (#12031 review)", async () => {
-		// `.oms-plugin/plugin.json` wins over a sibling `.claude-plugin/plugin.json`,
-		// mirroring the MCP-config precedence, so OMS selectors survive.
+			expectedModel: undefined,
+			expectedTools: ["read", "todo", "ask", "edit", "task"],
+			spawns: "*",
+			expectedSkills: undefined,
+		},
+		{
+			manifest: "oms",
+			expectedModel: ["@advisor", "@smol"],
+			expectedTools: ["read", "WebFetch", "TodoWrite", "AskUserQuestion", "MultiEdit", "Agent"],
+			expectedSkills: skillsAllowlist,
+		},
+	] as const)("applies the marketplace agent dialect for $manifest", async row => {
 		enableProvider("claude-plugins");
 		await writeOmsMarketplacePlugin(tempHome, {
-			agentName: "hybrid-probe",
-			model: '["@advisor", "@smol"]',
-			manifest: "both",
+			agentName: "probe",
+			manifest: row.manifest,
+			model: row.manifest === "claude" ? "sonnet" : '["@advisor", "@smol"]',
+			tools: "expectedTools" in row ? requestedTools : undefined,
+			skills: skillsAllowlist.join(", "),
 		});
-
 		const { agents } = await discoverAgents(projectDir, tempHome);
-		const agent = agents.find(candidate => candidate.name === "hybrid-probe");
-
-		expect(agent).toBeDefined();
-		expect(agent?.model).toEqual(["@advisor", "@smol"]);
+		const found = agents.find(agent => agent.name === "probe");
+		if (!found) throw new Error("Expected marketplace agent");
+		expect(found.model).toEqual(row.expectedModel && [...row.expectedModel]);
+		expect(found.skills).toEqual(row.expectedSkills);
+		if (row.expectedTools) {
+			expect(found.tools).toEqual([...row.expectedTools]);
+			expect(found.spawns).toBe("spawns" in row ? row.spawns : undefined);
+		}
 	});
 });

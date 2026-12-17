@@ -80,6 +80,8 @@ export interface CollabHostSnapshot {
 	relayConnected: boolean;
 	/** Whether a host-side question is waiting for an answer a writable guest could give. */
 	inputRequired: boolean;
+	/** Most urgent pending request (approval, ask, then dialog); null for none, absent if unknown. */
+	inputKind?: CollabInputKind | null;
 	/**
 	 * Whether the session is running a turn: streaming a response or executing
 	 * tools. A poller watching this fall from `true` to `false` sees the host
@@ -207,6 +209,9 @@ function tokenMatches(expected: string, presented: unknown): boolean {
 	return crypto.timingSafeEqual(a, b);
 }
 
+/** What a pending mirrored request asks of a writer, most urgent first: a permission, a question, any other dialog. */
+export type CollabInputKind = "approval" | "ask" | "dialog";
+
 function isAccess(value: unknown): value is CollabAccess {
 	return value === "view" || value === "control";
 }
@@ -238,7 +243,7 @@ function parseSnapshot(raw: unknown): CollabHostSnapshot | null {
 	// (`null`) rather than rejecting an otherwise healthy host.
 	if (host.busy !== undefined && host.busy !== null && typeof host.busy !== "boolean") return null;
 	if (!isAccess(host.access)) return null;
-	return {
+	const snapshot: CollabHostSnapshot = {
 		instanceId: host.instanceId,
 		generation: host.generation,
 		pid: host.pid,
@@ -253,6 +258,17 @@ function parseSnapshot(raw: unknown): CollabHostSnapshot | null {
 		busy: typeof host.busy === "boolean" ? host.busy : null,
 		access: host.access,
 	};
+	// `inputKind` was added like `busy`: absent from older hosts, and an unknown kind is left out
+	// rather than rejecting the host.
+	if (
+		host.inputKind === "approval" ||
+		host.inputKind === "ask" ||
+		host.inputKind === "dialog" ||
+		host.inputKind === null
+	) {
+		snapshot.inputKind = host.inputKind;
+	}
+	return snapshot;
 }
 
 function boundField(value: string): string {

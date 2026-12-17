@@ -38,8 +38,6 @@ describe("bash skill URLs through the shell filesystem", () => {
 			skills: [skill],
 			getSessionFile: () => null,
 			settings: Settings.isolated({
-				"async.enabled": false,
-				"bash.autoBackground.enabled": false,
 				"bashInterceptor.enabled": false,
 			}),
 			getClientBridge: () => undefined,

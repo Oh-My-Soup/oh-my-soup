@@ -60,7 +60,11 @@ describe("subagent session notes recovery", () => {
 		registerChild(child);
 		const router = InternalUrlRouter.instance();
 		const readNotes = async () =>
-			JSON.parse((await router.resolve("agent://Worker?view=notes", { settings: parentSession.settings })).content);
+			JSON.parse(
+				(
+					await router.resolve("agent://Worker?view=notes", { settings: parentSession.settings })
+				).content.toString(),
+			);
 		expect(await readNotes()).toEqual([]);
 		await childNotes.execute("base", { op: "set", key: "command", text: "child command" });
 		const root = child.getLeafId()!;
@@ -70,7 +74,7 @@ describe("subagent session notes recovery", () => {
 		await childNotes.execute("update", { op: "set", key: "command", text: "child replacement" });
 		expect(await readNotes()).toEqual([{ key: "command", text: "child replacement" }]);
 		const stamped = await router.resolve("agent://Worker?view=notes");
-		expect(JSON.parse(stamped.content)[0]).toHaveProperty("updatedAt");
+		expect(JSON.parse(stamped.content.toString())[0]).toHaveProperty("updatedAt");
 		await childNotes.execute("delete", { op: "delete", key: "command" });
 		expect(await readNotes()).toEqual([]);
 		await childNotes.execute("new", { op: "set", key: "next", text: "temporary" });
@@ -106,7 +110,7 @@ describe("subagent session notes recovery", () => {
 			sessionFile: rootFile,
 			settings: Settings.isolated({ "notes.timestamps": false }),
 		});
-		expect(JSON.parse(resource.content)).toEqual([{ key: "command", text: "bun run serve --port 8123" }]);
+		expect(JSON.parse(resource.content.toString())).toEqual([{ key: "command", text: "bun run serve --port 8123" }]);
 		expect(resource.sourcePath).toBe(childFile);
 		expect(await Bun.file(childFile).text()).toBe(before);
 	});
@@ -136,7 +140,7 @@ describe("subagent session notes recovery", () => {
 				sessionFile: roots[index],
 				settings: Settings.isolated({ "notes.timestamps": false }),
 			});
-			expect(JSON.parse(resource.content)).toEqual([{ key: "root", text: label }]);
+			expect(JSON.parse(resource.content.toString())).toEqual([{ key: "root", text: label }]);
 		}
 	});
 

@@ -1,63 +1,42 @@
+import * as os from "node:os";
 import { logger } from "@oh-my-soup/pi-utils";
+import { daemonClient } from "../daemon/client";
+import {
+	decodeMessage,
+	encodeMessage,
+	FrameDecoder,
+	FrameWriter,
+	SPEECH_MODULE_KIND,
+	type SpeechFlavor,
+	speechUnitKey,
+	speechUnitParams,
+} from "../daemon/modules/speech-frames";
+import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../daemon/protocol";
 import { ModelDownloadActivity, type ModelLoadProgressEvent } from "../downloads/model-downloads";
-import { GpuIdleTimer } from "../gpu/idle";
-import { tinyModelEnvKey } from "../tiny/title-client";
+import { gpuIdleMs } from "../gpu/idle";
+import { tinyWorkerEnv } from "../tiny/title-client";
 import { safeSend } from "../utils/ipc";
 import {
-	createUnavailableWorker,
 	createWorkerHandle,
-	logWorkerMessage,
 	type RefCountedWorkerHandle,
+	resolveWorkerSpawnCmd,
 	type SpawnedSubprocess,
-	spawnWorkerOrUnavailable,
-	type WorkerLogMessage,
 } from "./worker-client";
 
 /**
- * Shared parent-side plumbing for the warm, ref-counted model workers (speech-
- * to-text and text-to-speech): subprocess wrapping, lazy (re)spawn keyed on the
- * tiny-model env, pending-request bookkeeping that keeps the worker referenced
- * only while work is in flight, progress fan-out, model downloads, and teardown.
- * Each client keeps its own request kinds, streaming, and message semantics.
+ * Client-side plumbing for the warm model workers (speech-to-text and
+ * text-to-speech). The worker process lives in the oms daemon's `speech`
+ * module, keyed on the tiny-model device/dtype env and shared by every
+ * session; this host opens (find-or-start) that unit, attaches a tunnel, and
+ * speaks the binary frame protocol over it. It owns pending-request
+ * bookkeeping, progress fan-out, model downloads, and teardown; each client
+ * keeps its own request kinds, streaming, and message semantics.
+ *
+ * The host holds its lease only while work is in flight, so the unit's idle
+ * window (the GPU idle setting) frees the device once no session uses it.
  */
 
-/** Outcome of a {@link ModelWorkerHost.downloadModel} request. */
-export interface ModelDownloadResult {
-	ok: boolean;
-	error?: string;
-}
-
-export interface ModelDownloadOptions<Progress> {
-	signal?: AbortSignal;
-	onProgress?: (event: Progress) => void;
-}
-
-/** Pending model download, owned and settled by the host. */
-export interface ModelDownloadRequest<Key extends string> {
-	kind: "download";
-	modelKey: Key;
-	resolve: (result: ModelDownloadResult) => void;
-}
-
-/** Worker messages left for the client once the host consumed log/progress/pong/downloaded. */
-export type ModelWorkerMessage<Outbound> = Exclude<Outbound, { type: "log" | "progress" | "pong" | "downloaded" }>;
-
-export interface ModelWorkerHostOptions<Inbound, Outbound, Request> {
-	/** Log/error prefix, e.g. `"stt"`. */
-	name: string;
-	spawnWorker: () => RefCountedWorkerHandle<Inbound, Outbound>;
-	/** Display label for a model key in the download registry. */
-	modelLabel: (modelKey: string) => string;
-	handleMessage: (message: ModelWorkerMessage<Outbound>) => void;
-	/** Settle a client request when the worker is torn down (`terminated`) or faults. */
-	failRequest: (request: Request, error: Error, terminated: boolean) => void;
-	/** Whether work tracked outside the pending map (live streams) is active. */
-	hasStreams?: () => boolean;
-	/** Fail work tracked outside the pending map when the worker goes away. */
-	failStreams?: (error: Error) => void;
-}
-
-/** Wrap a spawned subprocess as a ref-counted handle sending over `safeSend`. */
+/** Wrap a spawned per-process worker as a ref-counted handle sending over `safeSend`. */
 export function wrapRefCountedSubprocess<Inbound, Outbound>(
 	spawned: SpawnedSubprocess<Outbound>,
 	label: string,
@@ -82,24 +61,70 @@ export function wrapRefCountedSubprocess<Inbound, Outbound>(
 	};
 }
 
-/** Spawn a ref-counted worker, degrading to an inline unavailable stub when the subprocess cannot start. */
-export function spawnRefCountedWorker<Inbound extends { type: string; id: string }, Outbound extends { type: string }>(
-	createSubprocess: () => SpawnedSubprocess<Outbound>,
-	label: string,
-	warnMessage: string,
-): RefCountedWorkerHandle<Inbound, Outbound> {
-	return spawnWorkerOrUnavailable(
-		() => wrapRefCountedSubprocess<Inbound, Outbound>(createSubprocess(), label),
-		error => ({ ...createUnavailableWorker<Inbound, Outbound>(error), ref() {}, unref() {} }),
-		warnMessage,
-	);
+/** Outcome of a {@link ModelWorkerHost.downloadModel} request. */
+export interface ModelDownloadResult {
+	ok: boolean;
+	error?: string;
 }
 
-function isDownloadRequest<Key extends string, Request extends { kind: string }>(
-	request: Request | ModelDownloadRequest<Key>,
-): request is ModelDownloadRequest<Key> {
-	return request.kind === "download";
+export interface ModelDownloadOptions<Progress> {
+	signal?: AbortSignal;
+	onProgress?: (event: Progress) => void;
 }
+
+/** Pending model download, owned and settled by the host. */
+export interface ModelDownloadRequest<Key extends string> {
+	kind: "download";
+	modelKey: Key;
+	resolve: (result: ModelDownloadResult) => void;
+}
+
+/** Pending readiness probe, owned and settled by the host. */
+export interface PingRequest {
+	kind: "ping";
+	resolve: () => void;
+	reject: (error: Error) => void;
+}
+
+/** Worker messages left for the client once the host consumed progress/pong/downloaded. */
+export type ModelWorkerMessage<Outbound> = Exclude<Outbound, { type: "log" | "progress" | "pong" | "downloaded" }>;
+
+/** Ordered sender bound to one tunnel; messages sent before it connects are delivered once it does. */
+export interface ModelWorkerSender<Inbound> {
+	send(message: Inbound): void;
+}
+
+export interface ModelWorkerHostOptions<Outbound, Request> {
+	/** Log/error prefix and unit flavor. */
+	name: SpeechFlavor;
+	/** Hidden CLI selector that boots the worker (`STT_WORKER_ARG` / `TTS_WORKER_ARG`). */
+	workerArg: string;
+	/** Display label for a model key in the download registry. */
+	modelLabel: (modelKey: string) => string;
+	handleMessage: (message: ModelWorkerMessage<Outbound>) => void;
+	/** Settle a client request when the host is torn down (`terminated`) or the worker connection fails. */
+	failRequest: (request: Request, error: Error, terminated: boolean) => void;
+	/** Whether work tracked outside the pending map (live streams) is active. */
+	hasStreams?: () => boolean;
+	/** Fail work tracked outside the pending map when the worker connection goes away. */
+	failStreams?: (error: Error) => void;
+	/** Smoke test: a unit of its own (`:smoke` key) that the daemon stops as soon as the lease is released. */
+	smoke?: boolean;
+}
+
+interface Connection {
+	daemon: DaemonClient;
+	tunnel: DaemonTunnel;
+	lease: string | undefined;
+	writer: FrameWriter;
+	offReconnect: () => void;
+}
+
+/** How often a host holding the process alive rechecks whether any work is still in flight. */
+const KEEP_ALIVE_CHECK_MS = 250;
+
+/** Any request tracked in {@link ModelWorkerHost.pending}: the client's own kinds plus host-owned ones. */
+export type HostRequest<Key extends string, Request> = Request | ModelDownloadRequest<Key> | PingRequest;
 
 export class ModelWorkerHost<
 	Key extends string,
@@ -108,20 +133,21 @@ export class ModelWorkerHost<
 	Request extends { kind: string; modelKey: Key },
 	Progress extends ModelLoadProgressEvent & { modelKey: Key },
 > {
-	/** In-flight correlated requests by id; any entry keeps the worker referenced. */
-	readonly pending = new Map<string, Request | ModelDownloadRequest<Key>>();
-	#worker: RefCountedWorkerHandle<Inbound, Outbound> | null = null;
-	#unsubscribe: Array<() => void> = [];
+	/** In-flight correlated requests by id. */
+	readonly pending = new Map<string, HostRequest<Key, Request>>();
+	#connection: Promise<Connection> | null = null;
+	/** Unit key the current connection was opened under. */
+	#connectionKey: string | undefined;
+	/** Bumped on every connect/teardown; stale tunnel callbacks compare against it. */
+	#generation = 0;
 	#progressListeners = new Set<(event: Progress) => void>();
 	#downloads: ModelDownloadActivity;
 	#nextRequestId = 0;
-	#refed = false;
-	readonly #idleTimer = new GpuIdleTimer();
-	/** {@link tinyModelEnvKey} the current worker was spawned under. */
-	#workerEnvKey: string | undefined;
-	#options: ModelWorkerHostOptions<Inbound, Outbound, Request>;
+	#options: ModelWorkerHostOptions<Outbound, Request>;
+	/** Ref'd while requests or streams are in flight; the tunnel itself never holds the process. */
+	#keepAlive: NodeJS.Timeout | undefined;
 
-	constructor(options: ModelWorkerHostOptions<Inbound, Outbound, Request>) {
+	constructor(options: ModelWorkerHostOptions<Outbound, Request>) {
 		this.#options = options;
 		this.#downloads = new ModelDownloadActivity(options.modelLabel);
 	}
@@ -140,76 +166,43 @@ export class ModelWorkerHost<
 		for (const listener of this.#progressListeners) listener(event);
 	}
 
-	ensureWorker(): RefCountedWorkerHandle<Inbound, Outbound> {
-		const envKey = tinyModelEnvKey();
-		if (this.#worker) {
-			if (this.#workerEnvKey === envKey || this.#hasWork()) return this.#worker;
-			// Device/dtype changed while idle: retire the worker so the respawn uses the new env.
-			void this.terminate();
-		}
-		const worker = this.#options.spawnWorker();
-		this.#worker = worker;
-		this.#workerEnvKey = envKey;
-		this.#unsubscribe = [
-			worker.onMessage(message => {
-				if (this.#worker === worker) this.#handleMessage(message);
-			}),
-			worker.onError(error => {
-				if (this.#worker !== worker) return;
-				logger.warn(`${this.#options.name}: worker error`, { error: error.message });
-				void this.#retire(error);
-			}),
-		];
-		return worker;
-	}
-
-	/** Register a pending request and keep the worker referenced while work is in flight. */
-	addPending(id: string, request: Request | ModelDownloadRequest<Key>): void {
-		this.pending.set(id, request);
-		this.syncWorkerRef();
-	}
-
-	/** Drop a pending request and unref the worker once nothing is in flight. */
-	deletePending(id: string): void {
-		if (this.pending.delete(id)) this.syncWorkerRef();
-	}
-
-	#hasWork(): boolean {
-		return this.pending.size > 0 || (this.#options.hasStreams?.() ?? false);
-	}
-
 	/**
-	 * Workers start unreferenced so an idle warm model never blocks exit. A
-	 * short-lived command (`oms say`, STT setup/download) awaiting IPC would
-	 * otherwise let Bun drain the event loop and exit before the reply arrives,
-	 * so the worker is `ref`'d exactly while a request or stream is active.
+	 * Sender over the shared worker for the current device/dtype. Reuses the open
+	 * tunnel unless the env changed while idle, in which case the old lease is
+	 * dropped and the matching unit is opened.
 	 */
-	syncWorkerRef(): void {
-		const worker = this.#worker;
-		if (!worker) return;
-		const shouldRef = this.#hasWork();
-		if (shouldRef === this.#refed) return;
-		this.#refed = shouldRef;
-		if (shouldRef) {
-			this.#idleTimer.clear();
-			worker.ref();
-			return;
-		}
-		worker.unref();
-		this.#idleTimer.arm(() => {
-			if (this.#worker === worker && !this.#hasWork()) void this.terminate();
-		});
+	ensureWorker(): ModelWorkerSender<Inbound> {
+		const connection = this.#connect();
+		return {
+			send: message => {
+				this.#holdWhileBusy();
+				void connection.then(
+					open => open.writer.write(encodeMessage(message)),
+					() => {
+						// Connection failure already settled every request.
+					},
+				);
+			},
+		};
+	}
+
+	/** Register a pending request. */
+	addPending(id: string, request: HostRequest<Key, Request>): void {
+		this.pending.set(id, request);
+	}
+
+	deletePending(id: string): void {
+		this.pending.delete(id);
 	}
 
 	/**
-	 * Send one correlated request and await its settlement. The request stays
-	 * registered (keeping the worker referenced) until it settles; an abort
+	 * Send one correlated request and await its settlement. An abort
 	 * unregisters it and settles it through `onAbort`.
 	 */
 	async request<T>(
 		signal: AbortSignal | undefined,
 		message: (id: string) => Inbound,
-		pending: (resolve: (value: T) => void, reject: (error: Error) => void) => Request | ModelDownloadRequest<Key>,
+		pending: (resolve: (value: T) => void, reject: (error: Error) => void) => HostRequest<Key, Request>,
 		onAbort: (resolve: (value: T) => void, reject: (error: Error) => void) => void,
 	): Promise<T> {
 		const worker = this.ensureWorker();
@@ -229,6 +222,18 @@ export class ModelWorkerHost<
 			signal?.removeEventListener("abort", abort);
 			this.deletePending(id);
 		}
+	}
+
+	/** Round-trip a `ping` through the daemon to the worker; rejects after `timeoutMs`. */
+	async ping(timeoutMs: number): Promise<void> {
+		const timeout = AbortSignal.timeout(timeoutMs);
+		await this.request<void>(
+			timeout,
+			// Every model worker's Inbound union carries `ping`; the generic cannot prove it.
+			id => ({ type: "ping", id }) as unknown as Inbound,
+			(resolve, reject) => ({ kind: "ping", resolve: () => resolve(), reject }),
+			(_resolve, reject) => reject(new Error(`${this.#options.name} worker did not pong within ${timeoutMs}ms`)),
+		);
 	}
 
 	async downloadModel(modelKey: Key, options: ModelDownloadOptions<Progress> = {}): Promise<ModelDownloadResult> {
@@ -251,60 +256,162 @@ export class ModelWorkerHost<
 		}
 	}
 
-	terminate(): Promise<void> {
-		return this.#retire();
+	/** Close the tunnel and drop the lease; the shared worker stays warm for its idle window. */
+	async terminate(): Promise<void> {
+		const connection = this.#connection;
+		this.#connection = null;
+		this.#connectionKey = undefined;
+		this.#generation++;
+		if (this.#hasWork()) this.#failAll(new Error(`${this.#options.name} worker terminated`), true);
+		if (!connection) return;
+		try {
+			await this.#dispose(await connection);
+		} catch {
+			// Never connected, or the daemon is already gone.
+		}
 	}
 
-	async #retire(error?: Error): Promise<void> {
-		this.#idleTimer.clear();
-		const worker = this.#worker;
-		this.#worker = null;
-		this.#refed = false;
-		for (const unsubscribe of this.#unsubscribe) unsubscribe();
-		this.#unsubscribe = [];
-		if (this.#hasWork()) {
-			this.#failAll(error ?? new Error(`${this.#options.name} worker terminated`), error === undefined);
+	#hasWork(): boolean {
+		return this.pending.size > 0 || (this.#options.hasStreams?.() ?? false);
+	}
+
+	/**
+	 * Keep the process alive until every request and stream in flight settled,
+	 * then drop the lease: a session holding it would pin the worker and its
+	 * GPU memory for the session's whole life. The unit stays warm for its idle
+	 * window, so the next request reattaches without reloading the model.
+	 */
+	#holdWhileBusy(): void {
+		if (this.#keepAlive) return;
+		this.#keepAlive = setInterval(() => {
+			if (this.#hasWork()) return;
+			clearInterval(this.#keepAlive);
+			this.#keepAlive = undefined;
+			void this.terminate();
+		}, KEEP_ALIVE_CHECK_MS);
+	}
+
+	async #dispose(open: Connection): Promise<void> {
+		open.offReconnect();
+		open.writer.close();
+		open.tunnel.close();
+		if (open.lease) await open.daemon.release(open.lease);
+	}
+
+	#connect(): Promise<Connection> {
+		const env = tinyWorkerEnv();
+		const baseKey = speechUnitKey(this.#options.name, env);
+		const key = this.#options.smoke ? `${baseKey}:smoke` : baseKey;
+		if (this.#connection) {
+			if (this.#connectionKey === key || this.#hasWork()) return this.#connection;
+			// Device/dtype changed while idle: release the old unit and open the matching one.
+			void this.terminate();
 		}
+		const generation = ++this.#generation;
+		const connection = this.#open(key, env, generation);
+		this.#connection = connection;
+		this.#connectionKey = key;
+		connection.catch(error => {
+			if (generation !== this.#generation) return;
+			const failure = error instanceof Error ? error : new Error(String(error));
+			logger.warn(`${this.#options.name}: worker unavailable`, { error: failure.message });
+			this.#lost(failure);
+		});
+		return connection;
+	}
+
+	async #open(key: string, env: Record<string, string>, generation: number): Promise<Connection> {
+		const daemon = await daemonClient();
+		const { unit, lease } = await daemon.open({
+			kind: SPEECH_MODULE_KIND,
+			scope: GLOBAL_SCOPE,
+			key,
+			label: `${this.#options.name} worker`,
+			params: speechUnitParams(resolveWorkerSpawnCmd(this.#options.workerArg), env, os.homedir()),
+			// The fork's GPU idle setting bounds how long an unused worker keeps its device memory.
+			policy: { idleMs: this.#options.smoke ? 0 : gpuIdleMs },
+		});
+		let tunnel: DaemonTunnel;
 		try {
-			await worker?.terminate();
-		} catch {
-			// Already gone.
+			tunnel = await daemon.attach(unit.id);
+		} catch (error) {
+			if (lease) void daemon.release(lease).catch(() => {});
+			throw error;
 		}
+		// Pending work holds the process through #keepAlive; an idle tunnel must not.
+		tunnel.unref();
+		// The lease died with the old daemon connection; the next use opens the unit again.
+		const offReconnect = daemon.onReconnect(() => {
+			if (generation !== this.#generation) return;
+			this.#lost(new Error(`${this.#options.name} worker lost: daemon restarted`));
+		});
+		const decoder = new FrameDecoder();
+		tunnel.start(
+			chunk => {
+				if (generation !== this.#generation) return;
+				try {
+					decoder.push(chunk, frame => this.#handleMessage(decodeMessage<Outbound>(frame)));
+				} catch (error) {
+					logger.warn(`${this.#options.name}: malformed worker frame`, {
+						error: error instanceof Error ? error.message : String(error),
+					});
+					tunnel.close();
+				}
+			},
+			reason => {
+				if (generation !== this.#generation) return;
+				this.#lost(new Error(`${this.#options.name} worker connection closed${reason ? `: ${reason}` : ""}`));
+			},
+		);
+		return { daemon, tunnel, lease, writer: new FrameWriter(tunnel), offReconnect };
+	}
+
+	/** The tunnel failed or closed under live work: settle everything and reconnect on next use. */
+	#lost(error: Error): void {
+		const connection = this.#connection;
+		this.#connection = null;
+		this.#connectionKey = undefined;
+		this.#generation++;
+		this.#failAll(error, false);
+		void connection?.then(open => this.#dispose(open)).catch(() => {});
 	}
 
 	#handleMessage(message: Outbound): void {
-		if (message.type === "log") {
-			// `log` is the only Outbound member with this discriminant; the generic cannot prove it.
-			const log = message as unknown as WorkerLogMessage;
-			logWorkerMessage(log);
-			return;
-		}
 		if (message.type === "progress") {
 			if (message.event) this.emitProgress(message.event);
 			return;
 		}
-		if (message.type === "pong") return;
-		if (message.type === "downloaded" && message.id !== undefined) {
+		if ((message.type === "downloaded" || message.type === "pong") && message.id !== undefined) {
 			const request = this.pending.get(message.id);
 			if (!request) return;
 			this.deletePending(message.id);
-			if (isDownloadRequest(request)) request.resolve({ ok: true });
+			if (request.kind === "download") (request as ModelDownloadRequest<Key>).resolve({ ok: true });
+			else if (request.kind === "ping") (request as PingRequest).resolve();
 			return;
 		}
+		if (message.type === "log") return;
 		this.#options.handleMessage(message as ModelWorkerMessage<Outbound>);
 	}
 
-	/** Detach the old work before error listeners can start requests on a replacement worker. */
+	/** Detach the old work before error listeners can start requests on a replacement connection. */
 	#failAll(error: Error, terminated: boolean): void {
 		const requests = Array.from(this.pending.values());
 		this.pending.clear();
 		this.#options.failStreams?.(error);
+		this.#downloads.failAllOpen(error.message);
 		for (const request of requests) {
-			this.emitProgress({ modelKey: request.modelKey, status: "error" } as Progress, error.message);
-			if (isDownloadRequest(request)) {
-				request.resolve(terminated ? { ok: false } : { ok: false, error: error.message });
+			if (request.kind === "ping") {
+				(request as PingRequest).reject(error);
+				continue;
+			}
+			const modelRequest = request as Request | ModelDownloadRequest<Key>;
+			this.emitProgress({ modelKey: modelRequest.modelKey, status: "error" } as Progress, error.message);
+			if (modelRequest.kind === "download") {
+				(modelRequest as ModelDownloadRequest<Key>).resolve(
+					terminated ? { ok: false } : { ok: false, error: error.message },
+				);
 			} else {
-				this.#options.failRequest(request, error, terminated);
+				this.#options.failRequest(modelRequest as Request, error, terminated);
 			}
 		}
 	}

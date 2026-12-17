@@ -69,9 +69,11 @@ interface InFlight {
 
 /**
  * A non-forcing pending preview invoker. Registered by `queueResolveHandler`
- * (resolve previews) so a `write` to `xd://resolve` or `xd://reject` can
- * dispatch to a staged action WITHOUT this queue forcing `tool_choice`. The agent-loop's
- * SoftToolRequirement lifecycle (remind-then-escalate) owns any forcing.
+ * (resolve previews) so a `write` to `xd://resolve` or `xd://reject` (or the
+ * `resolve`/`reject` tool, called directly or run as a `bash` command) can
+ * apply or discard a staged action WITHOUT this queue forcing `tool_choice`.
+ * The agent-loop's SoftToolRequirement lifecycle (remind-then-escalate) owns
+ * any forcing.
  */
 interface PendingInvoker {
 	/** Unique id for this staged preview; never reused (never clobbered by label). */
@@ -99,8 +101,9 @@ export class ToolChoiceQueue {
 	#lastResolvedLabel: string | undefined;
 	/**
 	 * Non-forcing pending preview invokers, stacked by UNIQUE id. The
-	 * `xd://resolve` or `xd://reject` dispatch runs the head; the agent-loop's
-	 * soft-tool-requirement lifecycle drives resolution without this queue forcing `tool_choice`.
+	 * `xd://resolve` or `xd://reject` dispatch (or the `resolve`/`reject` tool)
+	 * runs the head; the agent-loop's soft-tool-requirement lifecycle drives
+	 * resolution without this queue forcing `tool_choice`.
 	 */
 	#pendingInvokers: PendingInvoker[] = [];
 
@@ -250,11 +253,6 @@ export class ToolChoiceQueue {
 	clearPendingInvokers(): void {
 		if (this.#pendingInvokers.length === 0) return;
 		this.#pendingInvokers = [];
-	}
-
-	/** True when at least one non-forcing pending preview is registered. */
-	get hasPendingInvoker(): boolean {
-		return this.#pendingInvokers.length > 0;
 	}
 
 	/** The head (most-recently registered) pending invoker's handler, for resolve dispatch. */

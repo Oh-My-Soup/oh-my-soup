@@ -5,7 +5,7 @@ import { Agent, type StreamFn } from "@oh-my-soup/pi-agent-core";
 import { createMockModel } from "@oh-my-soup/pi-ai/providers/mock";
 import { logger, TempDir } from "@oh-my-soup/pi-utils";
 
-const dir = TempDir.createSync("@pi-agent-log-context-");
+const dir = TempDir.createSync("pi-agent-log-context-");
 
 afterEach(async () => {
 	logger.setTransports({ file: true });

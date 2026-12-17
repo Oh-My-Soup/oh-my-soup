@@ -12,7 +12,6 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-soup/pi-ai";
 import { logger, toError } from "@oh-my-soup/pi-utils";
-import { truncateHeadBytes } from "@oh-my-soup/pi-tui/tools/streaming-output";
 import {
 	COLLAB_HISTORY_BYTES,
 	COLLAB_HISTORY_ENTRIES,
@@ -26,19 +25,23 @@ import {
 	type HistoryCursor,
 	type HistoryPage,
 	type TranscriptCursor,
+	type TranscriptFileIdentity,
 	type AgentEvent as WireAgentEvent,
 	type SessionEntry as WireSessionEntry,
 } from "@oh-my-soup/pi-wire";
 import { diffCollabStream } from "@oh-my-soup/pi-wire/collab-stream";
+import { cfgContinueShortcuts } from "../modes/settings";
 import type { InteractiveModeContext } from "../modes/types";
 import { RpcBtwController } from "../modes/rpc/rpc-btw";
 import type { RpcBtwHistoryRecord } from "../modes/rpc/rpc-types";
 import { buildSkillCommandPrompt } from "../modes/skill-command";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
+import { sendOperatorMessage } from "../registry/agent-chat";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
-import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
+import type { AgentSessionEvent } from "../session/agent-session";
 import { type AgentViewSession, isAgentViewSession, isLocalAgentSession } from "../session/agent-session-handle";
 import { getBtwLatestTurn } from "../session/btw-history";
+import { toWireEvent } from "../session/loop-end-wire";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
 import type { ParsedSlashCommand, SlashCommandRuntime, SlashCommandSpec } from "../slash-commands/types";
@@ -47,6 +50,7 @@ import {
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "../task/types";
+import { truncateHeadBytes } from "../tools/streaming-output";
 import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
 import {
@@ -81,6 +85,7 @@ import {
 	type CollabHostPublication,
 	type CollabHostRegistrySource,
 	type CollabHostSnapshot,
+	type CollabInputKind,
 	publishCollabHost,
 } from "./registry";
 import { CollabSocket } from "./relay-client";
@@ -97,6 +102,7 @@ import {
 	isTranscriptCursor,
 	readTranscriptFrom,
 	readTranscriptPage,
+	type TranscriptFromPage,
 	type TranscriptPage,
 	transcriptCursorByte,
 } from "./transcript-page";
@@ -104,6 +110,7 @@ import {
 /** Events that change the footer state guests render. */
 const STATE_TRIGGER_EVENTS: Record<string, true> = {
 	agent_start: true,
+	agent_pause: true,
 	agent_end: true,
 	message_end: true,
 	tool_execution_end: true,
@@ -111,6 +118,11 @@ const STATE_TRIGGER_EVENTS: Record<string, true> = {
 	model_changed: true,
 	advisor_cost_changed: true,
 	auto_compaction_end: true,
+	auto_compaction_start: true,
+	manual_compaction_end: true,
+	manual_compaction_start: true,
+	auto_retry_start: true,
+	auto_retry_end: true,
 };
 
 const STATE_DEBOUNCE_MS = 100;
@@ -138,7 +150,7 @@ const WIRE_AGENT_EVENT_TYPES: Record<WireAgentEvent["type"], true> = {
 	thinking_level_changed: true,
 };
 
-const WIRE_SESSION_ENTRY_TYPES: Record<WireSessionEntry["type"], true> = {
+const WIRE_SESSION_ENTRY_TYPES: Record<Exclude<WireSessionEntry["type"], "custom">, true> = {
 	message: true,
 	custom_message: true,
 	compaction: true,
@@ -154,6 +166,48 @@ function isWireAgentEvent(event: AgentSessionEvent): event is AgentSessionEvent 
 function isWireSessionEntry(entry: StoredSessionEntry): entry is StoredSessionEntry & WireSessionEntry {
 	return entry.type in WIRE_SESSION_ENTRY_TYPES;
 }
+
+/**
+ * The nearest of entry `id` and its ancestors that guests receive ({@link isWireSessionEntry}); `id` itself when
+ * the host holds no such entry. Null when the walk reaches the root, a `/clear` boundary (the host's context
+ * starts after it, and guests never receive it), or the first repeat of a parent cycle, which a corrupt file can
+ * hold and where the host's own walks stop too.
+ */
+function wireAncestorId(id: string | null, getEntry: (id: string) => StoredSessionEntry | undefined): string | null {
+	let current = id;
+	let seen: Set<string> | undefined;
+	while (current !== null) {
+		const entry = getEntry(current);
+		if (!entry || isWireSessionEntry(entry)) return current;
+		if (entry.type === "reset_boundary") return null;
+		seen ??= new Set();
+		if (seen.has(current)) return null;
+		seen.add(current);
+		current = entry.parentId;
+	}
+	return null;
+}
+
+/**
+ * `entry` as guests receive it: its `parentId`, and its `activeLeafId` when that names an entry, is the nearest
+ * ancestor guests receive. Guests receive no other entry (the `tool_execution_start` record before each tool
+ * result, model usage, a mode change), so a link to one would name an entry no guest holds, and each walk of a
+ * guest's parent links (the replica a guest resumes, the context it builds again after a compaction) would stop
+ * there. The host holds the whole tree, so the link follows the host's own branch, also after a `/tree` move,
+ * and is null past a `/clear` boundary, where the host's context starts ({@link wireAncestorId}).
+ * Returns a copy when a link changes, else `entry` itself; never changes `entry`.
+ */
+function linkToWireAncestors<E extends StoredSessionEntry>(
+	entry: E,
+	getEntry: (id: string) => StoredSessionEntry | undefined,
+): E {
+	const parentId = wireAncestorId(entry.parentId, getEntry);
+	if (typeof entry.activeLeafId !== "string") return parentId === entry.parentId ? entry : { ...entry, parentId };
+	const activeLeafId = wireAncestorId(entry.activeLeafId, getEntry);
+	if (parentId === entry.parentId && activeLeafId === entry.activeLeafId) return entry;
+	return { ...entry, parentId, activeLeafId };
+}
+
 const CONNECT_TIMEOUT_MS = 15_000;
 /** Soft UTF-8 byte cap; an existing capped oversized entry travels alone. */
 const SNAPSHOT_CHUNK_BYTES = 64 * 1024;
@@ -194,6 +248,7 @@ interface PendingCollabUiRequest {
 	settle(result: CollabGuestUiResult): void;
 	responsePending?: boolean;
 	retainOnReconnect?: boolean;
+	inputKind: CollabInputKind;
 }
 
 interface SerializedHistoryPage {
@@ -361,6 +416,9 @@ export class CollabHost {
 	#pendingUi = new Map<number, PendingCollabUiRequest>();
 	#lastStateJson = "";
 	#stateDebounce: Timer | null = null;
+	/** An end edge was seen whose settled snapshot has not gone out yet; see `#scheduleStateBroadcast`. */
+	#compactionEndSeen = false;
+	#retryEndSeen = false;
 	#streamingInterval: Timer | null = null;
 	#agentsDebounce: Timer | null = null;
 	#busUnsubscribers: (() => void)[] = [];
@@ -440,6 +498,16 @@ export class CollabHost {
 		return this.#pendingUi.size > 0;
 	}
 
+	#inputKind(): CollabHostSnapshot["inputKind"] {
+		let kind: CollabInputKind | null = null;
+		for (const { inputKind } of this.#pendingUi.values()) {
+			if (inputKind === "approval") return inputKind;
+			if (inputKind === "ask") kind = inputKind;
+			else kind ??= inputKind;
+		}
+		return kind;
+	}
+
 	get relayConnected(): boolean {
 		return this.#relayConnected;
 	}
@@ -488,12 +556,13 @@ export class CollabHost {
 	 * hooks before the session-change callbacks fire, so a dialog raised there
 	 * must stay local rather than reach the previous session's guests. A
 	 * question too large for one relay message (a huge editor prefill or option
-	 * list) also stays local: the host answers it on its own screen.
+	 * list) also stays local: the host answers it on its own screen, and a
+	 * warning notice tells everyone where.
 	 */
 	requestGuestUi(
 		request: CollabUiRequestDraft,
 		signal?: AbortSignal,
-		options?: { retainOnReconnect?: boolean },
+		options?: { retainOnReconnect?: boolean; ask?: boolean },
 	): Promise<CollabGuestUiResult> | null {
 		if (!this.#guestTrafficAllowed() || signal?.aborted || this.#pendingUi.size >= MAX_PENDING_UI_REQUESTS)
 			return null;
@@ -502,6 +571,7 @@ export class CollabHost {
 		const bytes = Buffer.byteLength(JSON.stringify({ t: "ui-request", request: fullRequest }));
 		if (bytes > COLLAB_MAX_FRAME_BYTES) {
 			logger.warn("collab: question too large to mirror to guests", { kind: request.kind, bytes });
+			this.#ctx.session.emitNotice("warning", "Prompt too large to share; answer on the host terminal.", "collab");
 			return null;
 		}
 		this.#uiReqSeq = reqId;
@@ -522,6 +592,7 @@ export class CollabHost {
 			promise,
 			settle,
 			retainOnReconnect: options?.retainOnReconnect,
+			inputKind: request.kind === "select" && request.approval ? "approval" : options?.ask ? "ask" : "dialog",
 		});
 		this.#sendWritablePeers({ t: "ui-request", request: fullRequest });
 		return promise;
@@ -558,10 +629,13 @@ export class CollabHost {
 		const socket = new CollabSocket({ wsUrl: parsed.wsUrl, role: "host", key });
 		this.#socket = socket;
 
+		const relayStatus = { key: "collab-relay" };
 		let opened = false;
 		socket.onOpen = () => {
 			this.#relayConnected = true;
-			if (!opened) {
+			if (opened) {
+				if (!this.ending) this.#ctx.showStatus("Collab relay reconnected", relayStatus);
+			} else {
 				opened = true;
 				firstOpen.resolve();
 			}
@@ -583,7 +657,7 @@ export class CollabHost {
 				return;
 			}
 			if (willReconnect) {
-				this.#ctx.showStatus(`Collab relay connection lost (${reason}), reconnecting…`, { dim: true });
+				this.#ctx.showStatus(`Collab relay connection lost (${reason}), reconnecting…`, relayStatus);
 			} else {
 				void this.#teardown();
 				this.#ctx.session.emitNotice("warning", `Collab ended: ${reason}`, "collab");
@@ -620,7 +694,9 @@ export class CollabHost {
 		this.#seedActiveTools();
 		this.#unsubscribe = this.#ctx.session.subscribe(event => {
 			this.#trackToolExecution(event);
-			if (isWireAgentEvent(event)) this.#broadcastEvent(event);
+			// Guests speak the per-loop `agent_end` wire shape (see loop-end-wire.ts).
+			const wireEvent = toWireEvent(event);
+			if (isWireAgentEvent(wireEvent)) this.#broadcastEvent(wireEvent);
 			this.#onEventForState(event);
 		});
 		// Subagent frames publish on the session tree's observability bus at
@@ -645,7 +721,9 @@ export class CollabHost {
 			if (isWireSessionEntry(entry) && this.#broadcastAllowed()) {
 				this.#flushProgress();
 				this.#flushStream();
-				const bounded = serializeReplicatedEntry(entry);
+				const bounded = serializeReplicatedEntry(
+					linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id)),
+				);
 				const shrunk = bounded.value;
 				if (shrunk.type === "custom_message" && shrunk.customType === COLLAB_ENTRY_OMITTED_CUSTOM_TYPE) {
 					// The live path also emits a guest-visible notice: guests only
@@ -765,6 +843,8 @@ export class CollabHost {
 		this.#commandsUnsubscribe = undefined;
 		clearTimeout(this.#stateDebounce ?? undefined);
 		this.#stateDebounce = null;
+		this.#compactionEndSeen = false;
+		this.#retryEndSeen = false;
 		clearTimeout(this.#agentsDebounce ?? undefined);
 		this.#agentsDebounce = null;
 		clearInterval(this.#streamingInterval ?? undefined);
@@ -776,7 +856,6 @@ export class CollabHost {
 		this.#socket?.close();
 		this.#socket = null;
 		this.#ctx.statusLine.setCollabStatus(null);
-		this.#ctx.ui.requestRender();
 		// A publication still being created when the room ended is withdrawn
 		// before stop() resolves: a successor room reuses this instance
 		// endpoint, and this room's late cleanup must never unlink the winner.
@@ -839,6 +918,7 @@ export class CollabHost {
 			participants: this.participants.length,
 			relayConnected: this.#relayConnected,
 			inputRequired: this.inputRequired,
+			inputKind: this.#inputKind(),
 			// Same source as the guest footer's `isStreaming`, read at query time:
 			// true for the whole turn, including tool execution, and false once
 			// the agent ends — so a poller sees the session stop while the room
@@ -1219,18 +1299,33 @@ export class CollabHost {
 				break;
 			case "prompt":
 				if (this.#rejectWhileStarting("prompting", fromPeer)) break;
-				this.#handlePrompt(frame.text, frame.images, fromPeer);
+				this.#handlePrompt(frame.text, frame.images, frame.followUp === true, fromPeer);
 				break;
 			case "abort":
 				if (this.#rejectWhileStarting("interrupting", fromPeer)) break;
 				this.#handleAbort(fromPeer);
+				break;
+			case "resume":
+				if (this.#rejectWhileStarting("resuming", fromPeer)) break;
+				this.#handleResume(fromPeer);
+				break;
+			case "deliver-queue":
+				if (this.#rejectWhileStarting("interrupting", fromPeer)) break;
+				this.#handleDeliverQueue(fromPeer);
 				break;
 			case "agent-cmd":
 				if (this.#rejectWhileStarting("agent control", fromPeer)) break;
 				this.#handleAgentCmd(frame.cmd, frame.agentId, frame.text, fromPeer);
 				break;
 			case "fetch-transcript":
-				void this.#handleFetchTranscript(frame.reqId, frame.agentId, frame.fromByte, fromPeer);
+				void this.#handleFetchTranscript(
+					frame.reqId,
+					frame.agentId,
+					frame.fromByte,
+					frame.atRecordStart === true,
+					frame.file,
+					fromPeer,
+				);
 				break;
 			default:
 				logger.debug("collab host ignoring unexpected frame", { type: frame.t, fromPeer });
@@ -1301,7 +1396,13 @@ export class CollabHost {
 		// as the guest acknowledges earlier ones.
 		const snapshot = this.#ctx.sessionManager.snapshotForReplication();
 		const page = history === "paged" ? this.#serializeHistoryPage(snapshot.entries, { kind: "latest" }) : null;
-		const snapshotEntries = page ?? this.#serializeSnapshotEntries(snapshot.entries.filter(isWireSessionEntry));
+		const snapshotEntries =
+			page ??
+			this.#serializeSnapshotEntries(
+				snapshot.entries
+					.filter(isWireSessionEntry)
+					.map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
+			);
 		const state = this.#buildState();
 		// State broadcasts pause while no guest is joined, so the dedupe baseline
 		// may predate this welcome; with no other peer to keep current, the welcome
@@ -1396,7 +1497,9 @@ export class CollabHost {
 			const entry = entries[index];
 			index += step;
 			if (!entry || !isWireSessionEntry(entry)) continue;
-			const json = serializeReplicatedEntry(entry).json;
+			const json = serializeReplicatedEntry(
+				linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id)),
+			).json;
 			const bytes = Buffer.byteLength(json, "utf8");
 			const nextBytes = payloadBytes + bytes + (result.json.length > 0 ? 1 : 0);
 			if (result.json.length > 0 && nextBytes > COLLAB_HISTORY_BYTES) break;
@@ -1620,7 +1723,7 @@ export class CollabHost {
 		}
 	}
 
-	#handlePrompt(text: string, images: ImageContent[] | undefined, fromPeer: number): void {
+	#handlePrompt(text: string, images: ImageContent[] | undefined, followUp: boolean, fromPeer: number): void {
 		const peer = this.#peers.get(fromPeer);
 		if (!peer?.canWrite) {
 			this.#rejectReadOnly("prompting", fromPeer);
@@ -1632,7 +1735,6 @@ export class CollabHost {
 		const details: CollabPromptDetails = { from: name };
 		if (this.#ctx.session.isStreaming) {
 			this.#ctx.updatePendingMessagesDisplay();
-			this.#ctx.ui.requestRender();
 			this.#scheduleStateBroadcast();
 		}
 		this.#ctx.session
@@ -1644,7 +1746,7 @@ export class CollabHost {
 					details,
 					attribution: "user",
 				},
-				{ streamingBehavior: "steer", queueChipText: text },
+				{ streamingBehavior: followUp ? "followUp" : "steer", queueChipText: text },
 			)
 			.then(dispatched => {
 				if (dispatched === false) return this.#notifyPromptDropped(fromPeer);
@@ -1686,6 +1788,39 @@ export class CollabHost {
 				this.#ctx.session.emitNotice("info", `${name} interrupted`, "collab");
 			})
 			.catch(err => logger.warn("collab guest abort failed", { error: String(err) }));
+	}
+
+	/** A guest's `.`/`c`: continue the agent as the host's own continue shortcut would. */
+	#handleResume(fromPeer: number): void {
+		const peer = this.#peers.get(fromPeer);
+		if (!peer?.canWrite) {
+			this.#rejectReadOnly("resuming", fromPeer);
+			return;
+		}
+		this.#ctx.session.resume().catch(err => {
+			if (!this.#guestTrafficAllowed()) return;
+			this.#send({ t: "error", message: err instanceof Error ? err.message : String(err) }, fromPeer);
+		});
+	}
+
+	/** A guest's empty Enter: interrupt a run that has queued input and continue it with that input. */
+	#handleDeliverQueue(fromPeer: number): void {
+		const peer = this.#peers.get(fromPeer);
+		if (!peer?.canWrite) {
+			this.#rejectReadOnly("interrupting", fromPeer);
+			return;
+		}
+		const session = this.#ctx.session;
+		if (!session.isStreaming || !session.hasInterruptibleInput) return;
+		const name = peer.name;
+		void session
+			.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true, detachTools: true })
+			.then(() => {
+				if (!this.#guestTrafficAllowed()) return;
+				this.#ctx.updatePendingMessagesDisplay();
+				session.emitNotice("info", `${name} interrupted`, "collab");
+			})
+			.catch(err => logger.warn("collab guest interrupt failed", { error: String(err) }));
 	}
 
 	/**
@@ -1738,30 +1873,42 @@ export class CollabHost {
 
 	#buildState(): CollabSessionState {
 		const session = this.#ctx.session;
-		// Context numbers come from the status line's memoized breakdown so guests
-		// render exactly the same anchored, provider-real count the host's own
-		// status line shows.
-		const breakdown = this.#ctx.statusLine.getCachedContextBreakdown();
-		const tokens = breakdown.usedTokens ?? 0;
+		// Context numbers come from the status line's facts so guests render exactly
+		// the same anchored, provider-real count the host's own status line shows.
+		const context = this.#ctx.statusLine.facts().context;
 		return {
 			isStreaming: session.isStreaming,
 			isAborting: session.isAborting,
+			isCompacting: session.isCompacting,
+			isRetrying: session.isRetrying,
 			queuedMessageCount: session.queuedMessageCount,
 			sessionName: session.sessionName,
 			cwd: this.#ctx.sessionManager.getCwd(),
 			model: session.model,
 			thinkingLevel: session.thinkingLevel,
 			contextUsage: {
-				tokens,
-				contextWindow: breakdown.contextWindow,
-				percent: breakdown.contextWindow > 0 ? (tokens / breakdown.contextWindow) * 100 : 0,
+				tokens: context.tokens,
+				contextWindow: context.window,
+				percent: context.window > 0 ? (context.tokens / context.window) * 100 : 0,
 			},
 			participants: this.participants,
+			continueShortcuts: [...cfgContinueShortcuts.get(this.#ctx.settings)],
 		};
 	}
 
 	#onEventForState(event: AgentSessionEvent): void {
 		if (!STATE_TRIGGER_EVENTS[event.type]) return;
+		// A new start supersedes an unsettled end: its own end settles the guest, and the
+		// snapshot stays unchanged meanwhile, so polling for the flag to fall would only spin.
+		if (event.type === "auto_compaction_start" || event.type === "manual_compaction_start") {
+			this.#compactionEndSeen = false;
+		} else if (event.type === "auto_compaction_end" || event.type === "manual_compaction_end") {
+			this.#compactionEndSeen = true;
+		} else if (event.type === "auto_retry_start") {
+			this.#retryEndSeen = false;
+		} else if (event.type === "auto_retry_end") {
+			this.#retryEndSeen = true;
+		}
 		this.#scheduleStateBroadcast();
 		if (event.type === "agent_start" && !this.#streamingInterval) {
 			this.#streamingInterval = setInterval(() => this.#scheduleStateBroadcast(), STREAMING_STATE_INTERVAL_MS);
@@ -1823,14 +1970,15 @@ export class CollabHost {
 					this.#send({ t: "error", message: `agent ${agentId}: empty chat message` }, fromPeer);
 					return;
 				}
-				// Mirrors the hub's #submitChatMessage: revive if parked, steer if mid-turn.
-				AgentLifecycleManager.global()
-					.ensureLive(agentId)
-					.then(session => {
+				// Mirrors the hub's chat: revive if parked, steer if mid-turn, or hand to an extension agent's receiver.
+				if (!this.#guestTrafficAllowed() || !this.#guestActionsReady()) return;
+				sendOperatorMessage(agentId, trimmed, {
+					lifecycle: AgentLifecycleManager.global(),
+					prompt: async (session, body) => {
 						if (!this.#guestTrafficAllowed() || !this.#guestActionsReady()) return;
-						return session.prompt(trimmed, { streamingBehavior: "steer" });
-					})
-					.catch(fail);
+						await session.prompt(body, { streamingBehavior: "steer" });
+					},
+				}).catch(fail);
 				break;
 			}
 			case "kill": {
@@ -1855,11 +2003,21 @@ export class CollabHost {
 	/**
 	 * Offset read for the native Agent Hub: whole JSONL lines from the first
 	 * line start at or after `fromByte`, bounded like a `transcript-page`, with
-	 * `newSize` the offset to read from next.
+	 * `newSize` the offset to read from next. `atRecordStart` and `lastFile`
+	 * are what the guest knows of its position: a transcript replaced since, or
+	 * no longer holding a record that ends at `fromByte`, is answered with a
+	 * start-over (`text: ""`, `newSize: 0`, no `file`).
 	 */
-	async #handleFetchTranscript(reqId: number, agentId: string, fromByte: number, fromPeer: number): Promise<void> {
-		const reply = (text: string, newSize: number, error?: string) =>
-			this.#send({ t: "transcript", reqId, text, newSize, error }, fromPeer);
+	async #handleFetchTranscript(
+		reqId: number,
+		agentId: string,
+		fromByte: number,
+		atRecordStart: boolean,
+		lastFile: TranscriptFileIdentity | undefined,
+		fromPeer: number,
+	): Promise<void> {
+		const reply = (text: string, newSize: number, error?: string, file?: TranscriptFileIdentity) =>
+			this.#send({ t: "transcript", reqId, text, newSize, error, file }, fromPeer);
 		if (!Number.isSafeInteger(fromByte) || fromByte < 0) {
 			reply("", 0, "invalid transcript offset");
 			return;
@@ -1869,15 +2027,15 @@ export class CollabHost {
 			reply("", fromByte, "no transcript available");
 			return;
 		}
-		let page: TranscriptPage;
+		let page: TranscriptFromPage;
 		try {
-			page = await readTranscriptFrom(ref.sessionFile, fromByte);
+			page = await readTranscriptFrom(ref.sessionFile, fromByte, { atRecordStart, file: lastFile });
 		} catch (err) {
 			logger.debug("collab transcript read failed", { agentId, error: String(err) });
 			reply("", fromByte, String(err));
 			return;
 		}
-		reply(page.text, page.endByte, page.error);
+		reply(page.text, page.endByte, page.error, page.file);
 	}
 
 	/**
@@ -2092,7 +2250,7 @@ export class CollabHost {
 				// The command kept part of the line as the guest's prompt (`/force <tool> <prompt>`).
 				if (run.cancelled) this.#endCommand(run, "cancelled");
 				else if (!run.ended && this.#guestTrafficAllowed()) {
-					this.#handlePrompt(result.prompt, undefined, run.peerId);
+					this.#handlePrompt(result.prompt, undefined, false, run.peerId);
 					this.#endCommand(run, "prompt");
 				} else this.#endCommand(run, "error", "The prompt was not submitted; the session changed");
 			} else {
@@ -2119,15 +2277,9 @@ export class CollabHost {
 	 */
 	#refreshHostAfterCommand(command: string, failed: boolean): void {
 		const ctx = this.#ctx;
-		ctx.statusLine.invalidate();
+		ctx.statusLine.refresh();
 		ctx.updateEditorBorderColor();
-		if (!failed && TRANSCRIPT_REWRITING_COMMANDS[command]) {
-			ctx.rebuildChatFromMessages(command === "compact" ? { reuseSettledComponents: true } : undefined);
-			// The rebuild re-emits every block; without the clear the previous copy stays in scrollback.
-			ctx.ui.requestRender(true, { clearScrollback: true });
-		} else {
-			ctx.ui.requestRender();
-		}
+		if (!failed && TRANSCRIPT_REWRITING_COMMANDS[command]) ctx.rebuildChatFromMessages();
 		if (command === "todo") {
 			void ctx.reloadTodos().catch(err => logger.warn("collab todo refresh failed", { error: String(err) }));
 		}
@@ -2174,10 +2326,7 @@ export class CollabHost {
 		let admitted = false;
 		const onPromptAdmitted = (): void => {
 			admitted = true;
-			if (this.#ctx.session.isStreaming) {
-				this.#ctx.updatePendingMessagesDisplay();
-				this.#ctx.ui.requestRender();
-			}
+			if (this.#ctx.session.isStreaming) this.#ctx.updatePendingMessagesDisplay();
 			this.#scheduleStateBroadcast();
 			this.#endCommand(run, "prompt");
 		};
@@ -2360,16 +2509,24 @@ export class CollabHost {
 		this.#stateDebounce = setTimeout(() => {
 			this.#stateDebounce = null;
 			const state = this.#buildState();
+			// An observed end whose flag has fallen is sent even when it matches the last broadcast:
+			// a start and end inside one window never changed the snapshot, and a guest that saw the
+			// start but lost the end has only this settled frame to clear its row.
+			const compactionSettled = this.#compactionEndSeen && !state.isCompacting;
+			const retrySettled = this.#retryEndSeen && !state.isRetrying;
 			const json = JSON.stringify(state);
-			if (json === this.#lastStateJson) return;
-			this.#lastStateJson = json;
-			this.#send({ t: "state", state });
+			if (json !== this.#lastStateJson || compactionSettled || retrySettled) {
+				this.#lastStateJson = json;
+				if (compactionSettled) this.#compactionEndSeen = false;
+				if (retrySettled) this.#retryEndSeen = false;
+				this.#send({ t: "state", state });
+			}
+			// The end event can precede its flag falling: poll until the settled snapshot goes out.
+			if (this.#compactionEndSeen || this.#retryEndSeen) this.#scheduleStateBroadcast();
 		}, STATE_DEBOUNCE_MS);
 	}
 
 	#updateStatusSegment(): void {
 		this.#ctx.statusLine.setCollabStatus({ role: "host", participantCount: this.#peers.size + 1 });
-		this.#ctx.statusLine.invalidate();
-		this.#ctx.ui.requestRender();
 	}
 }

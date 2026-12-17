@@ -2,7 +2,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as utils from "@oh-my-soup/pi-utils";
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { resolveCliEntryCmd, resolveExecutablePath, resolveWorkerSpawnCmd } from "../src/subprocess/worker-client";
+import {
+	resolveCliEntryCmd,
+	resolveExecutablePath,
+	resolveRestartCmd,
+	resolveWorkerSpawnCmd,
+} from "../src/subprocess/worker-client";
 
 describe("executable fallback on unlinked binary", () => {
 	const originalExecPathDesc = Object.getOwnPropertyDescriptor(process, "execPath");
@@ -27,169 +32,55 @@ describe("executable fallback on unlinked binary", () => {
 		});
 	}
 
-	it("launches the healthy compiled binary without invoking fallback lookups", () => {
-		vi.spyOn(utils, "isCompiledBinary").mockReturnValue(true);
-		vi.spyOn(utils, "isExecutable").mockReturnValue(true);
-		const whichSpy = vi.spyOn(utils, "$which");
+	const root = process.platform === "win32" ? "C:" : "";
+	const running = `${root}/opt/Cellar/oms/18.1.8/bin/oms`;
+	const launcher = `${root}/opt/bin/oms`;
+	const fromPath = `${root}/usr/local/bin/oms`;
+	const custom = `${root}/usr/local/bin/my-oms`;
 
-		expect(resolveCliEntryCmd()).toEqual([process.execPath]);
-		expect(resolveWorkerSpawnCmd("__oms_worker_test")).toEqual({
-			cmd: [process.execPath, "__oms_worker_test"],
-		});
-		expect(whichSpy).not.toHaveBeenCalled();
+	function stubLaunch(argv0: string, executable: string[], commands: Record<string, string> = {}, compiled = true) {
+		setProcessProp("execPath", running);
+		setProcessProp("argv0", argv0);
+		vi.spyOn(utils, "isCompiledBinary").mockReturnValue(compiled);
+		vi.spyOn(utils, "isExecutable").mockImplementation(file => executable.includes(file));
+		return vi.spyOn(utils, "$which").mockImplementation(name => commands[name] ?? null);
+	}
+
+	it.each<[string, string, string[], Record<string, string>, string]>([
+		["healthy binary", "oms", [running], {}, running],
+		["absolute launcher", launcher, [launcher, fromPath], { oms: fromPath }, launcher],
+		["non-executable launcher", launcher, [fromPath], { oms: fromPath }, fromPath],
+		["generic PATH fallback", "oms", [fromPath], { oms: fromPath }, fromPath],
+		["custom launch name", "my-oms", [custom], { "my-oms": custom }, custom],
+		["no fallback candidate", "oms", [], {}, running],
+	])("selects the entry point and worker binary for %s", (_case, argv0, executable, commands, expected) => {
+		const which = stubLaunch(argv0, executable, commands);
+		expect(resolveCliEntryCmd()).toEqual([expected]);
+		expect(resolveWorkerSpawnCmd("__oms_worker_test")).toEqual({ cmd: [expected, "__oms_worker_test"] });
+		if (executable.includes(running)) expect(which).not.toHaveBeenCalled();
 	});
 
-	it("prefers original absolute launcher path over generic PATH match when executable", () => {
-		vi.spyOn(utils, "isCompiledBinary").mockReturnValue(true);
-		// The launcher must be fully qualified on the host platform: on Windows a rooted path
-		// without a drive letter is drive-relative and intentionally not trusted.
-		const root = process.platform === "win32" ? "C:" : "";
-		const missingPath = `${root}/opt/homebrew/Cellar/oms/18.1.8/bin/oms`;
-		const originalLauncher = `${root}/opt/homebrew/bin/oms`;
-		const otherOmsInPath = `${root}/usr/local/bin/oms`;
-
-		setProcessProp("execPath", missingPath);
-		setProcessProp("argv0", originalLauncher);
-
-		vi.spyOn(utils, "$which").mockImplementation((cmd: string) => {
-			if (cmd === "oms") return otherOmsInPath;
-			return null;
-		});
-		vi.spyOn(utils, "isExecutable").mockImplementation((p: string) => {
-			return p === originalLauncher || p === otherOmsInPath;
-		});
-
-		expect(resolveCliEntryCmd()).toEqual([originalLauncher]);
-		expect(resolveWorkerSpawnCmd("__oms_worker_test")).toEqual({
-			cmd: [originalLauncher, "__oms_worker_test"],
-		});
+	it("does not resolve a relative argv0 against the current directory", () => {
+		stubLaunch("./oms", [path.resolve("./oms")]);
+		expect(resolveExecutablePath()).toBe(running);
 	});
 
-	it("falls back to PATH when original absolute launcher exists but is not executable", () => {
-		vi.spyOn(utils, "isCompiledBinary").mockReturnValue(true);
-		const missingPath = "/opt/homebrew/Cellar/oms/18.1.8/bin/oms";
-		const originalLauncher = "/opt/homebrew/bin/oms";
-		const otherOmsInPath = "/usr/local/bin/oms";
-
-		setProcessProp("execPath", missingPath);
-		setProcessProp("argv0", originalLauncher);
-
-		vi.spyOn(utils, "$which").mockImplementation((cmd: string) => {
-			if (cmd === "oms") return otherOmsInPath;
-			return null;
-		});
-		vi.spyOn(utils, "isExecutable").mockImplementation((p: string) => {
-			// Launcher is not executable (e.g. root-owned, mode 0644, or directory)
-			return p === otherOmsInPath;
-		});
-
-		expect(resolveCliEntryCmd()).toEqual([otherOmsInPath]);
-		expect(resolveWorkerSpawnCmd("__oms_worker_test")).toEqual({
-			cmd: [otherOmsInPath, "__oms_worker_test"],
-		});
+	it("does not look up a Windows drive-relative argv0 as a bare command", () => {
+		const which = stubLaunch("C:oms", []);
+		expect(resolveExecutablePath()).toBe(running);
+		expect(which.mock.calls.map(([name]) => name)).toEqual(["oms"]);
 	});
 
-	it("does not resolve relative argv0 against the working tree", () => {
-		vi.spyOn(utils, "isCompiledBinary").mockReturnValue(true);
-		const missingPath = "/opt/homebrew/Cellar/oms/18.1.8/bin/oms";
-		setProcessProp("execPath", missingPath);
-		setProcessProp("argv0", "./oms");
-
-		const cwdRogueBinary = path.resolve("./oms");
-		vi.spyOn(utils, "$which").mockReturnValue(null);
-		vi.spyOn(utils, "isExecutable").mockImplementation((p: string) => {
-			return p === cwdRogueBinary;
-		});
-
-		// Relative argv0 must never resolve against cwd; falls back to missingPath gracefully
-		expect(resolveExecutablePath()).toBe(missingPath);
-	});
-
-	it("does not treat Windows drive-relative paths (e.g. C:oms) as bare commands", () => {
-		vi.spyOn(utils, "isCompiledBinary").mockReturnValue(true);
-		const missingPath = "C:\\Tools\\oms.exe";
-		setProcessProp("execPath", missingPath);
-		setProcessProp("argv0", "C:oms");
-
-		let whichCalledWith: string | undefined;
-		vi.spyOn(utils, "$which").mockImplementation((cmd: string) => {
-			whichCalledWith = cmd;
-			return null;
-		});
-		vi.spyOn(utils, "isExecutable").mockReturnValue(false);
-
-		resolveExecutablePath();
-
-		// Should not pass "C:oms" to which as a bare name; only "oms" generic fallback is queried
-		expect(whichCalledWith).toBe("oms");
-	});
-
-	it("falls back to $which('oms') when original execPath was unlinked and argv0 has no path", () => {
-		vi.spyOn(utils, "isCompiledBinary").mockReturnValue(true);
-		const missingPath = "/opt/homebrew/Cellar/oms/18.1.8/bin/oms";
-		setProcessProp("execPath", missingPath);
-		setProcessProp("argv0", "oms");
-
-		const mockUpgradedPath = "/opt/homebrew/bin/oms";
-		vi.spyOn(utils, "$which").mockImplementation((cmd: string) => {
-			if (cmd === "oms") return mockUpgradedPath;
-			return null;
-		});
-		vi.spyOn(utils, "isExecutable").mockImplementation((p: string) => {
-			return p === mockUpgradedPath;
-		});
-
-		expect(resolveCliEntryCmd()).toEqual([mockUpgradedPath]);
-		expect(resolveWorkerSpawnCmd("__oms_worker_test")).toEqual({
-			cmd: [mockUpgradedPath, "__oms_worker_test"],
-		});
-	});
-
-	it("falls back to process.argv0 when $which('oms') is unavailable", () => {
-		vi.spyOn(utils, "isCompiledBinary").mockReturnValue(true);
-		const missingPath = "/custom/install/bin/oms";
-		setProcessProp("execPath", missingPath);
-		setProcessProp("argv0", "my-oms");
-
-		const mockCustomPath = "/usr/local/bin/my-oms";
-		vi.spyOn(utils, "$which").mockImplementation((cmd: string) => {
-			if (cmd === "my-oms") return mockCustomPath;
-			return null;
-		});
-		vi.spyOn(utils, "isExecutable").mockImplementation((p: string) => {
-			return p === mockCustomPath;
-		});
-
-		expect(resolveExecutablePath()).toBe(mockCustomPath);
-	});
-
-	it("does not perform fallback lookup when isCompiledBinary is false", () => {
-		vi.spyOn(utils, "isCompiledBinary").mockReturnValue(false);
-		const missingPath = "/opt/homebrew/Cellar/oms/18.1.8/bin/oms";
-		setProcessProp("execPath", missingPath);
-
-		const whichSpy = vi.spyOn(utils, "$which");
-		vi.spyOn(utils, "isExecutable").mockReturnValue(false);
-
-		const resolved = resolveExecutablePath();
-		expect(whichSpy).not.toHaveBeenCalled();
-		expect(resolved).toBe(missingPath);
-	});
-
-	it("returns original execPath gracefully if no fallback candidate exists", () => {
-		vi.spyOn(utils, "isCompiledBinary").mockReturnValue(true);
-		const missingPath = "/nonexistent/oms";
-		setProcessProp("execPath", missingPath);
-		vi.spyOn(utils, "$which").mockReturnValue(null);
-		vi.spyOn(utils, "isExecutable").mockReturnValue(false);
-
-		expect(resolveExecutablePath()).toBe(missingPath);
+	it("does not perform fallback lookup for a noncompiled process", () => {
+		const which = stubLaunch("oms", [], { oms: fromPath }, false);
+		expect(resolveExecutablePath()).toBe(running);
+		expect(which).not.toHaveBeenCalled();
 	});
 
 	it.skipIf(process.platform !== "linux")(
 		"spawns a sameBuild worker from the running build, not the one renamed over the binary",
 		() => {
-			using dir = utils.TempDir.createSync("@oms-worker-running-build-");
+			using dir = utils.TempDir.createSync("oms-worker-running-build-");
 			const oms = path.join(dir.path(), "oms");
 			const upgrade = path.join(dir.path(), "oms.new");
 			// A private copy of this runtime stands in for the running compiled oms.
@@ -206,4 +97,44 @@ process.stdout.write(Bun.spawnSync([exe, "-e", "console.log('running build')"]).
 		},
 		30_000,
 	);
+
+	it.skipIf(process.platform === "win32")(
+		"restarts through the upgraded launcher when the old keg is still installed",
+		() => {
+			stubLaunch("oms", [running, launcher], { oms: launcher });
+			expect(resolveRestartCmd()).toEqual([launcher]);
+			expect(resolveCliEntryCmd()).toEqual([running]);
+			expect(resolveWorkerSpawnCmd("__oms_worker_test")).toEqual({ cmd: [running, "__oms_worker_test"] });
+		},
+	);
+
+	it("restarts a build started by path as itself, not as another oms on PATH", () => {
+		stubLaunch(running, [running, launcher], { oms: launcher });
+		expect(resolveRestartCmd()).toEqual([running]);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"restarts through the stable launcher, not the versioned build it resolves to",
+		() => {
+			using dir = utils.TempDir.createSync("oms-versioned-launcher-");
+			const build = path.join(dir.path(), "installs", "19.4.2", "oms");
+			const latest = path.join(dir.path(), "installs", "latest");
+			fs.mkdirSync(path.dirname(build), { recursive: true });
+			fs.writeFileSync(build, "", { mode: 0o755 });
+			fs.symlinkSync("19.4.2", latest);
+			const onPath = path.join(latest, "oms");
+			setProcessProp("execPath", build);
+			setProcessProp("argv0", "oms");
+			vi.spyOn(utils, "isCompiledBinary").mockReturnValue(true);
+			vi.spyOn(utils, "$which").mockImplementation(name => (name === "oms" ? onPath : null));
+			expect(resolveRestartCmd()).toEqual([onPath]);
+		},
+	);
+
+	// cmd.exe runs `oms` from the current directory before PATH and passes argv0 as typed, so on
+	// Windows a bare argv0 cannot say which copy is running.
+	it.skipIf(process.platform !== "win32")("restarts a bare-named Windows launch as itself", () => {
+		stubLaunch("oms", [running, launcher], { oms: launcher });
+		expect(resolveRestartCmd()).toEqual([running]);
+	});
 });

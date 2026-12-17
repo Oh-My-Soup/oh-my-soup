@@ -1,29 +1,18 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
 import { markLiveSessions } from "../src/service/resume";
 import type { LiveServiceSession } from "../src/service/control";
 import type { SessionInfo } from "../src/session/session-listing";
-import { SessionSelectorComponent } from "@oh-my-soup/pi-tui/overlays/session-selector";
-import { initTheme } from "@oh-my-soup/pi-tui/theme";
-
-beforeAll(async () => initTheme());
-afterAll(async () => initTheme());
+import { mountSessionSelector } from "./helpers/session-selector";
 
 function rendered(sessions: SessionInfo[]): string {
-	const picker = new SessionSelectorComponent(
-		sessions,
-		() => {},
-		() => {},
-		() => {},
-		{
-			getTerminalRows: () => 90,
-		},
-	);
-	return picker
-		.render(110)
-		.join("\n")
-		.replace(/\x1b\[[0-9;]*m/g, "");
+	const picker = mountSessionSelector({ sessions }, { columns: 110, rows: 90 });
+	try {
+		return picker.screen();
+	} finally {
+		picker.term.dispose();
+	}
 }
 
 test("a service-owned saved session appears in progress even when its persisted tail says done", () => {

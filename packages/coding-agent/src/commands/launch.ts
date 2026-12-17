@@ -5,6 +5,7 @@
 import { Command } from "@oh-my-soup/pi-utils/cli";
 import chalk from "@oh-my-soup/pi-utils/chalk";
 import { APP_NAME } from "@oh-my-soup/pi-utils/dirs";
+import * as logger from "@oh-my-soup/pi-utils/logger";
 import { type Args as ParsedArgs, parseArgs, reportCliUsageError } from "../cli/args";
 import { prepareAcpTerminalAuthArgs } from "../modes/acp/terminal-auth";
 import { launchHelp } from "./launch-help";
@@ -71,7 +72,8 @@ export default class Index extends Command {
 			}
 			throw error;
 		}
-		const runRootCommand = await loadRunRootCommand();
+		if (process.env.PI_TIMING) logger.startTiming();
+		const runRootCommand = await logger.time("loadRootCommand", loadRunRootCommand);
 		try {
 			await runRootCommand(parsed, args);
 		} catch (error) {

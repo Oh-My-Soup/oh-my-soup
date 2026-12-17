@@ -12,6 +12,10 @@ const platform = process.env.OMS_BROWSER_PROBE_PLATFORM ?? process.env.OMS_BROWS
 if (platform === "darwin" || platform === "win32") {
 	Object.defineProperty(process, "platform", { value: platform });
 	spyOn(os, "platform").mockReturnValue(platform);
+} else if (platform === "linux-arm64") {
+	Object.defineProperty(process, "platform", { value: "linux" });
+	spyOn(os, "platform").mockReturnValue("linux");
+	spyOn(os, "arch").mockReturnValue("arm64");
 } else if (platform) {
 	throw new Error(`Unsupported OMS_BROWSER_PROBE_PLATFORM: ${platform}`);
 }

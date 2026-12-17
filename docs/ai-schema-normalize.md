@@ -7,8 +7,8 @@ remains in `packages/ai/src/providers/anthropic.ts`. The operational contract is
 `packages/ai/src/utils/schema/CONSTRAINTS.md`.
 
 There is no separate `strict-mode.ts` module — OpenAI strict-mode sanitization,
-OpenAI Responses rewriting, Google/Vertex/Gemini-CLI sanitization, Cloud Code
-Assist Claude sanitization, MCP sanitization, and Cursor projection are
+OpenAI Responses rewriting, Google/Vertex sanitization, Cloud Code
+Assist Claude sanitization (Antigravity), MCP sanitization, and Cursor projection are
 consolidated in `normalize.ts`. Google, CCA, MCP, and Moonshot use its
 option-driven `normalizeSchema` walk; the other paths have specialized walkers.
 Apple Foundation Models lowering lives in `foundation-models.ts`.
@@ -18,8 +18,8 @@ Apple Foundation Models lowering lives in `foundation-models.ts`.
 All exports live under `@oh-my-soup/pi-ai/utils/schema`:
 
 - `normalizeSchema(value, options)` — generic option-driven walker.
-- `normalizeSchemaForGoogle(value)` — Gemini / Vertex / Gemini CLI.
-- `normalizeSchemaForCCA(value)` — Cloud Code Assist Claude (Antigravity + GCA).
+- `normalizeSchemaForGoogle(value)` — Gemini / Vertex / Antigravity Gemini.
+- `normalizeSchemaForCCA(value)` — Cloud Code Assist Claude (Antigravity).
 - `normalizeSchemaForMCP(value)` — MCP inputSchemas before they enter the
   custom-tool registry. `tool-bridge.ts` runs every MCP `inputSchema` through
   this dispatcher.
@@ -68,15 +68,16 @@ Removed in the unified-flow refactor:
 | `azure-openai-responses`                                                    | `sanitizeSchemaForOpenAIResponses`; emits `strict: false` without adaptation |
 | Moonshot/Kimi native hosts using MFJS (`toolSchemaFlavor: "moonshot-mfjs"`) | `normalizeSchemaForMoonshot`                                                 |
 | Grammar-flavored OpenAI-compatible hosts (`toolSchemaFlavor: "grammar"`)    | `sanitizeSchemaForGrammar`                                                   |
+| Gemini behind an OpenAI-compatible host (`toolSchemaFlavor: "google"`, GitHub Copilot) | `normalizeSchemaForGoogle`                                     |
 | `ollama-chat` (`ollama` / `ollama-cloud`) tool parameters                   | `toolWireSchema` → `sanitizeSchemaForOllama`                                 |
 | `cursor-agent` with `requiresCursorToolSchemaProjection: true`              | `toolWireSchema` → `sanitizeSchemaForCursor`                                 |
-| `google-generative-ai`, `google-vertex`, Gemini CLI                         | `normalizeSchemaForGoogle`                                                   |
+| `google-generative-ai`, `google-vertex`, `google-gemini-cli` (Antigravity)  | `normalizeSchemaForGoogle`                                                   |
 | Google-family models with `compat.ccaLegacyParametersSchema`                | `normalizeSchemaForCCA` on the legacy `parameters` path                      |
 | `apple-foundation-models`                                                   | `toolWireSchema` → `toFoundationModelsSchema`; argument decoding afterward   |
 | MCP `inputSchema` ingestion                                                 | `normalizeSchemaForMCP`                                                      |
 | `anthropic-messages` (native, not CCA)                                      | per-provider whitelist in `anthropic.ts`                                     |
 
-Gemini CLI / Antigravity CCA MUST run the full `normalizeSchemaForCCA`
+Antigravity CCA MUST run the full `normalizeSchemaForCCA`
 pipeline (not just the first keyword-stripping pass) to keep parity with the
 shared Google Claude path.
 

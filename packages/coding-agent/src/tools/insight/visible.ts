@@ -1,8 +1,8 @@
 import * as path from "node:path";
-import { classifyGroupedLines } from "@oh-my-soup/pi-tui/tools/grouped-file-output";
-import { HASHLINE_TAG_SUFFIX_RE } from "@oh-my-soup/pi-tui/tools/hashline-format";
 import { isRecord } from "@oh-my-soup/pi-utils";
+import { classifyGroupedLines } from "../../ui/tools/grouped-output";
 import type { ToolSession } from "..";
+import { HASHLINE_TAG_SUFFIX_RE } from "../hashline-format";
 import { writeDeviceDispatch } from "../resolve";
 
 interface Excerpt {
@@ -23,8 +23,7 @@ export function* visibleExcerpts(session: ToolSession, file?: string): Generator
 		for (const block of message.content) {
 			if (block.type !== "text") continue;
 			const rows = block.text.split("\n");
-			const grouped =
-				tool === "grep" && /^#+ /m.test(block.text) ? classifyGroupedLines(rows, session.cwd) : undefined;
+			const grouped = tool === "grep" && /^#+ /m.test(block.text) ? classifyGroupedLines(rows) : undefined;
 			let excerpt: Excerpt | undefined;
 			for (const [i, row] of rows.entries()) {
 				const group = grouped?.[i];
@@ -34,7 +33,8 @@ export function* visibleExcerpts(session: ToolSession, file?: string): Generator
 					const header = row.startsWith("[") && row.endsWith("]") ? row.slice(1, -1) : undefined;
 					const suffix = HASHLINE_TAG_SUFFIX_RE.exec(header ?? row);
 					if (!suffix) continue;
-					const name = header?.slice(0, suffix.index) ?? group?.headerPath;
+					// Grouped file headers carry their cwd-relative display path; URL headers name no file.
+					const name = header?.slice(0, suffix.index) ?? (group?.url ? undefined : group?.path);
 					if (!name || name.includes("://") || name.startsWith("~/")) continue;
 					const relative = path.relative(session.cwd, path.resolve(session.cwd, name)).replaceAll(path.sep, "/");
 					if (file !== undefined && relative !== file) continue;

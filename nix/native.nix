@@ -6,14 +6,12 @@
   gitMinimal,
   lib,
   ninja,
-  pipewire,
   pkg-config,
   rustPlatform,
   source,
   stdenv,
   swiftPackages,
   writeText,
-  withWaylandScreencast ? false,
   withFatLto ? true,
   withAppleFm ? stdenv.hostPlatform.system == "aarch64-darwin",
 }:
@@ -33,14 +31,15 @@ let
         nativeLibrary = "libpi_natives.so";
       };
       x86_64-darwin = {
-        addon = "pi_natives.darwin-x64-baseline.node";
+        addon = "pi_natives.darwin-x64.node";
         nativeLibrary = "libpi_natives.dylib";
-        rustFlags = "-C target-cpu=x86-64-v2";
+        # Mirrors _X64_RUSTC_FLAGS in crates/natives/BUILD.bazel.
+        rustFlags = "-C target-cpu=x86-64-v2 -Z tune-cpu=generic";
       };
       x86_64-linux = {
-        addon = "pi_natives.linux-x64-baseline.node";
+        addon = "pi_natives.linux-x64.node";
         nativeLibrary = "libpi_natives.so";
-        rustFlags = "-C target-cpu=x86-64-v2";
+        rustFlags = "-C target-cpu=x86-64-v2 -Z tune-cpu=generic";
       };
     }
     .${stdenv.hostPlatform.system} or (throw "Unsupported OMS platform: ${stdenv.hostPlatform.system}");
@@ -68,7 +67,7 @@ let
     };
 
     cargoVendorDir = craneLib.vendorCargoDeps { cargoLockContents = lockText; };
-    cargoExtraArgs = "--locked -p pi-natives ${lib.optionalString withWaylandScreencast "--features wayland-pipewire"}";
+    cargoExtraArgs = "--locked -p oms-natives";
     nativeBuildInputs = [
       cmake
       # btls-sys (wreq's BoringSSL) `git init`s its copied BoringSSL source and
@@ -78,8 +77,7 @@ let
       pkg-config
       rustPlatform.bindgenHook
     ];
-    buildInputs =
-      lib.optionals withWaylandScreencast [ pipewire ] ++ lib.optional withAppleFm apple-sdk_27;
+    buildInputs = lib.optional withAppleFm apple-sdk_27;
     strictDeps = true;
     doCheck = false;
     # Stamping, patching, and signing belong to the downstream package.
@@ -108,7 +106,7 @@ let
     ) (builtins.fromTOML lockText).package
   );
   # Vendored crates are built from real source in the dependency stage, since
-  # registry crates depend on their real APIs (e.g. nix -> cfg_aliases). A
+  # registry crates depend on their real APIs (e.g. grep-printer -> grep-searcher). A
   # vendored crate that depends on an OMS crate, directly or through another
   # vendored crate, would compile against a dummy there, so it stays a dummy
   # and builds with the OMS crates instead (none does today).

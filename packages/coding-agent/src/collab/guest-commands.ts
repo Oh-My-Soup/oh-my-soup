@@ -12,8 +12,8 @@
  * importing them from here breaks every entry point that loads the registry
  * first.
  */
-import type { AutocompleteItem } from "@oh-my-soup/pi-tui";
 import type { CollabCommand, CollabCompletion } from "@oh-my-soup/pi-wire";
+import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { ExtensionRunner } from "../extensibility/extensions";
@@ -271,7 +271,9 @@ export function createGuestCommandCompleter(
 		}
 		// `/model <selector>` resolves its argument exactly like `/switch <selector>`; the TUI
 		// offers it no completions only because the bare command opens a picker there.
-		const complete = completers.get(spec.name === "model" ? "switch" : spec.name);
+		// Inline toggles (`/fast on|off`, …) declare their finite choices as an inline completer instead.
+		const complete =
+			completers.get(spec.name === "model" ? "switch" : spec.name) ?? spec.inlineArgumentCompleter?.({ ctx });
 		if (!complete) return [];
 		const items = (await complete(text.slice(space + 1))) ?? [];
 		return items.slice(0, COMPLETION_LIMIT).map(item => ({

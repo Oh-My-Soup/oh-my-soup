@@ -4,14 +4,15 @@ import { buildSessionTraceFromSnapshots } from "@oh-my-soup/oms-stats/trace";
 import type { SessionTrace } from "@oh-my-soup/oms-stats/types";
 import type { AgentState } from "@oh-my-soup/pi-agent-core";
 import { APP_NAME, isEnoent } from "@oh-my-soup/pi-utils";
-import { getResolvedThemeColors, getThemeExportColors } from "@oh-my-soup/pi-tui/theme";
-import type { SessionEntry, SessionHeader } from "../../session/session-entries";
+import { COMMITTED_HEAD_CUSTOM_TYPE, type SessionEntry, type SessionHeader } from "../../session/session-entries";
 import { SessionManager } from "../../session/session-manager";
+import type { SessionStorage } from "../../session/session-storage";
 import { collectSubSessions, type SubSession } from "../../session/sub-sessions";
 import type { ExportThemeNames } from "./args";
 import { writeBase64Json } from "./payload";
 import templateHtml from "./template.html.txt" with { type: "text" };
 import viewerAsset from "./viewer.generated.json" with { type: "json" };
+import { getResolvedThemeColors, getThemeExportColors } from "../../ui/theme/service";
 import { exportThemeStyles, webExportThemeVars } from "./web-palette";
 
 export { type ExportThemeNames, parseExportArgs } from "./args";
@@ -160,11 +161,27 @@ function sessionHeaderForExport(header: SessionHeader | null): SessionHeader | n
 	return exported;
 }
 
+/**
+ * `entries` without replay-only state: a `committed-head` entry holds a full system prompt (workspace
+ * rules, context files, injected memory) for resuming its transcript, not for a viewer. The entry
+ * itself stays, data cleared, so the tree keeps its parent links.
+ */
+function entriesForExport(entries: SessionEntry[]): SessionEntry[] {
+	let exported: SessionEntry[] | undefined;
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index]!;
+		if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
+		exported ??= entries.slice();
+		exported[index] = { ...entry, data: undefined };
+	}
+	return exported ?? entries;
+}
+
 /** Snapshot the session (plus optional agent state) into the JSON shape the viewer renders. */
 export function buildSessionData(sm: SessionManager, state?: AgentState): SessionData {
 	return {
 		header: sessionHeaderForExport(sm.getHeader()),
-		entries: sm.getEntries(),
+		entries: entriesForExport(sm.getEntries()),
 		leafId: sm.getLeafId(),
 		systemPrompt: state?.systemPrompt.join("\n\n"),
 		tools: state?.tools?.map(t => ({ name: t.name, description: t.description })),
@@ -172,9 +189,19 @@ export function buildSessionData(sm: SessionManager, state?: AgentState): Sessio
 }
 
 /** All trace transcripts next to `sessionFile`, with export-only header fields stripped. */
-async function collectExportSubSessions(sessionFile: string): Promise<Record<string, SubSession>> {
-	const subSessions = await collectSubSessions(sessionFile, { includeAdvisors: true, includeCompressed: true });
-	for (const sub of Object.values(subSessions)) sub.header = sessionHeaderForExport(sub.header);
+async function collectExportSubSessions(
+	sessionFile: string,
+	storage: SessionStorage,
+): Promise<Record<string, SubSession>> {
+	const subSessions = await collectSubSessions(sessionFile, {
+		includeAdvisors: true,
+		includeCompressed: true,
+		storage,
+	});
+	for (const sub of Object.values(subSessions)) {
+		sub.header = sessionHeaderForExport(sub.header);
+		sub.entries = entriesForExport(sub.entries);
+	}
 	return subSessions;
 }
 
@@ -207,9 +234,14 @@ async function writeExportHtml(sessionData: SessionData, outputPath: string, opt
 }
 
 /** Attach sub-sessions and the trace, then write the export; returns the output path. */
-async function exportSessionData(sessionData: SessionData, sessionFile: string, opts: ExportOptions): Promise<string> {
+async function exportSessionData(
+	sessionData: SessionData,
+	sessionFile: string,
+	opts: ExportOptions,
+	storage: SessionStorage,
+): Promise<string> {
 	if (opts.includeSubSessions !== false) {
-		const subSessions = await collectExportSubSessions(sessionFile);
+		const subSessions = await collectExportSubSessions(sessionFile, storage);
 		if (Object.keys(subSessions).length > 0) sessionData.subSessions = subSessions;
 	}
 	sessionData.trace = buildSessionTraceFromSnapshots(sessionData, sessionData.subSessions);
@@ -233,7 +265,7 @@ export async function exportSessionToHtml(
 	const sessionFile = sm.getSessionFile();
 	if (!sessionFile) throw new Error("Cannot export in-memory session to HTML");
 
-	return exportSessionData(buildSessionData(sm, state), sessionFile, opts);
+	return exportSessionData(buildSessionData(sm, state), sessionFile, opts, sm.getStorage());
 }
 
 /** Export session file to HTML (standalone). */
@@ -251,5 +283,5 @@ export async function exportFromFile(inputPath: string, options?: ExportOptions 
 		throw err;
 	}
 
-	return exportSessionData(buildSessionData(sm), inputPath, opts);
+	return exportSessionData(buildSessionData(sm), inputPath, opts, sm.getStorage());
 }

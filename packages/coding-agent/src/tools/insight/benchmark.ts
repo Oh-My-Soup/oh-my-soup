@@ -171,7 +171,10 @@ async function measure(plan: BenchmarkPlan, argv: string[], signal: AbortSignal)
 			]),
 		);
 		result = {
-			exit: child.signalCode ?? `exit ${child.exitCode ?? "unknown"}`,
+			exit:
+				typeof child.signalCode === "number"
+					? `signal ${child.signalCode}`
+					: (child.signalCode ?? `exit ${child.exitCode ?? "unknown"}`),
 			output: [stdout, stderr],
 			sample: { wall, usage: child.resourceUsage() },
 		};

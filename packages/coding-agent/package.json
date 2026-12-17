@@ -1,6 +1,6 @@
 {
 	"name": "@oh-my-soup/pi-coding-agent",
-	"version": "19.2.0",
+	"version": "19.7.1",
 	"description": "Coding agent CLI with read, bash, edit, write tools and session management",
 	"oms": { "dist": "binary" },
 	"keywords": [
@@ -16,7 +16,10 @@
 		"url": "https://github.com/pickpocket/oh-my-soup/issues"
 	},
 	"license": "MIT",
-	"author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
+	"author": {
+		"name": "Stencil Labs, Inc.",
+		"url": "https://stencil.so"
+	},
 	"contributors": [
 		"Mario Zechner"
 	],
@@ -69,6 +72,10 @@
 		"./async/*": {
 			"types": "./src/async/*.ts",
 			"import": "./src/async/*.ts"
+		},
+		"./autolearn/settings": {
+			"types": "./src/autolearn/settings.ts",
+			"import": "./src/autolearn/settings.ts"
 		},
 		"./autoresearch": {
 			"types": "./src/autoresearch/index.ts",
@@ -175,8 +182,8 @@
 			"import": "./src/dap/*.ts"
 		},
 		"./debug": {
-			"types": "./src/debug/index.ts",
-			"import": "./src/debug/index.ts"
+			"types": "./src/debug/index.tsx",
+			"import": "./src/debug/index.tsx"
 		},
 		"./debug/*": {
 			"types": "./src/debug/*.ts",
@@ -286,6 +293,30 @@
 			"types": "./src/extensibility/plugins/marketplace/*.ts",
 			"import": "./src/extensibility/plugins/marketplace/*.ts"
 		},
+		"./disasm": {
+			"types": "./src/disasm/index.ts",
+			"import": "./src/disasm/index.ts"
+		},
+		"./disasm/*": {
+			"types": "./src/disasm/*.ts",
+			"import": "./src/disasm/*.ts"
+		},
+		"./ghidra": {
+			"types": "./src/ghidra/index.ts",
+			"import": "./src/ghidra/index.ts"
+		},
+		"./ghidra/*": {
+			"types": "./src/ghidra/*.ts",
+			"import": "./src/ghidra/*.ts"
+		},
+		"./binja": {
+			"types": "./src/binja/index.ts",
+			"import": "./src/binja/index.ts"
+		},
+		"./binja/*": {
+			"types": "./src/binja/*.ts",
+			"import": "./src/binja/*.ts"
+		},
 		"./ida": {
 			"types": "./src/ida/index.ts",
 			"import": "./src/ida/index.ts"
@@ -313,6 +344,22 @@
 		"./if-bench/*": {
 			"types": "./src/if-bench/*.ts",
 			"import": "./src/if-bench/*.ts"
+		},
+		"./wm-bench": {
+			"types": "./src/wm-bench/index.ts",
+			"import": "./src/wm-bench/index.ts"
+		},
+		"./wm-bench/*": {
+			"types": "./src/wm-bench/*.ts",
+			"import": "./src/wm-bench/*.ts"
+		},
+		"./size-bench": {
+			"types": "./src/size-bench/index.ts",
+			"import": "./src/size-bench/index.ts"
+		},
+		"./size-bench/*": {
+			"types": "./src/size-bench/*.ts",
+			"import": "./src/size-bench/*.ts"
 		},
 		"./eval/js/*": {
 			"types": "./src/eval/js/*.ts",
@@ -358,13 +405,9 @@
 			"types": "./src/mcp/*.ts",
 			"import": "./src/mcp/*.ts"
 		},
-		"./mcp/transports": {
-			"types": "./src/mcp/transports/index.ts",
-			"import": "./src/mcp/transports/index.ts"
-		},
-		"./mcp/transports/*": {
-			"types": "./src/mcp/transports/*.ts",
-			"import": "./src/mcp/transports/*.ts"
+		"./mcp/host/*": {
+			"types": "./src/mcp/host/*.ts",
+			"import": "./src/mcp/host/*.ts"
 		},
 		"./memories": {
 			"types": "./src/memories/index.ts",
@@ -406,10 +449,6 @@
 			"types": "./src/modes/acp/*.ts",
 			"import": "./src/modes/acp/*.ts"
 		},
-		"./modes/components": {
-			"types": "./src/modes/components/index.ts",
-			"import": "./src/modes/components/index.ts"
-		},
 		"./modes/components/*": {
 			"types": "./src/modes/components/*.ts",
 			"import": "./src/modes/components/*.ts"
@@ -437,6 +476,14 @@
 		"./registry/*": {
 			"types": "./src/registry/*.ts",
 			"import": "./src/registry/*.ts"
+		},
+		"./atoms": {
+			"types": "./src/atoms/index.ts",
+			"import": "./src/atoms/index.ts"
+		},
+		"./cli-commands": {
+			"types": "./src/cli-commands.ts",
+			"import": "./src/cli-commands.ts"
 		},
 		"./secrets": {
 			"types": "./src/secrets/index.ts",
@@ -498,10 +545,6 @@
 			"types": "./src/web/*.ts",
 			"import": "./src/web/*.ts"
 		},
-		"./web/scrapers": {
-			"types": "./src/web/scrapers/index.ts",
-			"import": "./src/web/scrapers/index.ts"
-		},
 		"./web/scrapers/*": {
 			"types": "./src/web/scrapers/*.ts",
 			"import": "./src/web/scrapers/*.ts"
@@ -553,7 +596,6 @@
 		"@oh-my-soup/pi-wire": "catalog:",
 		"@oh-my-soup/snapcompact": "catalog:",
 		"@opentelemetry/api": "catalog:",
-		"@opentelemetry/api-logs": "catalog:",
 		"@opentelemetry/context-async-hooks": "catalog:",
 		"@opentelemetry/exporter-logs-otlp-proto": "catalog:",
 		"@opentelemetry/exporter-metrics-otlp-proto": "catalog:",
@@ -561,16 +603,17 @@
 		"@opentelemetry/resources": "catalog:",
 		"@opentelemetry/sdk-logs": "catalog:",
 		"@opentelemetry/sdk-metrics": "catalog:",
-		"@opentelemetry/sdk-trace-base": "catalog:",
-		"@opentelemetry/sdk-trace-node": "catalog:",
-		"axe-core": "4.13.0",
+		"@opentelemetry/sdk-trace": "catalog:",
+		"axe-core": "4.14.1",
 		"camoufox-js": "catalog:",
 		"chromium-bidi": "catalog:",
-		"puppeteer-core": "catalog:"
+		"puppeteer-core": "catalog:",
+		"yaml": "catalog:"
 	},
 	"devDependencies": {
 		"@types/bun": "catalog:",
-		"@webgpu/types": "0.1.74"
+		"@webgpu/types": "0.1.74",
+		"resedit": "3.1.1"
 	},
 	"engines": {
 		"bun": ">=1.4.4"

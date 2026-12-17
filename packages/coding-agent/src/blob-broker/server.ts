@@ -11,7 +11,8 @@
 import * as fs from "node:fs";
 import { probeEndpoint } from "../service/endpoint";
 import { endServiceThread, isDirectServiceThread, serveInThread } from "../subprocess/service-thread";
-import { isUploaderKind, LocalBlobBackend } from "./broker";
+import { LocalBlobBackend } from "./broker";
+import { isServeKind } from "./destinations";
 import {
 	blobBrokerConfigKey,
 	type BlobBrokerDoctorRequest,
@@ -25,7 +26,7 @@ import {
 	type BlobBrokerWorkerConfig,
 	type EnsureBlobRequest,
 	type EnsureBlobResponse,
-	type EnsureLazyRequest,
+	type EnsureLazyCallbackRequest,
 	RENDER_CALLBACK_PATH,
 	RENDER_CALLBACK_TOKEN_HEADER,
 } from "./protocol";
@@ -120,7 +121,7 @@ function createControlHandler(
 			return json({ publication } satisfies EnsureBlobResponse);
 		}
 		if (request.method === "POST" && pathname === "/lazy") {
-			const body = (await request.json()) as EnsureLazyRequest;
+			const body = (await request.json()) as EnsureLazyCallbackRequest;
 			const callback = `http://127.0.0.1:${body.callbackPort}${RENDER_CALLBACK_PATH}${encodeURIComponent(body.key)}`;
 			const token = body.callbackToken;
 			const publication = await backend.ensureLazy(body.key, body.mimeType, async () => {
@@ -156,13 +157,13 @@ export function startBlobBrokerThread(): void {
 		const cancelStartup = () => backend.stop();
 		signal.addEventListener("abort", cancelStartup, { once: true });
 		try {
-			const baseUrl = isUploaderKind(config.kind) ? "" : await backend.ensureStarted();
+			const baseUrl = isServeKind(config.kind) ? await backend.ensureStarted() : "";
 			signal.throwIfAborted();
 			if (baseUrl === null) throw new Error("Blob broker exposure failed to start");
 			const info: BlobBrokerInstance = {
 				baseUrl,
 				lazy: backend.supportsLazy,
-				configKey: blobBrokerConfigKey(configJson),
+				configKey: blobBrokerConfigKey(config),
 				instanceId: crypto.randomUUID(),
 			};
 			// A legacy listener may not hold our lease. Never unlink a live peer.
@@ -173,6 +174,8 @@ export function startBlobBrokerThread(): void {
 			server = Bun.serve({ unix: endpoint, fetch: createControlHandler(backend, config, info) });
 			// Windows denies stat on an active AF_UNIX socket.
 			if (process.platform !== "win32") bound = fs.lstatSync(endpoint, { throwIfNoEntry: false });
+			// A dead exposure disables every URL; retire so the next session starts a fresh one.
+			void backend.died.then(endServiceThread);
 			return close;
 		} catch (error) {
 			await close();

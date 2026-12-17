@@ -1,7 +1,7 @@
 import type { TextContent } from "@oh-my-soup/pi-ai";
 import { Snowflake } from "@oh-my-soup/pi-utils";
-import { sanitizeErrorLine } from "@oh-my-soup/pi-tui/chrome/error-block";
-import type { TaskParams, TaskToolDetails } from "@oh-my-soup/pi-tui/tools/task";
+import { sanitizeErrorLine } from "../modes/view-model/chrome/error-block";
+import type { TaskParams, TaskToolDetails } from "../task/task-details";
 import { discoverAgents } from "../task/discovery";
 import { isBundledSeance, resolveSeanceSource } from "../task/seance";
 import { SEANCE_AGENT_NAME } from "../task/seance-policy";

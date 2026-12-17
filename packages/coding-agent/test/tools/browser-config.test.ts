@@ -14,38 +14,38 @@ function sessionWith(settings: Record<string, unknown>): ToolSession {
 }
 
 describe("browser backend precedence", () => {
-	it("opens Camoufox without an app or configured browser", () => {
-		expect(resolveBrowserKind({ action: "open" }, sessionWith({}), {})).toMatchObject({
+	it("opens Camoufox without an app or configured browser", async () => {
+		expect(await resolveBrowserKind({ action: "open" }, sessionWith({}), {})).toMatchObject({
 			kind: "camoufox",
 			headless: true,
 		});
 	});
 
-	it("honors an explicit Camoufox open over relay and CDP defaults", () => {
+	it("honors an explicit Camoufox open over relay and CDP defaults", async () => {
 		const session = sessionWith({ "browser.relay": true, "browser.cdpUrl": "http://127.0.0.1:9222" });
-		expect(resolveBrowserKind({ action: "open", app: "camoufox", headed: true }, session, {})).toMatchObject({
+		expect(await resolveBrowserKind({ action: "open", app: "camoufox", headed: true }, session, {})).toMatchObject({
 			kind: "camoufox",
 			headless: false,
 		});
 	});
 
-	it("skips the relay on auto and opens Camoufox when there is nothing to attach to", () => {
+	it("skips the relay on auto and opens Camoufox when there is nothing to attach to", async () => {
 		const session = sessionWith({ "browser.relay": true });
-		expect(resolveBrowserKind({ action: "open", app: "auto" }, session, {}).kind).toBe("camoufox");
+		expect((await resolveBrowserKind({ action: "open", app: "auto" }, session, {})).kind).toBe("camoufox");
 	});
 
-	it("uses configured CDP before cmux or Camoufox while preserving an explicit endpoint override", () => {
+	it("uses configured CDP before cmux or Camoufox while preserving an explicit endpoint override", async () => {
 		const session = sessionWith({
 			"browser.cdpUrl": " http://127.0.0.1:9222/ ",
 			"browser.relay": false,
 			"browser.cmux": true,
 		});
 		const env = { CMUX_SOCKET_PATH: "/tmp/cmux.sock" };
-		expect(resolveBrowserKind({ action: "open" }, session, env)).toEqual({
+		expect(await resolveBrowserKind({ action: "open" }, session, env)).toEqual({
 			kind: "connected",
 			cdpUrl: "http://127.0.0.1:9222",
 		});
-		expect(resolveBrowserKind({ action: "open", app: "http://127.0.0.1:9333/" }, session, env)).toEqual({
+		expect(await resolveBrowserKind({ action: "open", app: "http://127.0.0.1:9333/" }, session, env)).toEqual({
 			kind: "connected",
 			cdpUrl: "http://127.0.0.1:9333",
 		});

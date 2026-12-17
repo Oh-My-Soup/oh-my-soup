@@ -20,7 +20,10 @@
  *
  * In both modes the synthesis session (worker, player) opens lazily on the
  * first speakable segment, and an idle timer speaks buffered text when
- * generation stalls (tool call, thinking block). One
+ * generation stalls (tool call, thinking block). The session is local Phonon
+ * streaming unless `speech.cloud` is on and the speech role chain starts with
+ * an explicitly configured cloud model, which then synthesizes each segment as WAV
+ * ({@link createCloudSpeechStream}). One
  * {@link StreamingAudioPlayer} per utterance plays chunks back gaplessly;
  * utterance playback is chained so sequential utterances never overlap.
  *
@@ -37,20 +40,30 @@
  * questions); the event controller wires the per-session model source and
  * enhancer via {@link Vocalizer.setModelSource} and {@link Vocalizer.setEnhancer}.
  */
-import type { ModelBrowserRegistry } from "@oh-my-soup/pi-tui/overlays/model-browser";
+import type { Api, ApiKeyResolver, Model } from "@oh-my-soup/pi-ai";
+import { isSpeechApi, speechModelSupportsFormat } from "@oh-my-soup/pi-ai/speech";
+import type { ModelBrowserRegistry } from "../modes/view-model/overlays/model-browser";
 import { logger } from "@oh-my-soup/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { type Settings, settings } from "../config/settings";
+import type * as cloudStreamModule from "./cloud-stream";
 import { DEFAULT_TTS_VOICE, TTS_LOCAL_MODELS } from "./models";
 import { SpeakableStream } from "./speakable";
 import { BlockAccumulator, type SpeechEnhancer } from "./speech-enhancer";
 import { createStreamingPlayer, DUCK_GAIN } from "./streaming-player";
 import type * as ttsClientModule from "./tts-client";
-import type { TtsStreamHandle, TtsStreamOptions } from "./tts-client";
+import type { TtsStreamHandle } from "./tts-client";
 
-import { cfgSpeechEnabled, cfgSpeechEnhanced, cfgSpeechSpeed, cfgSpeechVoice, cfgTtsLocalModel } from "./settings";
+import {
+	cfgSpeechCloud,
+	cfgSpeechEnabled,
+	cfgSpeechEnhanced,
+	cfgSpeechSpeed,
+	cfgSpeechVoice,
+	cfgTtsLocalModel,
+} from "./settings";
 
 /** Quiet time on the delta stream before the buffered partial is spoken. */
 const IDLE_FLUSH_MS = 1000;
@@ -60,31 +73,38 @@ const COALESCE_MIN_CHARS = 400;
 const MAX_REWRITES_IN_FLIGHT = 2;
 
 /**
- * Lazy-load the synthesis client: `tts-client.ts` pulls the whole subprocess
- * worker stack (worker-client, tiny title IPC env), and the vocalizer is
- * imported by interactive startup — so the client loads only when the first
- * speakable segment opens a session. Deferral is the point; specifier fixed.
+ * Lazy-load the synthesis modules: `tts-client.ts` pulls the whole worker
+ * stack (model-worker host, daemon client) and `cloud-stream.ts` imports it,
+ * while the vocalizer is imported by interactive startup — so they load only
+ * when the first speakable segment opens a session. Deferral is the point;
+ * specifiers fixed.
  */
-type TtsClientModule = typeof ttsClientModule;
-let loadedTtsClient: TtsClientModule | undefined;
-async function loadTtsClient(): Promise<TtsClientModule> {
-	loadedTtsClient ??= await import("./tts-client");
-	return loadedTtsClient;
+interface SynthesisModules {
+	client: typeof ttsClientModule;
+	cloud: typeof cloudStreamModule;
+}
+let loadedSynthesis: SynthesisModules | undefined;
+async function loadSynthesis(): Promise<SynthesisModules> {
+	if (!loadedSynthesis) {
+		const [client, cloud] = await Promise.all([import("./tts-client"), import("./cloud-stream")]);
+		loadedSynthesis = { client, cloud };
+	}
+	return loadedSynthesis;
 }
 
 /**
  * Synchronous facade over a lazily-loaded synthesis stream. `push`/`end`
- * buffer until the client module resolves, then replay in order onto the real
+ * buffer until the modules resolve, then replay in order onto the real
  * handle; `chunks` waits for it. Keeps the session-opening path sync.
- * An abort that fires before the module resolves is honored by
- * `synthesizeStream` itself (an aborted signal yields a closed channel).
+ * An abort that fires before the modules resolve is honored by the opened
+ * stream itself (an aborted signal yields a closed channel).
  */
-function openLazyStream(modelKey: string, options: TtsStreamOptions): TtsStreamHandle {
+function openLazyStream(open: (modules: SynthesisModules) => TtsStreamHandle): TtsStreamHandle {
 	const buffered: string[] = [];
 	let ended = false;
 	let real: TtsStreamHandle | null = null;
-	const ready = loadTtsClient().then(module => {
-		const handle = module.ttsClient.synthesizeStream(modelKey, options);
+	const ready = loadSynthesis().then(modules => {
+		const handle = open(modules);
 		for (const text of buffered) handle.push(text);
 		buffered.length = 0;
 		if (ended) handle.end();
@@ -106,21 +126,52 @@ function openLazyStream(modelKey: string, options: TtsStreamOptions): TtsStreamH
 	};
 }
 
+/**
+ * How long a cloud speech model that failed permanently (missing key, 4xx) is
+ * skipped. Bounded rather than session-long so a fixed key or `models.yml` takes
+ * effect without a restart, while a broken model costs one request per window.
+ */
+const CLOUD_FAILURE_COOLDOWN_MS = 5 * 60_000;
+
+/** Registry surface the vocalizer resolves the speech role and cloud credentials through. */
+export interface VocalizerRegistry extends ModelBrowserRegistry {
+	resolver(model: Model<Api>, sessionId?: string): ApiKeyResolver;
+}
+
 export interface VocalizerModelSource {
 	settings: Settings;
-	registry: ModelBrowserRegistry;
+	registry: VocalizerRegistry;
 	getSessionProvider?: () => string | undefined;
+	/** Session whose credential affinity cloud synthesis uses. */
+	getSessionId?: () => string | undefined;
 }
 
 /** Resolve the first speech-role candidate that the local streaming worker can run. */
 export function resolveLocalSpeechModelId(source: VocalizerModelSource): string {
-	const pool = roleCandidatePool("speech", source.settings, source.registry);
-	const local = resolveRoleChain("speech", source.settings, pool).find(
-		candidate =>
-			candidate.model.api === "local-inference" &&
-			(!cfgOffline.get(source.settings) || candidate.model.provider === source.getSessionProvider?.()),
+	return (
+		resolveVocalizerSpeechChain(source).find(model => model.api === "local-inference")?.id ?? TTS_LOCAL_MODELS[0].key
 	);
-	return local?.model.id ?? TTS_LOCAL_MODELS[0].key;
+}
+
+/**
+ * Speech-role candidates the vocalizer can play, in chain order: local models,
+ * plus (with `speech.cloud` on) explicitly configured cloud speech models that
+ * return WAV. With `speech.cloud` off, or for unconfigured cloud defaults,
+ * speech stays on-device. `models.offline` admits only the session provider's
+ * models, as for {@link resolveLocalSpeechModelId}.
+ */
+export function resolveVocalizerSpeechChain(source: VocalizerModelSource): Model<Api>[] {
+	const pool = roleCandidatePool("speech", source.settings, source.registry);
+	const allowCloud = cfgSpeechCloud.get(source.settings);
+	const offline = cfgOffline.get(source.settings);
+	return resolveRoleChain("speech", source.settings, pool)
+		.filter(
+			({ model, explicit }) =>
+				(!offline || model.provider === source.getSessionProvider?.()) &&
+				(model.api === "local-inference" ||
+					(explicit && allowCloud && isSpeechApi(model.api) && speechModelSupportsFormat(model, "wav"))),
+		)
+		.map(candidate => candidate.model);
 }
 
 export interface VocalizerPlayer {
@@ -163,6 +214,8 @@ export class Vocalizer {
 	#enhancer: SpeechEnhancer | null = null;
 	/** Live per-session settings and registry used to resolve the speech role. */
 	#modelSource: VocalizerModelSource | null = null;
+	/** Cloud speech models (`provider/id`) that failed permanently, mapped to when they may be tried again. */
+	#cloudCooldowns = new Map<string, number>();
 	/** Fires when the delta stream goes quiet mid-sentence; speaks the partial. */
 	#idleTimer: NodeJS.Timeout | null = null;
 	/** Abort controllers of every not-yet-finished utterance; all aborted on {@link clear}. */
@@ -189,10 +242,11 @@ export class Vocalizer {
 		this.#enhancer = enhancer;
 	}
 
-	/** Wire (or drop) the live per-session model source used by local speech synthesis. */
+	/** Wire (or drop) the live per-session model source that resolves the speech role. */
 	setModelSource(source: VocalizerModelSource | null): void {
 		this.clear();
 		this.#modelSource = source;
+		this.#cloudCooldowns.clear();
 	}
 
 	/** Stop any active local synthesis when the session provider no longer permits it. */
@@ -443,13 +497,33 @@ export class Vocalizer {
 	 */
 	#openSession(abort: AbortController): TtsStreamHandle {
 		const source = this.#modelSource;
-		const modelKey = source
-			? resolveLocalSpeechModelId(source)
-			: cfgTtsLocalModel.get(settings) || TTS_LOCAL_MODELS[0].key;
 		const sessionSettings = source?.settings ?? settings;
 		const voice = cfgSpeechVoice.get(sessionSettings) || DEFAULT_TTS_VOICE;
 		const speed = cfgSpeechSpeed.get(sessionSettings);
-		const handle = openLazyStream(modelKey, { voice, speed, signal: abort.signal });
+		const now = Date.now();
+		const chain = source
+			? resolveVocalizerSpeechChain(source).filter(
+					model => (this.#cloudCooldowns.get(`${model.provider}/${model.id}`) ?? 0) <= now,
+				)
+			: [];
+		const first = chain[0];
+		const localKey =
+			first?.id ??
+			(source ? resolveLocalSpeechModelId(source) : cfgTtsLocalModel.get(settings) || TTS_LOCAL_MODELS[0].key);
+		// A local head streams through the worker; a cloud head synthesizes per segment.
+		const handle = openLazyStream(({ client, cloud }) =>
+			source && first && first.api !== "local-inference"
+				? cloud.createCloudSpeechStream({
+						chain,
+						resolveApiKey: model => source.registry.resolver(model, source.getSessionId?.()),
+						localVoice: voice,
+						localSpeed: speed,
+						onPermanentFailure: model =>
+							this.#cloudCooldowns.set(`${model.provider}/${model.id}`, Date.now() + CLOUD_FAILURE_COOLDOWN_MS),
+						signal: abort.signal,
+					})
+				: client.ttsClient.synthesizeStream(localKey, { voice, speed, signal: abort.signal }),
+		);
 		const player = this.#createPlayer();
 		player.setGain(this.#ducked ? DUCK_GAIN : 1);
 		this.#liveAborts.add(abort);

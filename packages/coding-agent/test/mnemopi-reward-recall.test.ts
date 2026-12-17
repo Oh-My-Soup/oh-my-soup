@@ -104,7 +104,7 @@ describe("Mnemopi reward delivery", () => {
 		const { prediction, id } = await retain(state, tools);
 		const child = await start(state);
 		expect(child.state.rewards).toBeUndefined();
-		expect(child.state.getScopedStats()[0]?.rewards).toBeUndefined();
+		expect((await child.state.getScopedStats())[0]?.rewards).toBeUndefined();
 		await new MemoryRecallTool(child.tools).execute("child", { query });
 		await new MemoryRecallTool({ ...tools, getSessionId: () => child.state.sessionId }).execute("advisor", { query });
 		await state.collectScopedRecallResults(query, { project: root.path(), sessionId: child.state.sessionId });
@@ -116,9 +116,9 @@ describe("Mnemopi reward delivery", () => {
 		expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining(content) });
 		begin(state, "owner")(true);
 		expect(prediction()).toBeGreaterThan(0.5);
-		expect(state.getScopedStats()[0]?.rewards).toMatchObject({ mode: "shadow", outcomes: 2, successes: 2 });
+		expect((await state.getScopedStats())[0]?.rewards).toMatchObject({ mode: "shadow", outcomes: 2, successes: 2 });
 		cfgMnemopiRewardMode.override(tools.settings, "off");
-		expect(child.state.editScopedMemory("forget", id).status).toBe("deleted");
+		expect((await child.state.editScopedMemory("forget", id)).status).toBe("deleted");
 		expect(prediction()).toBe(0.5);
 	});
 
@@ -205,7 +205,9 @@ describe("Mnemopi reward delivery", () => {
 		expect(replay?.commit()).toBe(true);
 		begin(state, "replayed")(false);
 		expect(prediction()).toBeCloseTo(earned);
-		expect(state.editScopedMemory("update", id, { content: "A different eviction policy." }).status).toBe("updated");
+		expect((await state.editScopedMemory("update", id, { content: "A different eviction policy." })).status).toBe(
+			"updated",
+		);
 		expect(prediction()).toBe(0.5);
 	});
 
@@ -214,7 +216,7 @@ describe("Mnemopi reward delivery", () => {
 		const { prediction } = await retain(state, tools, "global");
 		await new MemoryRecallTool(tools).execute("global", { query });
 		begin(state, "global")(true);
-		expect(state.getScopedStats()[0]?.rewards?.outcomes).toBe(1);
+		expect((await state.getScopedStats())[0]?.rewards?.outcomes).toBe(1);
 		expect(prediction()).toBe(0.5);
 	});
 
@@ -224,7 +226,7 @@ describe("Mnemopi reward delivery", () => {
 		const off = begin(state, "off");
 		cfgMnemopiRewardMode.override(settings, "off");
 		expect(state.rewards).toBeUndefined();
-		expect(state.getScopedStats()[0]?.rewards).toBeUndefined();
+		expect((await state.getScopedStats())[0]?.rewards).toBeUndefined();
 		cfgMnemopiRewardMode.override(settings, "auto");
 		off(true);
 		const backend = begin(state, "backend");
@@ -238,13 +240,13 @@ describe("Mnemopi reward delivery", () => {
 		const reset = begin(state, "reset");
 		state.resetConversationTracking();
 		reset(true);
-		expect(state.getScopedStats()[0]?.rewards).toMatchObject({ mode: "auto", outcomes: 0 });
+		expect((await state.getScopedStats())[0]?.rewards).toMatchObject({ mode: "auto", outcomes: 0 });
 		begin(state, "current")(true);
-		expect(state.getScopedStats()[0]?.rewards?.outcomes).toBe(1);
+		expect((await state.getScopedStats())[0]?.rewards?.outcomes).toBe(1);
 		const cleared = begin(state, "clear");
 		await mnemopiBackend.clear(root.path(), root.path(), state.session);
 		cleared(true);
 		expect(state.rewards).toBeUndefined();
-		expect(tools.getMnemopiSessionState?.()?.getScopedStats()[0]?.rewards?.outcomes).toBe(0);
+		expect((await tools.getMnemopiSessionState?.()?.getScopedStats())?.[0]?.rewards?.outcomes).toBe(0);
 	});
 });

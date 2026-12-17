@@ -3,30 +3,34 @@
  *
  * Owns policy and session state — provider gating, quarantine, the lazy-frame
  * producer registry, and the render-callback server — and delegates URL
- * minting to a {@link BlobBackend}: the project-shared blob daemon when
- * reachable, an in-process backend otherwise. Every failure at any layer
+ * minting to a {@link BlobBackend}: the project-shared blob service thread
+ * when reachable, in-process backends otherwise. Every failure at any layer
  * degrades to inline base64.
  */
 
 import * as path from "node:path";
-import type { Context, ImageContent, Model } from "@oh-my-soup/pi-ai";
+import { type Context, type ImageContent, type Model, messageImageBlocks } from "@oh-my-soup/pi-ai/types";
 import { getBlobsDir, logger } from "@oh-my-soup/pi-utils";
+import { LRUCache } from "@oh-my-soup/pi-utils/lru";
 import * as snapcompact from "@oh-my-soup/snapcompact";
 import type { Settings } from "../config/settings";
-import { type BlobBackend, LocalBlobBackend } from "./broker";
+import { clampProviderContextImageBytes } from "../session/provider-image-budget";
+import type * as LocalBroker from "./broker";
+import type { BlobBackend } from "./broker";
 import {
 	contextHasImages,
 	contextHasImageUrls,
 	contextHasProviderFiles,
 	decorateContextImages,
 	inlineContextImages,
+	mapContextImages,
 	supportsRemoteImageUrls,
 } from "./context-images";
 import { connectDaemonBlobBackend, type RenderCallbackHost } from "./daemon";
-import type { BlobBrokerWorkerConfig } from "./protocol";
-import { RENDER_CALLBACK_PATH, RENDER_CALLBACK_TOKEN_HEADER } from "./protocol";
+import { type BlobBrokerWorkerConfig, RENDER_CALLBACK_PATH, RENDER_CALLBACK_TOKEN_HEADER } from "./protocol";
 import { ProviderFileCache } from "./provider-file-types";
-import { type ProviderFileCredentialResolver, ProviderFileManager } from "./provider-files";
+import type { ProviderFileCredentialResolver } from "./provider-file-credential";
+import { ProviderFileManager } from "./provider-files";
 import type { BlobPublication } from "./publication";
 import { BlobBrokerSavingsJournal, type BlobBrokerSavingsRecord, blobBrokerSavingsJournalPath } from "./savings";
 import type { LazyBlobFetcher } from "./store";
@@ -42,9 +46,10 @@ import {
 	cfgImagesUrlsPublicBaseUrl,
 	cfgImagesUrlsSshRemotePort,
 	cfgImagesUrlsSshTarget,
-	cfgImagesUrls,
 	cfgImagesUrlsTtlHours,
 } from "./settings";
+
+export { queryBlobBrokerDoctor, queryBlobBrokerProbe, queryBlobBrokerPurge, queryBlobBrokerStatus } from "./daemon";
 
 /**
  * Render-on-fetch hook handed to the snapcompact inline transformer: returns
@@ -153,6 +158,10 @@ export class ImageUrlService {
 	#publicationByUrl = new Map<string, BlobPublication>();
 	/** Backend range and content key retained by URL for ordered fallback. */
 	#publicationSourceByUrl = new Map<string, { rangeStart: number; rangeEnd: number; hash: string }>();
+	/** Reference each image was first sent with per provider, in the epoch it was sent (see {@link decorateContext}). */
+	#sentForms = new LRUCache<string, { epoch: number; url?: string; providerFile?: ImageContent["providerFile"] }>({
+		max: 2048,
+	});
 	#callback: { port: number; token: string; server: Bun.Server<undefined> } | null | undefined;
 	#daemonEnabled: boolean;
 	#providerFiles: ProviderFileManager | undefined;
@@ -177,7 +186,7 @@ export class ImageUrlService {
 		this.#savingsJournal = options?.savingsJournal;
 	}
 
-	/** Kick off daemon/exposure startup in the background to hide latency. */
+	/** Kick off service/exposure startup in the background to hide latency. */
 	prewarm(): void {
 		const position = Math.min(this.#providerFilePosition, this.#configs.length);
 		const configs = position > 0 ? this.#configs.slice(0, position) : this.#configs.slice(position);
@@ -199,6 +208,7 @@ export class ImageUrlService {
 
 	async #resolveBackend(configs: readonly BlobBrokerWorkerConfig[]): Promise<BlobBackend | null> {
 		const backends: BlobBackend[] = [];
+		// The project service thread hosts one configuration: the session's primary destination.
 		const daemonConfig = configs[0];
 		const daemon =
 			this.#daemonEnabled && daemonConfig === this.#configs[0]
@@ -207,6 +217,8 @@ export class ImageUrlService {
 		if (daemon) backends.push(daemon);
 		for (const config of configs) {
 			try {
+				// Loaded on first use: tunnels and uploaders stay out of sessions that never need them.
+				const { LocalBlobBackend }: typeof LocalBroker = require("./broker");
 				backends.push(new LocalBlobBackend(config));
 			} catch (error) {
 				logger.warn("blob-broker: backend unavailable; trying next backend", {
@@ -229,8 +241,8 @@ export class ImageUrlService {
 	}
 
 	/**
-	 * Loopback server the daemon renders lazy blobs through. Started once, on
-	 * the first lazy registration against a daemon backend.
+	 * Loopback server the service thread renders lazy blobs through. Started
+	 * once, on the first lazy registration against a shared backend.
 	 */
 	#ensureCallbackServer(): { port: number; token: string } | null {
 		if (this.#callback !== undefined) return this.#callback;
@@ -273,8 +285,14 @@ export class ImageUrlService {
 	 * Decorate images in configured backend order. The first source that can
 	 * represent an image wins; provider-native upload failures continue into
 	 * the following URL destinations without changing the session context.
+	 * `onSentFormsMoved` moves `sentFormEpoch` (a sanctioned prefix move) and returns the new epoch.
 	 */
-	async decorateContext(context: Context, model: Model): Promise<Context> {
+	async decorateContext(
+		context: Context,
+		model: Model,
+		sentFormEpoch?: number,
+		onSentFormsMoved?: () => number,
+	): Promise<Context> {
 		if (!contextHasImages(context)) return context;
 		const position = Math.min(this.#providerFilePosition, this.#configs.length);
 		let decorated = context;
@@ -295,8 +313,80 @@ export class ImageUrlService {
 				`range:${position}:${this.#configs.length}`,
 			);
 		}
+		if (sentFormEpoch !== undefined) {
+			const kept = this.#keepSentForms(decorated, model, sentFormEpoch);
+			// Images kept inline that now have a reference would push the request over the provider's
+			// byte budget, and the clamp would drop images and move the prefix anyway: send the
+			// references instead, and keep those from here on: recorded in the epoch the move opens, which
+			// the next request reads.
+			if (kept !== decorated && clampProviderContextImageBytes(kept, model) !== kept) {
+				this.#recordSentForms(decorated, model, onSentFormsMoved?.() ?? sentFormEpoch);
+			} else {
+				decorated = kept;
+			}
+		}
 		await this.#recordSavings(context, decorated, model);
 		return decorated;
+	}
+
+	#sentFormKey(model: Model, block: ImageContent): string {
+		// Per model, like its head and epoch: a switch back to a warm model resends what it cached.
+		return `${model.provider}\0${model.id}\0${block.mimeType}\0${Bun.hash(block.data)}`;
+	}
+
+	/** Records every image's form in `context` as the one it was sent with in `epoch`. */
+	#recordSentForms(context: Context, model: Model, epoch: number): void {
+		mapContextImages(context, block => {
+			if (block.data) {
+				this.#sentForms.set(this.#sentFormKey(model, block), {
+					epoch,
+					url: block.url,
+					providerFile: block.providerFile,
+				});
+			}
+			return block;
+		});
+	}
+
+	/**
+	 * With `sentFormEpoch` (the cached provider requests), an image keeps the reference it was first
+	 * sent with until the epoch moves: one sent inline stays inline after its upload lands, and one sent
+	 * by URL keeps that URL while it is still published. Only an unusable reference (quarantined
+	 * provider, expired URL) switches, since sending it would fail.
+	 */
+	#keepSentForms(context: Context, model: Model, epoch: number): Context {
+		return mapContextImages(context, block => {
+			if (!block.data) return block;
+			const { url, providerFile, ...inline } = block;
+			const key = this.#sentFormKey(model, block);
+			const sent = this.#sentForms.get(key);
+			if (sent?.epoch !== epoch) {
+				this.#sentForms.set(key, { epoch, url, providerFile });
+				return block;
+			}
+			if (!sent.url && !sent.providerFile) return url || providerFile ? inline : block;
+			// A sent reference stays while it still works: a URL while its publication is live, a provider
+			// file while it is still the handle this request carries (not quarantined, expired, or re-issued).
+			const publication = sent.url ? this.#publicationByUrl.get(sent.url) : undefined;
+			const urlUsable =
+				!sent.url ||
+				(publication !== undefined && (publication.expiresAt === undefined || publication.expiresAt > Date.now()));
+			const fileUsable =
+				!sent.providerFile ||
+				(providerFile?.provider === sent.providerFile.provider &&
+					providerFile.id === sent.providerFile.id &&
+					providerFile.uri === sent.providerFile.uri);
+			if (!urlUsable || !fileUsable) {
+				this.#sentForms.set(key, { epoch, url, providerFile });
+				return block;
+			}
+			if (url === sent.url && providerFile === sent.providerFile) return block;
+			return {
+				...inline,
+				...(sent.url ? { url: sent.url } : {}),
+				...(sent.providerFile ? { providerFile: sent.providerFile } : {}),
+			};
+		});
 	}
 
 	async #recordSavings(source: Context, decorated: Context, model: Model): Promise<void> {
@@ -383,16 +473,12 @@ export class ImageUrlService {
 		if (!backend) return context;
 
 		const byHash = new Map<string, ImageContent[]>();
-		for (const message of context.messages) {
-			if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") continue;
-			if (!Array.isArray(message.content)) continue;
-			for (const block of message.content) {
-				if (block.type !== "image" || block.url || block.providerFile || block.data.length === 0) continue;
-				const hash = blockContentHash(block);
-				const group = byHash.get(hash);
-				if (group) group.push(block);
-				else byHash.set(hash, [block]);
-			}
+		for (const block of messageImageBlocks(context.messages)) {
+			if (block.url || block.providerFile || block.data.length === 0) continue;
+			const hash = blockContentHash(block);
+			const group = byHash.get(hash);
+			if (group) group.push(block);
+			else byHash.set(hash, [block]);
 		}
 		if (byHash.size === 0) return context;
 
@@ -441,7 +527,7 @@ export class ImageUrlService {
 				if (this.#providerFiles && this.#providerFilePosition === 0) return null;
 				const backend = await this.#ensureBackend();
 				if (!backend?.supportsLazy) return null;
-				const total = snapcompact.frames(text, { shape });
+				const total = await snapcompact.frames(text, { shape });
 				const count = maxFrames === undefined ? total : Math.min(total, maxFrames);
 				if (count <= 0) return null;
 				const textHash = Bun.hash(text).toString(16);
@@ -500,12 +586,8 @@ export class ImageUrlService {
 
 	#imageUrls(context: Context): string[] {
 		const urls: string[] = [];
-		for (const message of context.messages) {
-			if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") continue;
-			if (!Array.isArray(message.content)) continue;
-			for (const block of message.content) {
-				if (block.type === "image" && block.url) urls.push(block.url);
-			}
+		for (const block of messageImageBlocks(context.messages)) {
+			if (block.url) urls.push(block.url);
 		}
 		return urls;
 	}
@@ -659,72 +741,7 @@ export function resolveBlobBrokerConfigs(settings: Settings, projectDir: string)
 	return configs;
 }
 
-/**
- * Settings-bound {@link ImageUrlService} holder. Consult {@link current} per
- * request: any `images.urls.*` change stops the old service and builds a new
- * one (or none when disabled). Call {@link dispose} when the session ends.
- */
-export class LiveImageUrlService implements SnapcompactFrameSink {
-	#settings: Settings;
-	#projectDir: () => string;
-	#resolveCredential: ProviderFileCredentialResolver;
-	#current: ImageUrlService | undefined;
-	#generation = 0;
-	#unwatch: () => void;
-
-	constructor(settings: Settings, projectDir: () => string, resolveCredential: ProviderFileCredentialResolver) {
-		this.#settings = settings;
-		this.#projectDir = projectDir;
-		this.#resolveCredential = resolveCredential;
-		this.#current = this.#build();
-		this.#unwatch = cfgImagesUrls.listen(settings, () => this.#rebuild());
-	}
-
-	/** Service for the next request; `undefined` when image URLs are disabled. */
-	get current(): ImageUrlService | undefined {
-		return this.#current;
-	}
-
-	/** Bumped on every rebuild: frames minted by a replaced service no longer resolve. */
-	get generation(): number {
-		return this.#generation;
-	}
-
-	/** Lazy snapcompact frames from the current service; `null` (render eagerly) while disabled. */
-	async framesFor(text: string, shape: snapcompact.Shape, maxFrames?: number): Promise<ImageContent[] | null> {
-		const service = this.#current;
-		return service ? service.frameSink.framesFor(text, shape, maxFrames) : null;
-	}
-
-	/** Decorate `context` through the current service; identity when disabled. */
-	async decorateContext(context: Context, model: Model): Promise<Context> {
-		const service = this.#current;
-		return service ? service.decorateContext(context, model) : context;
-	}
-
-	/** Stop observing settings and shut down the current service. */
-	dispose(): void {
-		this.#unwatch();
-		this.#current?.stop();
-		this.#current = undefined;
-	}
-
-	#build(): ImageUrlService | undefined {
-		const service = createImageUrlServiceFromSettings(this.#settings, this.#projectDir(), this.#resolveCredential);
-		service?.prewarm();
-		return service;
-	}
-
-	#rebuild(): void {
-		const previous = this.#current;
-		this.#generation++;
-		this.#current = this.#build();
-		previous?.stop();
-		logger.debug("blob-broker: image URL service rebuilt from settings", { enabled: this.#current !== undefined });
-	}
-}
-
-/** Resolve the settings group into a service; `undefined` when disabled. */
+/** Build the configured service; `undefined` when disabled or no destination is available. */
 export function createImageUrlServiceFromSettings(
 	settings: Settings,
 	projectDir: string,

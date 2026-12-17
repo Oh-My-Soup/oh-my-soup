@@ -2,9 +2,6 @@ import { type } from "@oh-my-soup/omstype";
 import type { AgentTool, AgentToolResult } from "@oh-my-soup/pi-agent-core";
 import type { Model } from "@oh-my-soup/pi-ai";
 import { resolveCatalogPolicy } from "@oh-my-soup/pi-catalog/compat/catalog-policy";
-import { type Component, Markdown } from "@oh-my-soup/pi-tui";
-import type { RenderResultOptions } from "../extensibility/custom-tools/types";
-import { getMarkdownTheme, type Theme } from "@oh-my-soup/pi-tui/theme";
 
 /** Whether the model accepts reasoning in scratchpad tool inputs rather than native thinking blocks. */
 export function supportsThinkingTool(model: Model | null | undefined): boolean {
@@ -58,32 +55,6 @@ const thinkSchema = type({
 
 type ThinkParams = typeof thinkSchema.infer;
 
-export type ThinkRenderArgs = {
-	thoughts?: string;
-};
-
-/** Canonical presentation shared by explicit tool calls and parsed in-band thinking tags. */
-export function renderThinkingScratchpad(thoughts: string, uiTheme: Theme): Markdown {
-	return new Markdown(thoughts, 1, 0, getMarkdownTheme(), {
-		color: (text: string) => uiTheme.fg("thinkingText", text),
-		italic: true,
-	});
-}
-
-export const thinkToolRenderer = {
-	inline: true,
-	renderCall(args: ThinkRenderArgs, _options: RenderResultOptions, uiTheme: Theme): Component {
-		const thoughts =
-			typeof args === "object" && args !== null && "thoughts" in args && typeof args.thoughts === "string"
-				? args.thoughts
-				: "";
-		return renderThinkingScratchpad(thoughts, uiTheme);
-	},
-	renderResult(): Component {
-		return undefined as unknown as Component;
-	},
-};
-
 interface ThinkToolDetails {
 	recorded: true;
 }
@@ -102,14 +73,6 @@ export class ThinkTool implements AgentTool<typeof thinkSchema, ThinkToolDetails
 	readonly intent = "omit" as const;
 
 	async execute(_toolCallId: string, _params: ThinkParams): Promise<AgentToolResult<ThinkToolDetails>> {
-		return {
-			content: [
-				{
-					type: "text",
-					text: "Continue.",
-				},
-			],
-			details: { recorded: true },
-		};
+		return { content: [{ type: "text", text: "Continue." }], details: { recorded: true } };
 	}
 }

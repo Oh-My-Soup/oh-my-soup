@@ -2,8 +2,8 @@ import * as path from "node:path";
 import { type } from "@oh-my-soup/omstype";
 import { type AgentTool, type AgentToolResult, validateAgentToolArguments } from "@oh-my-soup/pi-agent-core";
 import { digestOutput } from "@oh-my-soup/pi-natives";
-import type { BashToolDetails } from "@oh-my-soup/pi-tui/tools/bash";
-import { formatDuration, pathIsWithin, sanitizeText, truncate } from "@oh-my-soup/pi-utils";
+import type { BashToolDetails } from "../details/bash";
+import { formatDuration, pathIsWithin, sanitizeText, spillUrl, truncate } from "@oh-my-soup/pi-utils";
 import { parseCleanseDiagnostics } from "../../cleanse/parsers";
 import { beginRewardCheck } from "../../mnemopi/reward-check";
 import { localRewards } from "../../mnemopi/reward-owner";
@@ -72,7 +72,7 @@ async function captureOutput(session: ToolSession, output: string, details: Bash
 	if (!meta?.artifactError && !meta?.truncation?.artifactElidedBytes && !columns?.artifactElidedBytes) {
 		if (id) {
 			try {
-				const raw = await readDigestArtifact(session, `artifact://${id}`, signal);
+				const raw = await readDigestArtifact(session, spillUrl(id), signal);
 				return { raw, id, intact: true };
 			} catch {
 				throwIfAborted(signal);
@@ -93,7 +93,7 @@ async function summarizeFailure(session: ToolSession, raw: string, id?: string, 
 		const digest = await digestOutput({ text: raw, mode: "auto", budget: 300, signal });
 		if (!digest.text || digest.text.length >= raw.length) return;
 		if (!id) {
-			const artifact = await session.allocateOutputArtifact?.("verify");
+			const artifact = await session.allocateOutputArtifact?.();
 			if (!artifact?.id || !artifact.path) return;
 			await Bun.write(artifact.path, raw);
 			id = artifact.id;
@@ -464,9 +464,9 @@ export class VerifyTool implements AgentTool<typeof verifySchema> {
 					? await summarizeFailure(session, raw, id, signal)
 					: undefined;
 			const artifact = digest?.id ?? id;
-			const link = artifact ? `; artifact://${artifact}` : "";
+			const link = artifact ? `; ${spillUrl(artifact)}` : "";
 			lines.push(`${truncate(label, 320)}: ${status} (${duration})${link}`);
-			if (digest) digests.push(`#${index} digest (raw: artifact://${digest.id}):\n${digest.text}`);
+			if (digest) digests.push(`#${index} digest (raw: ${spillUrl(digest.id)}):\n${digest.text}`);
 			const output = sanitizeText(raw.slice(0, MAX_CAPTURE));
 			if (
 				finish &&

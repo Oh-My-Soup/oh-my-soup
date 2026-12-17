@@ -52,7 +52,7 @@ function revivalParent(cwd: string, source: AgentSession): AgentSession {
 	const toolInfos = source.getAllToolInfos();
 	const toolNames = source.getEnabledToolNames();
 	return {
-		sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
+		sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined, getSessionId: () => "revival-root" },
 		getAllToolInfos: () => toolInfos,
 		getEnabledToolNames: () => toolNames,
 		effectiveExtensionRoots: {
@@ -188,6 +188,8 @@ describe("seance artifact lifecycle", () => {
 				getApiKey: async () => "test-key",
 				modelOverride: [`${mock.model.provider}/${mock.model.id}`],
 				preparedSession: preparedSession(sourceFile, "host-session"),
+				// A `yield` tool exists only with an output schema.
+				outputSchema: {},
 				artifactsDir,
 				enableIrc: true,
 				enableLsp: false,
@@ -313,7 +315,6 @@ describe("seance artifact lifecycle", () => {
 				enableLsp: false,
 				enableMCP: false,
 				parentAgentId: "Main",
-				structured: false,
 				eventBus,
 			});
 			expect(result.exitCode).toBe(0);
@@ -370,12 +371,13 @@ describe("seance artifact lifecycle", () => {
 			sourceFile,
 			`${JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: "host", timestamp: "2026-10-01T00:00:00.000Z", cwd })}\n`,
 		);
+		// Spills live at each session's `local://` root (`<artifacts>/local/<N>.log`).
 		for (let id = 0; id < 5; id++) {
-			await Bun.write(path.join(sourceArtifacts, `${id}.read.log`), `source artifact ${id}`);
+			await Bun.write(path.join(sourceArtifacts, "local", `${id}.log`), `source artifact ${id}`);
 		}
 		const otherFile = path.join(tempDir.path(), "other", "other.jsonl");
-		await Bun.write(path.join(otherFile.slice(0, -".jsonl".length), "2.read.log"), "other session artifact 2");
-		await Bun.write(path.join(otherFile.slice(0, -".jsonl".length), "9.bash.log"), "other session only");
+		await Bun.write(path.join(otherFile.slice(0, -".jsonl".length), "local", "2.log"), "other session artifact 2");
+		await Bun.write(path.join(otherFile.slice(0, -".jsonl".length), "local", "9.log"), "other session only");
 		AgentRegistry.global().register({
 			id: "OtherSession",
 			displayName: "task",
@@ -393,24 +395,25 @@ describe("seance artifact lifecycle", () => {
 			repairInterruptedTail: true,
 		});
 		try {
-			expect(await fork.saveArtifact("seance output", "bash")).toBe("5");
+			expect(await fork.saveArtifact("seance output")).toBe("5");
 			const toolSession: ToolSession = {
 				cwd,
 				hasUI: false,
 				getSessionFile: () => fork.getSessionFile() ?? null,
 				getSessionSpawns: () => "",
 				getArtifactsDir: () => fork.getArtifactsDir(),
+				getSessionId: () => fork.getSessionId(),
 				settings: Settings.isolated(),
 				seanceSourceArtifactsDir: fork.getSeanceSourceArtifactsDir() ?? undefined,
 			};
 			const context = sessionResolveContext(toolSession);
 			const router = InternalUrlRouter.instance();
 
-			expect((await router.resolve("artifact://2", context)).content).toBe("source artifact 2");
-			expect((await router.resolve("artifact://5", context)).content).toBe("seance output");
-			await expect(router.resolve("artifact://9", context)).rejects.toThrow("Artifact 9 not found");
-			// Without the seance binding the other session's artifact is reachable, so the miss above is scoping.
-			expect((await router.resolve("artifact://9")).content).toBe("other session only");
+			// Inherited spill ids name the source's spills; the seance's own ids are allocated past them.
+			expect((await router.resolve("local://2.log", context)).content).toContain("source artifact 2");
+			expect((await router.resolve("local://5.log", context)).content).toContain("seance output");
+			// Another session's spill stays out of reach: a seance reads only its own and its source's.
+			await expect(router.resolve("local://9.log", context)).rejects.toThrow();
 		} finally {
 			await fork.close();
 		}
@@ -443,7 +446,7 @@ describe("seance artifact lifecycle", () => {
 				.map(entry => JSON.stringify(entry))
 				.join("\n")}\n`,
 		);
-		await Bun.write(path.join(artifactsDir, "0.read.log"), "host artifact bytes");
+		await Bun.write(path.join(artifactsDir, "local", "0.log"), "host artifact bytes");
 
 		const seanceIds = ["SeanceRepeatOne", "SeanceRepeatTwo"];
 		const mock = createMockModel({
@@ -483,6 +486,7 @@ describe("seance artifact lifecycle", () => {
 					getApiKey: async () => "test-key",
 					modelOverride: [`${mock.model.provider}/${mock.model.id}`],
 					preparedSession: preparedSession(sourceFile, "host"),
+					outputSchema: {},
 					artifactsDir,
 					enableLsp: false,
 					enableMCP: false,
@@ -494,12 +498,15 @@ describe("seance artifact lifecycle", () => {
 			const files = await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: artifactsDir }), file =>
 				file.replaceAll("\\", "/"),
 			);
+			// `<id>.json` is the structured result's sidecar (the yield carries `data`).
 			expect(files.toSorted()).toEqual([
-				"0.read.log",
+				"SeanceRepeatOne.json",
 				"SeanceRepeatOne.jsonl",
 				"SeanceRepeatOne.md",
+				"SeanceRepeatTwo.json",
 				"SeanceRepeatTwo.jsonl",
 				"SeanceRepeatTwo.md",
+				"local/0.log",
 			]);
 		} finally {
 			for (const id of seanceIds) {

@@ -1,6 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { buildModel } from "@oh-my-soup/pi-catalog/build";
 import { Effort } from "@oh-my-soup/pi-catalog/effort";
@@ -10,13 +8,12 @@ import { getBundledModel, getBundledModels } from "@oh-my-soup/pi-catalog/models
 import { seedModels } from "@oh-my-soup/pi-catalog/compat/providers";
 import { openaiModelManagerOptions } from "@oh-my-soup/pi-catalog/provider-models/openai-compat";
 import type { Api, ModelSpec } from "@oh-my-soup/pi-catalog/types";
-import type { FetchImpl } from "@oh-my-soup/pi-utils";
 import { applyGeneratedModelPolicies } from "../scripts/generated-policies";
+import { listFetch, withTempDir } from "./helpers/ucatalog2";
 
 const DAYBREAK_EFFORTS = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
-// The openai seed also carries transcription and embedding runners and the
-// GPT-6 line (Sol, Luna, 6.2 Astra); only the remaining Responses rows are
-// Daybreak/GPT-5.6 chat models.
+// The openai seed also carries the GPT-6 line (Sol, Luna, 6.2 Astra); only the
+// remaining Responses rows are Daybreak/GPT-5.6 chat models.
 const DAYBREAK_MODELS = seedModels("openai").filter(
 	model => model.api === "openai-responses" && !model.id.startsWith("gpt-6"),
 );
@@ -33,23 +30,16 @@ describe("OpenAI Daybreak and GPT-5.6 models", () => {
 			"gpt-5.6-terra": { input: 4, output: 18, cacheRead: 0.4, cacheWrite: 5 },
 			"gpt-5.6-terra-pro": { input: 4, output: 18, cacheRead: 0.4, cacheWrite: 5 },
 		} as const;
-		for (const [id, longContext] of Object.entries(longContextCosts)) {
+		const flat = { "daybreak-red-latest": undefined, "gpt-5.6-cyber": undefined };
+		for (const [id, longContext] of Object.entries({ ...longContextCosts, ...flat })) {
 			const model = getBundledModel<"openai-responses">("openai", id);
 			expect(model.compat.reasoningDisableMode).toBe("none-effort");
-			expect(model.cost.longContext).toEqual({ inputThreshold: 272_000, ...longContext });
-		}
-		for (const id of ["daybreak-red-latest", "gpt-5.6-cyber"]) {
-			const model = getBundledModel<"openai-responses">("openai", id);
-			expect(model.compat.reasoningDisableMode).toBe("none-effort");
-			expect(model.cost.longContext).toBeUndefined();
+			expect(model.cost.longContext).toEqual(longContext && { inputThreshold: 272_000, ...longContext });
 		}
 	});
 
 	test("exposes off and every GPT-5.6 wire effort on all Daybreak IDs", () => {
-		const generated: ModelSpec<Api>[] = DAYBREAK_MODELS.map(model => ({
-			...model,
-			cost: { ...model.cost },
-		}));
+		const generated: ModelSpec<Api>[] = DAYBREAK_MODELS.map(model => ({ ...model, cost: { ...model.cost } }));
 		applyGeneratedModelPolicies(generated);
 
 		for (const spec of generated) {
@@ -80,46 +70,36 @@ describe("OpenAI Decisions judge row", () => {
 	};
 
 	test("builds the seed as a GPT-6 Luna Decisions judge", () => {
-		const seed = seedModels("openai").find(model => model.id === "gpt-6-luna-decisions");
-		expect(seed).toBeDefined();
-		expect(buildModel(seed!)).toMatchObject({ name: "GPT-6 Luna Decisions", ...DECISIONS_ROW });
+		const seed = seedModels("openai").find(model => model.id === "gpt-6-luna-decisions")!;
+		expect(buildModel(seed)).toMatchObject({ name: "GPT-6 Luna Decisions", ...DECISIONS_ROW });
 	});
 
 	test("joins successful discovery while bundled seeds and discovered chat rows resolve unchanged", async () => {
-		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-openai-decisions-"));
-		try {
-			const fetchMock: FetchImpl = async () =>
-				Response.json({ data: [{ id: "gpt-5.5", object: "model", owned_by: "openai" }] });
-			const options = openaiModelManagerOptions({ apiKey: "sk-test", fetch: fetchMock });
+		await withTempDir(async dir => {
+			const { fetch } = listFetch([{ id: "gpt-5.5", object: "model", owned_by: "openai" }]);
+			const options = openaiModelManagerOptions({ apiKey: "sk-test", fetch });
 			const discovered = (await options.fetchDynamicModels?.()) ?? [];
 			const bundledIds = new Set(getBundledModels("openai").map(model => model.id));
 			const appended = discovered.filter(model => model.id !== "gpt-5.5");
-			// Only seeds the bundle lacks ride discovery; bundled seeds (Daybreak,
-			// transcription, embedding rows) keep their bundled materialization.
+			// Only seeds the bundle lacks ride discovery; bundled seeds keep their bundled materialization.
 			expect(appended.every(model => !bundledIds.has(model.id))).toBe(true);
 			if (!bundledIds.has("gpt-6-luna-decisions")) {
 				expect(appended.map(model => model.id)).toEqual(["gpt-6-luna-decisions"]);
 			}
 
-			const result = await resolveProviderModels(
-				{ ...options, cacheDbPath: path.join(tempDir, "models.db") },
-				"online",
-			);
+			const result = await resolveProviderModels({ ...options, cacheDbPath: path.join(dir, "models.db") }, "online");
 			expect(result.source).toBe("provider");
 			const rows = result.models.filter(model => model.id === "gpt-6-luna-decisions");
-			expect(rows).toHaveLength(1);
-			expect(rows[0]).toMatchObject(DECISIONS_ROW);
+			expect(rows).toMatchObject([DECISIONS_ROW]);
 			expect(result.models.find(model => model.id === "gpt-6-luna")?.kind).toBeUndefined();
 			expect(result.models.find(model => model.id === "whisper-1")).toEqual(getBundledModel("openai", "whisper-1"));
 
 			const failed = openaiModelManagerOptions({
 				apiKey: "sk-test",
-				fetch: async () => new Response("unavailable", { status: 503 }),
+				fetch: async () => new Response("", { status: 503 }),
 			});
 			expect(await failed.fetchDynamicModels?.()).toBeNull();
 			expect(openaiModelManagerOptions().fetchDynamicModels).toBeUndefined();
-		} finally {
-			await fs.rm(tempDir, { recursive: true, force: true });
-		}
+		});
 	});
 });

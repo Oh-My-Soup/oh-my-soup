@@ -90,7 +90,8 @@ loading costs again. Disconnecting or shutting down can release resources earlie
 - **MLX (Apple silicon only)**: `PI_TINY_DEVICE=mlx` selects `mlx-server.py` running from a pinned `mlx-lm` venv
   that oms installs under `~/.oms/agent/cache/tiny-mlx-runtime/` on first use (via `uv`, else
   `python3 -m venv` with Python ≥ 3.10). It downloads the model's pre-quantized 4-bit MLX export
-  (`mlxRepo` in the registry) into `~/.oms/agent/cache/tiny-models/mlx/` with per-byte progress,
+  (`mlxRepo` in the registry) into `~/.oms/agent/cache/tiny-models/mlx/` with per-byte progress
+  (both directories sit under `$XDG_CACHE_HOME/oms/cache/` instead when XDG caching is enabled),
   loads it with `mlx_lm.load`, and serves the same message protocol. MLX ignores `PI_TINY_DTYPE`.
   On an unsupported host or if MLX worker startup fails, OMS uses native CPU inference, which
   requires the native checkpoint even if the MLX export is already cached.
@@ -138,7 +139,7 @@ In the earlier q4 CPU runs, parallel multi-GB downloads saturated I/O and made l
 | LFM2.5-350M        | 292MB |     166 / 266ms |      4/30 | Aggressively terse, often a one-word label      |
 
 **Shipped local options**: `lfm2.5-230m`, `lfm2.5-350m`, `falcon-h1-90m`.
-When `modelRoles.tiny` is unset, title generation resolves its built-in online role path; no local weights are downloaded automatically. A local primary is an explicit no-billing boundary: if its worker fails or returns no title, the session stays untitled instead of falling through to an online model. The default download for a bare `oms tiny-models` command is `lfm2.5-230m`.
+When `modelRoles.tiny` is unset, title generation resolves its built-in online role path; no local weights are downloaded automatically. A local primary is an explicit no-billing boundary: if its worker fails or returns no title, the session stays untitled instead of falling through to an online model. `display.stepSummaries` captions follow the same rule: a failing local primary leaves the step uncaptioned and sends no step text online. The default download for a bare `oms tiny-models` command is `lfm2.5-230m`.
 
 ## Task 2: Mnemopi memory (`modelRoles.memory`)
 
@@ -211,6 +212,8 @@ The `speech` role accepts TTS catalog models and the `dictation` role accepts ST
 `local/kokoro` synthesizes 24 kHz mono audio. The worker downloads about **333 MB** from `mlx-community/Kokoro-82M-bf16`: `config.json`, the 327 MB **F32** `kokoro-v1_0.safetensors` checkpoint and 12 `voices/<id>.safetensors` files. Despite the repository name, this does not require MLX. The default projection precision is `q8`. First use also installs `phonemizer@1.2.1` for text processing under `~/.oms/agent/cache/tts-runtime/phonemizer-1.2.1/`. Kokoro follows the native device setting, treating `mlx` as `auto`.
 
 Kokoro voice selection remains independent of the model role. Set `tts.localVoice` for the `tts` tool and `speech.voice` for assistant-output vocalization. Available local voice ids are `af_heart` (default), `af_bella`, `af_nicole`, `af_aoede`, `af_kore`, `af_sarah`, `am_michael`, `am_fenrir`, `am_puck`, `bf_emma`, `bm_george`, and `bm_fable`. Changing voices does not download another model. Speaking rate is likewise split: `tts.localSpeed` for the `tts` tool and `oms say`, `speech.speed` for vocalization (both default `1`, clamped to `0.5`–`2.5`).
+
+`local/phonon-31m` is an extra English-only TTS model: Phonon 31M (`gradium/phonon-31m-en`, pinned revision; about 68 MB plus 12 voice embeddings from `gradium/phonon-voices`) runs through the native `PhononTts` binding in oms-natives, so it needs no second runtime. Select it with `modelRoles.speech: local/phonon-31m`; its voices are `harper`, `hadley`, `delia`, `everly`, `easton`, `preston`, `miles`, `trevor`, `maeve`, `bryony`, `edwin`, and `hugh`.
 
 ### Speech to text
 

@@ -17,6 +17,7 @@ import {
 	COLLAB_TRANSCRIPT_CHANGED_ERROR,
 	COLLAB_TRANSCRIPT_PAGE_BYTES,
 	type TranscriptCursor,
+	type TranscriptFileIdentity,
 } from "@oh-my-soup/pi-wire";
 import { COLLAB_ENTRY_OMITTED_CUSTOM_TYPE, MAX_REPLICATED_PAYLOAD_BYTES } from "./replication-shrink";
 
@@ -73,10 +74,31 @@ function emptyPage(at: number, size: number, error?: string): TranscriptPage {
 
 class TranscriptChangedError extends Error {}
 
+/** The `fetch-transcript` read: a page, and the file it came from. */
+export interface TranscriptFromPage extends TranscriptPage {
+	/**
+	 * Identity of the file read, for the reader to name on its next read. Absent on an
+	 * error and on a start-over (an empty page at 0 for a `file`/`atRecordStart` mismatch).
+	 */
+	file?: TranscriptFileIdentity;
+}
+
+export interface TranscriptFromOptions {
+	/**
+	 * A whole record the reader already has ends right before `fromByte`. When none
+	 * ends there any more (the transcript was rewritten), the read starts over.
+	 */
+	atRecordStart?: boolean;
+	/** The file an earlier read named; when the transcript is now another file, the read starts over. */
+	file?: TranscriptFileIdentity;
+}
+
 /** One open transcript: its handle, its size when opened, and the limits of this read. */
 interface TranscriptRead {
 	handle: fs.FileHandle;
 	size: number;
+	/** The open file's identity; a host rewrite renames a new file over the path and changes it. */
+	identity: TranscriptFileIdentity;
 	/** Stamps substitute entries; fixed per file, so a page read twice is identical. */
 	createdAt: Date;
 	limits: TranscriptPageLimits;
@@ -243,10 +265,16 @@ async function withTranscript(
 		const stat = await handle.stat({ bigint: true });
 		// Session rewrites publish a new file by rename, so the file id and creation time change with them.
 		const generation = `${stat.ino}:${stat.birthtimeNs}`;
+		// Each value is left out where the file system reports none (0).
+		const identity: TranscriptFileIdentity = {
+			dev: stat.dev > 0n ? String(stat.dev) : undefined,
+			ino: stat.ino > 0n ? String(stat.ino) : undefined,
+			birthtimeNs: stat.birthtimeNs > 0n ? String(stat.birthtimeNs) : undefined,
+		};
 		// Not every filesystem records a creation time.
 		const birthtimeMs = Number(stat.birthtimeMs);
 		const createdAt = new Date(Number.isFinite(birthtimeMs) ? birthtimeMs : 0);
-		const read: TranscriptRead = { handle, size: Number(stat.size), createdAt, limits };
+		const read: TranscriptRead = { handle, size: Number(stat.size), identity, createdAt, limits };
 		try {
 			return { ...(await run(read)), generation };
 		} catch (err) {
@@ -290,14 +318,43 @@ export function readTranscriptPage(
  * before the end — and `endByte` is where the next read starts. An offset at
  * or past the end returns an empty page at the file size; a partial last line
  * returns an empty page at its start, to be read once it is complete.
+ *
+ * `options` carry what the reader knows about its position ({@link TranscriptFromOptions}):
+ * when the file it named was replaced, or no record ends at `fromByte` any more, the
+ * read starts over with an empty page at 0 and no `file`, which the reader takes as
+ * "read again from the start".
  */
-export function readTranscriptFrom(
+export async function readTranscriptFrom(
 	file: string,
 	fromByte: number,
+	options: TranscriptFromOptions = {},
 	limits: TranscriptPageLimits = TRANSCRIPT_PAGE_LIMITS,
-): Promise<TranscriptPage> {
-	return withTranscript(file, limits, fromByte, async read => {
+): Promise<TranscriptFromPage> {
+	let identity: TranscriptFileIdentity | undefined;
+	let restart = false;
+	const page = await withTranscript(file, limits, fromByte, async read => {
 		const { size } = read;
+		identity = read.identity;
+		// A value the reader lacks matches only a value the host lacks.
+		const named = options.file;
+		if (
+			named &&
+			(named.dev !== read.identity.dev ||
+				named.ino !== read.identity.ino ||
+				named.birthtimeNs !== read.identity.birthtimeNs)
+		) {
+			restart = true;
+			return emptyPage(0, size);
+		}
+		if (
+			options.atRecordStart &&
+			fromByte > 0 &&
+			fromByte <= size &&
+			(await readRange(read, fromByte - 1, fromByte))[0] !== NEWLINE
+		) {
+			restart = true;
+			return emptyPage(0, size);
+		}
 		if (fromByte >= size) return emptyPage(size, size);
 		let start = fromByte;
 		if (start > 0 && (await readRange(read, start - 1, start))[0] !== NEWLINE) {
@@ -311,4 +368,5 @@ export function readTranscriptFrom(
 		}
 		return readAfter(read, start);
 	});
+	return restart || page.error ? page : { ...page, file: identity };
 }

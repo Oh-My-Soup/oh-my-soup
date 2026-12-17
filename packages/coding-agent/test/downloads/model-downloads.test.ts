@@ -53,7 +53,7 @@ describe("ModelDownloadActivity", () => {
 		vi.spyOn(Date, "now").mockReturnValue(1_000);
 		const recorder = record();
 		stop = recorder.stop;
-		const downloads = new ModelDownloadActivity(() => "Kokoro-82M");
+		const downloads = new ModelDownloadActivity(() => "Phonon 31M");
 
 		downloads.observe({ modelKey: "m", status: "initiate", name: "phonemizer@1.2.1" });
 		downloads.observe({ modelKey: "m", status: "error" }, "bun install exited 1");

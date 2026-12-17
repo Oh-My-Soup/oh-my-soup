@@ -1,15 +1,33 @@
-import { afterEach, describe, expect, test } from "bun:test";
+/**
+ * Contract: one scheduler serves `/heartbeat` and `/schedule`. Heartbeat schedules parse and recur from the
+ * JSON store next to the session; `/schedule` resolves its time argument, and the session's scheduler sends
+ * each prompt as a user turn once due (behind a running turn), keeps it across a reopen of the session file,
+ * and never sends a cancelled one.
+ */
+import { afterEach, describe, expect, it, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { scheduler as eventLoop } from "node:timers/promises";
+import type { UsageLimit } from "@oh-my-soup/pi-ai";
+import type { MockResponse } from "@oh-my-soup/pi-ai/providers/mock";
 import {
+	BUSY_RETRY_MS,
+	DEFAULT_MAX_SCHEDULED_PROMPT_JOBS,
 	nextFireAfter,
 	parseHeartbeatArgs,
 	parseScheduledPromptSchedule,
+	RESET_GRACE_MS,
+	resolveRateLimitResetAt,
+	resolveScheduleWhen,
 	SCHEDULED_PROMPTS_FILENAME,
+	type ScheduledPromptDelivery,
 	type ScheduledPromptJob,
+	ScheduledPromptScheduler,
 	ScheduledPromptStore,
 } from "@oh-my-soup/pi-coding-agent/session/scheduled-prompts";
+import { SessionManager } from "@oh-my-soup/pi-coding-agent/session/session-manager";
+import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 const cleanup: string[] = [];
 
@@ -20,9 +38,14 @@ function makeStore(): { store: ScheduledPromptStore; file: string } {
 	return { store: new ScheduledPromptStore(file), file };
 }
 
-afterEach(() => {
+afterEach(async () => {
+	await disposeTestSessions();
 	for (const dir of cleanup.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
+
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+const noReset = async (): Promise<number | undefined> => undefined;
 
 describe("parseScheduledPromptSchedule", () => {
 	const now = new Date("2026-08-08T12:00:00Z");
@@ -229,5 +252,222 @@ describe("ScheduledPromptStore", () => {
 		// And a create over the corrupt file recovers by rewriting it.
 		store.create({ sessionId: "s1", scheduleText: "every 5m", prompt: "x" });
 		expect(store.listForSession("s1")).toHaveLength(1);
+	});
+});
+
+describe("resolveScheduleWhen", () => {
+	const now = new Date(2026, 10, 30, 23, 50, 0, 0).getTime();
+
+	it.each([
+		{ when: "2h30m", dueAt: now + 2 * HOUR + 30 * MIN },
+		{ when: "45m", dueAt: now + 45 * MIN },
+		{ when: "1d2h", dueAt: now + 26 * HOUR },
+		{ when: "23:55", dueAt: new Date(2026, 10, 30, 23, 55).getTime() },
+		// Past today's time: the next occurrence is after midnight.
+		{ when: "00:10", dueAt: new Date(2026, 11, 1, 0, 10).getTime() },
+		{ when: "23:50", dueAt: new Date(2026, 11, 1, 23, 50).getTime() },
+		{ when: "7:30am", dueAt: new Date(2026, 11, 1, 7, 30).getTime() },
+		{ when: "12am", dueAt: new Date(2026, 11, 1, 0, 0).getTime() },
+	])("$when resolves to its due time", async ({ when, dueAt }) => {
+		expect(await resolveScheduleWhen(when, now, noReset)).toEqual({ dueAt });
+	});
+
+	it.each(["0m", "25:00", "13pm", "5", "soon"])("rejects %s", async when => {
+		expect(await resolveScheduleWhen(when, now, noReset)).toMatchObject({ kind: "invalid" });
+	});
+
+	it("reset waits for the known reset time, plus a grace period", async () => {
+		const resetAt = now + 3 * HOUR;
+		expect(await resolveScheduleWhen("reset", now, async () => resetAt)).toEqual({
+			dueAt: resetAt + RESET_GRACE_MS,
+		});
+		expect(await resolveScheduleWhen("limit", now, async () => resetAt)).toEqual({
+			dueAt: resetAt + RESET_GRACE_MS,
+		});
+	});
+
+	it("reset is refused when oms does not know the reset time", async () => {
+		expect(await resolveScheduleWhen("reset", now, noReset)).toMatchObject({ kind: "unknown-reset" });
+		// A reset already behind us is no answer either.
+		expect(await resolveScheduleWhen("reset", now, async () => now - MIN)).toMatchObject({
+			kind: "unknown-reset",
+		});
+	});
+});
+
+describe("resolveRateLimitResetAt", () => {
+	const nowMs = 1_000_000_000;
+	const limit = (windowId: string, usedFraction: number, resetsAt: number): UsageLimit => ({
+		id: windowId,
+		label: windowId,
+		scope: { provider: "anthropic", windowId },
+		window: { id: windowId, label: windowId, resetsAt },
+		amount: { usedFraction, unit: "percent" },
+	});
+
+	it("waits for the latest of the exhausted windows and known blocks", () => {
+		expect(
+			resolveRateLimitResetAt({
+				nowMs,
+				blockedUntil: [nowMs + 2 * HOUR, undefined],
+				limits: [limit("5h", 1, nowMs + HOUR), limit("7d", 1, nowMs + 50 * HOUR), limit("1h", 0.2, nowMs + MIN)],
+			}),
+		).toBe(nowMs + 50 * HOUR);
+	});
+
+	it("with nothing exhausted, is the soonest window reset", () => {
+		expect(
+			resolveRateLimitResetAt({
+				nowMs,
+				blockedUntil: [],
+				limits: [limit("7d", 0.6, nowMs + 50 * HOUR), limit("5h", 0.4, nowMs + 2 * HOUR)],
+			}),
+		).toBe(nowMs + 2 * HOUR);
+	});
+
+	it("is unknown without blocks or future window resets", () => {
+		expect(
+			resolveRateLimitResetAt({ nowMs, blockedUntil: [nowMs - MIN], limits: [limit("5h", 1, nowMs - MIN)] }),
+		).toBeUndefined();
+	});
+});
+
+/** Scheduler over an empty session and a clock that moves only through `advance`. */
+function fakeScheduler(deliver: (job: ScheduledPromptJob) => ScheduledPromptDelivery) {
+	const sessionId = "schedule-session";
+	let now = 0;
+	const timers = new Set<{ at: number; fire: () => void }>();
+	const delivered: string[] = [];
+	const { file, store } = makeStore();
+	const scheduler = new ScheduledPromptScheduler(store, {
+		sessionId: () => sessionId,
+		isDisposed: () => false,
+		enabled: () => true,
+		maxJobs: () => DEFAULT_MAX_SCHEDULED_PROMPT_JOBS,
+		deliver: async (job, promptText) => {
+			const outcome = deliver(job);
+			if (outcome === "done") delivered.push(promptText);
+			return outcome;
+		},
+		now: () => new Date(now),
+		setTimer: (fire, delayMs) => {
+			const timer = { at: now + delayMs, fire };
+			timers.add(timer);
+			return () => timers.delete(timer);
+		},
+	});
+	const advance = async (ms: number): Promise<void> => {
+		now += ms;
+		for (const timer of [...timers].sort((a, b) => a.at - b.at)) {
+			if (timer.at > now || !timers.delete(timer)) continue;
+			timer.fire();
+			for (let i = 0; i < 10; i++) await eventLoop.yield();
+		}
+	};
+	/** Live jobs as a fresh store over the same file reads them. */
+	const persisted = () => new ScheduledPromptStore(file).listForSession(sessionId);
+	return { scheduler, delivered, advance, persisted };
+}
+
+describe("ScheduledPromptScheduler /schedule prompts", () => {
+	it("sends each prompt verbatim once due, soonest first, and only once started", async () => {
+		const { scheduler, delivered, advance, persisted } = fakeScheduler(() => "done");
+		scheduler.add("later", 10 * MIN);
+		scheduler.add("sooner", 5 * MIN);
+		await advance(20 * MIN);
+		expect(delivered).toEqual([]);
+
+		scheduler.start();
+		await advance(0);
+		expect(delivered).toEqual(["sooner", "later"]);
+		expect(scheduler.prompts).toEqual([]);
+		expect(persisted()).toEqual([]);
+	});
+
+	it("waits for its due time", async () => {
+		const { scheduler, delivered, advance } = fakeScheduler(() => "done");
+		scheduler.start();
+		scheduler.add("hello", 5 * MIN);
+		await advance(5 * MIN - 1);
+		expect(delivered).toEqual([]);
+		await advance(1);
+		expect(delivered).toEqual(["hello"]);
+	});
+
+	it("keeps a due prompt while the session is busy and offers it again", async () => {
+		let busy = true;
+		const { scheduler, delivered, advance } = fakeScheduler(() => (busy ? "busy" : "done"));
+		scheduler.start();
+		scheduler.add("hello", MIN);
+		await advance(MIN);
+		expect(delivered).toEqual([]);
+		expect(scheduler.prompts.map(job => job.prompt)).toEqual(["hello"]);
+		busy = false;
+		await advance(BUSY_RETRY_MS);
+		expect(delivered).toEqual(["hello"]);
+	});
+
+	it("never sends a cancelled prompt", async () => {
+		const { scheduler, delivered, advance, persisted } = fakeScheduler(() => "done");
+		scheduler.start();
+		const cancelled = scheduler.add("cancel me", MIN);
+		scheduler.add("keep me", 2 * MIN);
+		expect(scheduler.cancel(cancelled.id)?.status).toBe("cancelled");
+		expect(scheduler.cancel(cancelled.id)).toBeUndefined();
+		expect(persisted().map(job => job.prompt)).toEqual(["keep me"]);
+		await advance(2 * MIN);
+		expect(delivered).toEqual(["keep me"]);
+	});
+});
+
+describe("AgentSession scheduled prompts", () => {
+	it("survive reopening the session file, and new ones get fresh ids", async () => {
+		const first = createTestSession({ sessionManager: "persisted" });
+		const dueAt = Date.now() + HOUR;
+		const one = first.session.scheduledPrompts.add("one", dueAt);
+		const two = first.session.scheduledPrompts.add("two", dueAt + MIN);
+		expect(first.session.scheduledPrompts.cancel(one.id)?.status).toBe("cancelled");
+		await first.sessionManager.flush();
+		const file = first.sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected a session file");
+
+		const reopened = await SessionManager.open(file);
+		const second = createTestSession({ sessionManager: reopened });
+		expect(
+			second.session.scheduledPrompts.prompts.map(({ id, prompt, nextFireAt }) => ({ id, prompt, nextFireAt })),
+		).toEqual([{ id: two.id, prompt: "two", nextFireAt: new Date(dueAt + MIN).toISOString() }]);
+		const three = second.session.scheduledPrompts.add("three", dueAt);
+		expect([one.id, two.id]).not.toContain(three.id);
+	});
+
+	it("queues a due prompt behind the running turn as the user's next turn", async () => {
+		const reached = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const held = async (): Promise<MockResponse> => {
+			reached.resolve();
+			await gate.promise;
+			return { content: ["first answer"] };
+		};
+		const { session } = createTestSession({ responses: [held, { content: ["second answer"] }] });
+		const running = session.prompt("first");
+		await reached.promise;
+
+		session.scheduledPrompts.add("scheduled hello", Date.now() - 1);
+		session.scheduledPrompts.start();
+		while (session.scheduledPrompts.prompts.length > 0) await eventLoop.yield();
+		expect(session.getQueuedMessages().followUp).toEqual(["scheduled hello"]);
+
+		gate.resolve();
+		await running;
+		while (session.isStreaming) await eventLoop.yield();
+		const turns = session.messages
+			.filter(message => message.role === "user" || message.role === "assistant")
+			.map(message => {
+				const content = message.content;
+				return typeof content === "string"
+					? content
+					: content.map(part => ("text" in part ? part.text : "")).join("");
+			});
+		expect(turns).toEqual(["first", "first answer", "scheduled hello", "second answer"]);
 	});
 });

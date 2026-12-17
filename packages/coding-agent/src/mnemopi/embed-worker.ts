@@ -15,6 +15,8 @@ function ensureLoaded(model: MnemopiEmbedModelId, cacheDir: string | undefined):
 	const loading = cpuLocalModelInitializer({
 		model: model as StandardEmbeddingModel,
 		cacheDir,
+		// The parent tracks first-use downloads; the subprocess has no terminal to draw on.
+		showDownloadProgress: false,
 	}).catch(error => {
 		// A failed load must not poison this key or evict a newer load.
 		if (loaded === loading) {

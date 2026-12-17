@@ -15,9 +15,9 @@
   removeReferencesTo,
   source,
   stdenv,
-  # Wayland screencast support links libpipewire, whose runtime closure adds
-  # ~750 MB (gstreamer, ffmpeg, systemd, ...). Official npm/Bazel addons ship
-  # without it, so default to the lean build; opt in via `.override`.
+  # Wayland screencast loads libpipewire at runtime; this puts it on the addon's
+  # RUNPATH, whose runtime closure adds ~750 MB (gstreamer, ffmpeg, systemd,
+  # ...). Default to the lean build; opt in via `.override`.
   withWaylandScreencast ? false,
   # Downstream callers can opt out of the Swift/SDK dependency. The official
   # Apple Silicon package must include the bridge by default.
@@ -33,7 +33,6 @@ let
     inherit
       source
       craneLib
-      withWaylandScreencast
       withFatLto
       withAppleFm
       apple-sdk_27
@@ -76,9 +75,7 @@ stdenv.mkDerivation {
   ++ lib.optionals stdenv.hostPlatform.isDarwin [ darwin.autoSignDarwinBinariesHook ];
 
   # libgcc_s is resolved from the compiler's lib output during autoPatchelf.
-  buildInputs =
-    lib.optionals stdenv.hostPlatform.isLinux [ stdenv.cc.cc.lib ]
-    ++ lib.optionals withWaylandScreencast [ pipewire ];
+  buildInputs = lib.optionals stdenv.hostPlatform.isLinux [ stdenv.cc.cc.lib ];
 
   strictDeps = true;
   # Nix builders cannot reliably hardlink cache files into node_modules
@@ -104,7 +101,7 @@ stdenv.mkDerivation {
   buildPhase = ''
     runHook preBuild
 
-    echo "Preparing pi-natives"
+    echo "Preparing oms-natives"
     install -Dm755 "${nativeBuild}/lib/${platform.nativeLibrary}" \
       "packages/natives/native/${platform.addon}"
     # The loader and embed-native.ts require the release version, which is
@@ -113,19 +110,29 @@ stdenv.mkDerivation {
     # through signIfRequired below; the sandbox has no system codesign.
     bun scripts/stamp-native-version.ts --no-sign \
       "packages/natives/native/${platform.addon}"
+    # The addon names its own build output (Linux: the link-time RUNPATH,
+    # which patchelf leaves behind in .dynstr after rewriting it). Nothing
+    # loads from there, but Bun gzip-embeds the addon, and whenever that hash
+    # survives compression intact the output scanner keeps the whole
+    # uncompressed library in the runtime closure.
+    remove-references-to -t ${nativeBuild} "packages/natives/native/${platform.addon}"
     ${lib.optionalString stdenv.hostPlatform.isLinux ''
       # The loader extracts this archived addon at runtime, so fix its
       # interpreter-independent Nix RPATH before Bun embeds it.
       autoPatchelf -- "packages/natives/native/${platform.addon}"
-      # pi-voice dlopens libpulse-simple.so.0 / libpulse.so.0 / libasound.so.2
-      # by bare name; glibc resolves those through the calling object's
-      # RUNPATH, so append the client libraries here. Nothing links them, so
-      # autoPatchelf cannot discover them on its own.
+      # oms-voice dlopens libpulse-simple.so.0 / libpulse.so.0 / libasound.so.2,
+      # and Wayland capture libpipewire-0.3.so.0, by bare name; glibc resolves
+      # those through the calling object's RUNPATH, so append the client
+      # libraries here. Nothing links them, so autoPatchelf cannot discover
+      # them on its own.
       patchelf --add-rpath "${
-        lib.makeLibraryPath [
-          libpulseaudio
-          alsa-lib
-        ]
+        lib.makeLibraryPath (
+          [
+            libpulseaudio
+            alsa-lib
+          ]
+          ++ lib.optional withWaylandScreencast pipewire
+        )
       }" \
         "packages/natives/native/${platform.addon}"
     ''}
@@ -207,7 +214,10 @@ stdenv.mkDerivation {
       --set-default OMS_NATIVE_LIBRARY_PATH "${lib.makeLibraryPath runtimeNativeLibraries}"
   '';
 
-  disallowedReferences = [ bun ];
+  disallowedReferences = [
+    bun
+    nativeBuild
+  ];
 
   # patchelf leaves DT_VERDEF pointing at the pre-relocation `.gnu.version_d`
   # address whenever it grows `.dynamic`: both the `--add-needed libstdc++.so.6`

@@ -18,7 +18,7 @@ import {
 	cfgToolsApprovalMode,
 } from "@oh-my-soup/pi-coding-agent/tools/settings";
 import { dispatchXdevTool } from "@oh-my-soup/pi-coding-agent/tools/xdev";
-import { isRecord, TempDir } from "@oh-my-soup/pi-utils";
+import { isRecord, parseSpillUrl, TempDir } from "@oh-my-soup/pi-utils";
 import { gpuClient } from "../../src/gpu/client";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
@@ -58,14 +58,14 @@ describe("gpu", () => {
 	it("never accepts programs or file operands through the read-tier API", async () => {
 		const session = toolSession();
 		await expect(callSessionTool("gpu", { op: "kernel", a: [1], expression: "x" }, { session })).rejects.toThrow();
-		await expect(callSessionTool("gpu", { op: "sum", a: "artifact://1" }, { session })).rejects.toThrow();
+		await expect(callSessionTool("gpu", { op: "sum", a: "local://1.log" }, { session })).rejects.toThrow();
 	});
 
 	it("keeps previews distinct from complete values and publishes the full JSON in session storage", async () => {
 		await using dir = await TempDir.create("gpu-results-");
 		const session = toolSession();
-		const artifacts = new ArtifactManager(dir.absolute());
-		session.allocateOutputArtifact = name => artifacts.allocatePath(name);
+		const artifacts = new ArtifactManager(dir.absolute(), null);
+		session.allocateOutputArtifact = () => artifacts.allocatePath();
 		const a = Array.from({ length: 257 }, (_, i) => i - 100);
 		const values = a.map(x => x * x);
 		const args = { op: "mul", a, b: a, device: "cpu" };
@@ -74,9 +74,9 @@ describe("gpu", () => {
 			device: "cpu",
 			count: a.length,
 			preview: values.slice(0, 64),
-			artifact: expect.stringMatching(/^artifact:\/\/\d+$/),
+			artifact: expect.stringMatching(/^local:\/\/\d+\.log$/),
 		});
-		const file = await artifacts.getPath(String(result.artifact).slice("artifact://".length));
+		const file = await artifacts.getPath(String(parseSpillUrl(String(result.artifact))));
 		if (!file) throw new Error("Missing GPU artifact");
 		expect(await Bun.file(file).json()).toEqual({ device: "cpu", values });
 		delete session.allocateOutputArtifact;
@@ -159,6 +159,8 @@ describe("gpu_kernel", () => {
 					getContextUsage: () => undefined,
 					compact: async () => {},
 					getSystemPrompt: () => [],
+					getSkills: () => [],
+					setSkillHidden: async () => {},
 				},
 				undefined,
 				{

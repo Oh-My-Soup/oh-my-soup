@@ -2,24 +2,30 @@ import { type } from "@oh-my-soup/omstype";
 import { type IpcConnection, IpcServer } from "@oh-my-soup/pi-natives";
 import { isRecord, logger, ptree } from "@oh-my-soup/pi-utils";
 import { encodeMessageFrame, MessageFramer } from "../../jsonrpc/message-framing";
-import { registerDaemonProjectPresence } from "../../launch/presence";
 import { endServiceThread, isDirectServiceThread, serveInThread } from "../../subprocess/service-thread";
 import type { LspJsonRpcId, LspJsonRpcNotification, LspJsonRpcRequest, LspJsonRpcResponse } from "../types";
-import { uriToFile } from "../utils";
+import { uriToFile } from "../uri";
 import { advertisesWatchedFiles, WATCHED_FILES_METHOD, WatchedFilesForwarder } from "../watched-files";
 import {
+	diffServerIdentity,
+	type LspIdentitySplit,
 	MUX_CONNECT_METHOD,
 	MUX_PING_METHOD,
 	MUX_PING_RESULT,
 	MUX_RESTART_METHOD,
+	MUX_SERVER_EXIT_STDERR_BYTES,
+	MUX_SERVER_EXITED_METHOD,
 	type MuxConnectParams,
 	type MuxConnectResult,
+	type MuxServerExit,
 	muxServerKey,
 } from "./protocol";
 
 const SERVER_LINGER_MS = 5 * 60 * 1_000;
 const MUX_IDLE_MS = 15 * 60 * 1_000;
 const SHUTDOWN_BUDGET_MS = 2_000;
+/** How long a link bound to an exited server may take to flush the exit frame before it is closed. */
+const EXITED_LINK_CLOSE_MS = 2_000;
 
 type RpcMessage = LspJsonRpcRequest | LspJsonRpcResponse | LspJsonRpcNotification;
 
@@ -81,6 +87,10 @@ class Session {
 
 class ServerInstance {
 	readonly key: string;
+	/** Identity inputs the server was spawned with; compared to explain identity splits. */
+	readonly params: MuxConnectParams;
+	/** Set when this identity was new although servers of the same command were running. */
+	readonly identitySplit?: LspIdentitySplit;
 	/** The server's working directory; plain relative watch globs resolve against it. */
 	readonly cwd: string;
 	readonly proc: ptree.ChildProcess<"pipe">;
@@ -106,12 +116,16 @@ class ServerInstance {
 	 */
 	watchedFiles?: WatchedFilesForwarder;
 
-	constructor(key: string, params: MuxConnectParams) {
+	constructor(key: string, params: MuxConnectParams, identitySplit: LspIdentitySplit | undefined) {
 		this.key = key;
+		this.params = params;
+		this.identitySplit = identitySplit;
 		this.cwd = params.cwd;
+		// Its own process group, so a kill reaches whatever a launcher script started.
 		this.proc = ptree.spawn([params.command, ...params.args], {
 			cwd: params.cwd,
 			stdin: "pipe",
+			detached: process.platform !== "win32",
 			env: { ...Bun.env, ...params.env },
 		});
 	}
@@ -269,6 +283,7 @@ export class LspMuxServer {
 			session.server = server;
 			session.boundKey = key;
 			const result: MuxConnectResult = { key, spawned, pid: server.proc.pid };
+			if (server.identitySplit) result.identitySplit = server.identitySplit;
 			this.#sendSession(session, rpcResult(message.id, result));
 			return;
 		}
@@ -414,8 +429,33 @@ export class LspMuxServer {
 		for (const folder of folders(event.added)) session.workspaceFolders.set(folder.uri, folder);
 	}
 
+	/**
+	 * Why `key` is a new identity although servers of the same command run here: the
+	 * inputs that differ from the closest such server. Undefined once `key` itself runs.
+	 */
+	#identitySplit(key: string, params: MuxConnectParams): LspIdentitySplit | undefined {
+		let closest: LspIdentitySplit | undefined;
+		for (const server of this.#servers) {
+			if (server.key === key) return undefined;
+			if (server.params.command !== params.command) continue;
+			const { fields, keys } = diffServerIdentity(server.params, params);
+			if (fields.length === 0) continue;
+			if (!closest || fields.length + keys.length < closest.fields.length + closest.keys.length) {
+				closest = { differsFrom: server.key, fields, keys };
+			}
+		}
+		if (closest) {
+			logger.warn("LSP mux started a server under a new identity", {
+				command: params.command,
+				key,
+				...closest,
+			});
+		}
+		return closest;
+	}
+
 	#spawnServer(key: string, params: MuxConnectParams): ServerInstance {
-		const server = new ServerInstance(key, params);
+		const server = new ServerInstance(key, params, this.#identitySplit(key, params));
 		this.#servers.add(server);
 		void this.#readServer(server);
 		server.proc.exited.then(
@@ -636,6 +676,12 @@ export class LspMuxServer {
 			// orphan didClose/cancel before anything the next session sends.
 			server.initializeWaiters.delete(session);
 			server.sessions.delete(session);
+			// A server nobody finished initializing has no protocol-level shutdown and no
+			// cached state worth keeping: reap it now instead of lingering for a reuse.
+			if (server.sessions.size === 0 && !server.initializedSent) {
+				this.#killServer(server);
+				return;
+			}
 			// Teardown writes are best-effort: the language server may already
 			// have exited (crash or mux restart) and writing its stdin then
 			// rejects. #writeServer already logs those failures — a rejection
@@ -677,12 +723,27 @@ export class LspMuxServer {
 	}
 
 	#serverExited(server: ServerInstance): void {
+		if (!this.#servers.has(server)) return;
 		server.stopping = true;
 		server.watchedFiles?.close();
 		this.#servers.delete(server);
 		clearTimeout(server.stopTimer);
 		server.pending.clear();
-		for (const session of Array.from(server.sessions)) session.connection.destroy();
+		if (server.sessions.size > 0) {
+			// A bare close reads as a clean exit on the client; tell each link the real code and
+			// stderr first, then close it once that last frame is flushed.
+			const exit: MuxServerExit = {
+				code: server.proc.exitCode ?? -1,
+				stderr: server.proc.peekStderr().slice(-MUX_SERVER_EXIT_STDERR_BYTES),
+			};
+			const frame = encodeMessageFrame({ jsonrpc: "2.0", method: MUX_SERVER_EXITED_METHOD, params: exit });
+			for (const session of server.sessions) {
+				const { connection } = session;
+				if (connection.closed) continue;
+				connection.send(frame);
+				void Promise.race([connection.drained(), Bun.sleep(EXITED_LINK_CLOSE_MS)]).then(() => connection.destroy());
+			}
+		}
 		server.sessions.clear();
 	}
 
@@ -704,7 +765,9 @@ export class LspMuxServer {
 	#killServer(server: ServerInstance): void {
 		server.stopping = true;
 		try {
-			server.proc.kill();
+			// Startup has no protocol-level shutdown, and killing only the launcher
+			// politely can leave its descendants running after it exits.
+			server.proc.kill(undefined, server.initializedSent ? undefined : -1);
 		} catch {
 			this.#serverExited(server);
 		}
@@ -726,20 +789,12 @@ export class LspMuxServer {
 
 /** Serve the project socket until the last client goes idle or our host shuts down. */
 export function startLspMuxThread(): void {
-	serveInThread(async ({ endpoint, projectDir, runtimeDir }) => {
-		if (!endpoint || !projectDir || !runtimeDir) throw new Error("LSP mux worker configuration is incomplete");
-		// Without a broker PID, the dead-scope sweep must still leave our socket alone.
-		// The server root need not be the interactive session's working directory.
-		const presence = await registerDaemonProjectPresence(projectDir, runtimeDir);
+	serveInThread(async ({ endpoint }) => {
+		if (!endpoint) throw new Error("LSP mux worker configuration is incomplete");
 		const server = new LspMuxServer();
 		server.onIdle = endServiceThread;
-		try {
-			await server.listen(endpoint);
-		} catch (error) {
-			await presence.close();
-			throw error;
-		}
-		return () => server.shutdown().finally(presence.close);
+		await server.listen(endpoint);
+		return () => server.shutdown();
 	});
 }
 

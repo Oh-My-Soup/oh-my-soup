@@ -26,6 +26,11 @@ Type checks use Bun's built-in checker (`bun check --no-script`); the explicit
 flag bypasses each package's `check` script. Stable TypeScript is retained only
 for publishing declarations and JavaScript, which `bun check` does not emit.
 Use `bun run check` for the full typecheck/lint gate.
+Run `bun install --frozen-lockfile` at the repo root (without `--ignore-scripts`)
+after pulling lockfile changes or in a new worktree — including copy-on-write
+clones, which inherit stale `node_modules/` from the source checkout — before
+treating `oxfmt`, `oxlint`, or `check:types` failures on untouched files as
+pre-existing.
 
 After changing export HTML/CSS/JS, web themes, or the shared tool/trace renderers
 under `packages/tool-views/src/`, run `bun run gen:export-viewer --write` with
@@ -48,6 +53,18 @@ Scope fake timers to the deadline a test exercises, then restore real timers
 before real socket listeners are started. Bun's mocked clock can defer
 `server.listen` callbacks, leaving registry publication and teardown waiting.
 
+Tests that call `setAgentDir()` or `setProfile()` must save the whole resolver
+state with `__saveDirsForTests()` from `@oh-my-soup/pi-utils` and call the function
+it returns afterwards. Restoring `PI_CODING_AGENT_DIR`, `OMS_PROFILE` and
+`PI_PROFILE` and then calling `__resetDirsFromEnvForTests()` is not enough there:
+it activates an `OMS_PROFILE` that was only in the environment, and it loses a
+saved pre-profile agent dir. A test that changes those variables without calling
+`setAgentDir()` or `setProfile()` snapshots and restores them for each test, then
+calls `__resetDirsFromEnvForTests()`; reuse `restoreEnvValue()` from
+`test/helpers/settings-test-state.ts` to preserve unset values. Home-directory
+discovery fixtures must clear and restore `PI_CODING_AGENT_DIR` so inherited
+overrides cannot bypass the fixture.
+
 ## Update regression gate
 
 Run these commands from the repository root:
@@ -55,17 +72,16 @@ Run these commands from the repository root:
 | Scope | Command |
 |---|---|
 | Fresh native build, edit engine tests/doctests, read/edit, child capability, updater contracts, and CLI worker smoke | `bun run test:regressions` |
-| One Rust package, including its doctests | `bun run test:rs -- --package pi-edit` |
-| Selected Rust tests; package doctests still run | `bun run test:rs -- -p pi-edit -E 'test(modes::hashline::) \\| binary(session)'` |
+| One Rust package, including its doctests | `bun run test:rs -- --package oms-edit` |
+| Selected Rust tests; package doctests still run | `bun run test:rs -- -p oms-edit -E 'test(modes::hashline::) \\| binary(session)'` |
 | Contract tests and CLI worker smoke against an already built checkout-matched addon | `bun run ci:test:regressions` |
 
 Explicit Rust package/filter requests run even on a clean checkout. Repeat `--package` to select several packages; `--filterset` filters nextest, not doctests. Unknown flags fail instead of silently running a different scope.
 
-CI runs the focused gate on Linux and Windows using baseline native artifacts built by the same workflow run. It follows the existing non-PR native-validation policy and is a required dependency of release publication; it does not replace the full workspace checks. For local Rust edits, use `test:regressions`, not the tests-only command: workspace loaders can otherwise use an older addon.
+CI runs the focused gate on Linux and Windows using native artifacts built by the same workflow run. It follows the existing non-PR native-validation policy and is a required dependency of release publication; it does not replace the full workspace checks. For local Rust edits, use `test:regressions`, not the tests-only command: workspace loaders can otherwise use an older addon.
 
 For a confirmed regression, retain a failing-before/passing-after test of the observable contract: exact persisted bytes, rejected stale anchors with no writes, child capability boundaries, or updater integrity and rollback. Also exercise the changed path outside the test runner with temporary files or an isolated installation; never update the developer's real installation as a smoke test.
 
-Tests that call `setAgentDir()` must snapshot and restore `PI_CODING_AGENT_DIR`, `OMS_PROFILE`, and `PI_PROFILE` for each test, then call `__resetDirsFromEnvForTests()` after restoration. Home-directory discovery fixtures must clear and restore `PI_CODING_AGENT_DIR` so inherited overrides cannot bypass the fixture. Reuse `restoreEnvValue()` from `test/helpers/settings-test-state.ts` to preserve unset values.
 ## Boot flow
 
 ```text
@@ -188,7 +204,7 @@ Top-level entry modules: `cli.ts`, `main.ts`, `sdk.ts`, `index.ts` (SDK barrel),
 - [tui.md](../../docs/tui.md), [tui-core-renderer.md](../../docs/tui-core-renderer.md), [tui-runtime-internals.md](../../docs/tui-runtime-internals.md)
 - [theme.md](../../docs/theme.md)
 
-### Natives (`crates/pi-natives`, `packages/natives`)
+### Natives (`crates/natives`, `packages/natives`)
 
 - [natives-architecture.md](../../docs/natives-architecture.md), [natives-addon-loader-runtime.md](../../docs/natives-addon-loader-runtime.md), [natives-binding-contract.md](../../docs/natives-binding-contract.md)
 - [natives-text-search-pipeline.md](../../docs/natives-text-search-pipeline.md), [natives-shell-pty-process.md](../../docs/natives-shell-pty-process.md), [natives-media-system-utils.md](../../docs/natives-media-system-utils.md)
@@ -208,7 +224,7 @@ Top-level entry modules: `cli.ts`, `main.ts`, `sdk.ts`, `index.ts` (SDK barrel),
 | A slash command             | [slash-command-internals.md](../../docs/slash-command-internals.md)                                                                                                                                                                                                                              |
 | An RPC command              | `src/modes/rpc/rpc-types.ts` + [rpc.md](../../docs/rpc.md)                                                                                                                                                                                                                                       |
 | A skill                     | [skills.md](../../docs/skills.md)                                                                                                                                                                                                                                                                |
-| A marketplace plugin        | [marketplace.md](../../docs/marketplace.md), [plugin-manager-installer-plumbing.md](../../docs/plugin-manager-installer-plumbing.md), [skills/authoring-marketplaces.md](../../docs/skills/authoring-marketplaces.md), [gemini-manifest-extensions.md](../../docs/gemini-manifest-extensions.md) |
+| A marketplace plugin        | [marketplace.md](../../docs/marketplace.md), [plugin-manager-installer-plumbing.md](../../docs/plugin-manager-installer-plumbing.md), [skills/authoring-marketplaces.md](../../docs/skills/authoring-marketplaces.md) |
 | A custom MCP tool/server    | [mcp-server-tool-authoring.md](../../docs/mcp-server-tool-authoring.md), [custom-tools.md](../../docs/custom-tools.md)                                                                                                                                                                           |
 | A provider                  | [adding-a-provider.md](../../docs/adding-a-provider.md)                                                                                                                                                                                                                                          |
 | Programmatic/SDK use        | [sdk.md](../../docs/sdk.md)                                                                                                                                                                                                                                                                      |

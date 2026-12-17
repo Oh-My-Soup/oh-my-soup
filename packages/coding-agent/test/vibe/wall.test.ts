@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import type { VibeToolDetails } from "@oh-my-soup/pi-tui/tools/vibe";
+import type { VibeToolDetails } from "@oh-my-soup/pi-coding-agent/tools/details/vibe";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import type { ToolSession } from "../../src/tools";
 import { VibeListTool, VibeWaitTool } from "../../src/tools/vibe";
 import { VibeSessionRegistry } from "../../src/vibe/runtime";
+
+import { vibeParent } from "../helpers/Ucodingagen20";
 
 const OWNER = "test-owner";
 
@@ -16,12 +18,7 @@ const textOf = (result: { content: Array<{ type: string; text?: string }> }): st
 beforeEach(() => {
 	VibeSessionRegistry.resetGlobalForTests();
 	manager = new AsyncJobManager({});
-	session = {
-		getAgentId: () => OWNER,
-		getSessionId: () => "test-parent-session",
-		getSessionFile: () => null,
-		asyncJobManager: manager,
-	} as unknown as ToolSession;
+	session = vibeParent(manager, { getAgentId: () => OWNER, getSessionId: () => "test-parent-session" });
 });
 
 afterEach(async () => {

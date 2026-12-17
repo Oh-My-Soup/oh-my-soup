@@ -15,7 +15,7 @@ function createPlanHarness(opts: { planModeEnabled: boolean; confirmExit: boolea
 	const clearDraft = mock((_historyText?: string) => {});
 
 	const ctx = {
-		editor: { addToHistory, clearDraft } as unknown as InteractiveModeContext["editor"],
+		composer: { addToHistory, clearDraft } as unknown as InteractiveModeContext["composer"],
 		get planModeEnabled() {
 			return state.planModeEnabled;
 		},
@@ -43,7 +43,7 @@ function createGoalHarness(opts: { goalModeEnabled: boolean; dropOnCall: boolean
 	const clearDraft = mock((_historyText?: string) => {});
 
 	const ctx = {
-		editor: { addToHistory, clearDraft } as unknown as InteractiveModeContext["editor"],
+		composer: { addToHistory, clearDraft } as unknown as InteractiveModeContext["composer"],
 		get goalModeEnabled() {
 			return state.goalModeEnabled;
 		},

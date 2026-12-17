@@ -84,10 +84,7 @@ function kokoroPhones(ipa: string, british: boolean): string {
 	if (british) {
 		phones = phones.replaceAll("eə", "ɛː").replaceAll("iə", "ɪə");
 	} else {
-		phones = phones
-			.replace(/ɜːɹ?/g, "ɜɹ")
-			.replaceAll("ɪə", "iə")
-			.replaceAll("ː", "");
+		phones = phones.replace(/ɜːɹ?/g, "ɜɹ").replaceAll("ɪə", "iə").replaceAll("ː", "");
 	}
 	return phones.replaceAll("o", "ɔ").replaceAll("e", "A");
 }

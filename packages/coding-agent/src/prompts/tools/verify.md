@@ -5,7 +5,7 @@ Run affected tests and project checks for working-tree changes (including staged
 - Before editing: `{"target":"src/parser.ts","baseline":true}`. After editing repeat without `baseline`. Compares identical command plans against the visible baseline, otherwise the last visible matching run.
 - `plan:true` shows matching historical evidence with its agent and time. `{"paths":["src/parser.ts"],"reuse":true}` accepts a prior pass for unchanged discovered inputs and checks; a miss runs checks. Gates, baselines and explicit commands always run unless planning.
 - Missing coverage? `{"commands":["bun test ./test/parser.test.ts"]}` replaces discovery; ordinary bash approvals apply.
-- Failure digest? Read its raw `artifact://` link or expand a group via `digest` with `{"source":"artifact://7","mode":"expand","group":1}`.
+- Failure digest? Read its raw `local://<N>.log` link or expand a group via `digest` with `{"source":"local://7.log","mode":"expand","group":1}`.
 
 NEVER report gaps, stale results or zero tests as passing.
 NEVER cite historical evidence as a fresh run, gate or baseline.

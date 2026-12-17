@@ -1,17 +1,17 @@
 /**
- * Client half of the machine-global text-prediction daemon.
+ * Client half of the machine-global text-prediction worker thread.
  *
- * The composer's word-completion provider (`@oh-my-soup/pi-tui/prompt/word-completion`)
+ * The composer's word-completion provider (`modes/view-model/prompt/word-completion`)
  * reaches the daemon through {@link textPredictionBackend}. The first request
  * starts a worker thread if no other session is listening; one connection per
  * process then carries every request. Failures never surface to the editor:
  * a query that cannot be answered shows no ghost text.
  */
 import { IpcConnection, ipcEndpoint, type PredictedWord } from "@oh-my-soup/pi-natives";
-import type { WordCompletionEngine, WordPredictionBackend } from "@oh-my-soup/pi-tui/prompt/word-completion";
 import { compareVersions, getAgentDir, logger, TempDir, VERSION } from "@oh-my-soup/pi-utils";
 import { TEXT_PREDICT_WORKER_ARG } from "../cli/worker-selectors";
 import { gpuIdleMs } from "../gpu/idle";
+import type { WordCompletionEngine, WordPredictionBackend } from "../modes/view-model/prompt/word-completion";
 import { ensureServiceThread, stopServiceThread } from "../subprocess/service-thread";
 import { SMOKE_TEST_TIMEOUT_MS } from "../subprocess/worker-client";
 import {

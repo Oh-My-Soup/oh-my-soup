@@ -19,7 +19,7 @@ import {
 import { convertToLlm } from "@oh-my-soup/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-soup/pi-coding-agent/session/session-manager";
 import * as settingsStream from "@oh-my-soup/pi-coding-agent/session/settings-stream-fn";
-import { computeNonMessageTokens } from "@oh-my-soup/pi-tui/status-line/context-usage";
+import { computeNonMessageTokens } from "@oh-my-soup/pi-coding-agent/session/context-usage";
 import { TempDir, untilAborted } from "@oh-my-soup/pi-utils";
 
 function noteData(context: Context): unknown[] {

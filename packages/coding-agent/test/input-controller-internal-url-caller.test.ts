@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { KeybindingsManager } from "@oh-my-soup/pi-tui/app-keybindings";
+import { KeybindingsManager } from "@oh-my-soup/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-soup/pi-coding-agent/internal-urls/router";
 import { InputController } from "@oh-my-soup/pi-coding-agent/modes/controllers/input-controller";

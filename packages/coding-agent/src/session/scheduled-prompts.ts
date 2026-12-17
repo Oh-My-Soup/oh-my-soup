@@ -1,7 +1,12 @@
 /**
- * Scheduled prompts ("heartbeats"): session-local jobs that inject a prompt on
- * a schedule — once (`in 10m`, `at <ISO>`), on an interval (`every 5m`), or on
- * a five-field cron expression (`0 9 * * 1`, `@hourly`).
+ * Scheduled prompts: session-local jobs that inject a prompt on a schedule.
+ * One scheduler serves two commands:
+ * - `/heartbeat` — once (`in 10m`, `at <ISO>`), on an interval (`every 5m`), or
+ *   on a five-field cron expression (`0 9 * * 1`, `@hourly`); the prompt is
+ *   wrapped so the model knows the turn is machine-initiated.
+ * - `/schedule` — one prompt at a duration (`2h30m`), a clock time (`14:05`) or
+ *   the current provider's rate-limit reset (`reset`); sent as the user's own
+ *   turn, queued behind a running one.
  *
  * The job store is a JSON file next to the session's `.jsonl` history; the
  * timer loop lives in the live session process (no daemon). Delivery maps onto
@@ -18,11 +23,27 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { resolveUsedFraction, type UsageLimit } from "@oh-my-soup/pi-ai";
+import { formatDuration, sanitizeText } from "@oh-my-soup/pi-utils";
+import { TRUNCATE_LENGTHS } from "../utils/render-utils";
+import { singleLine, truncateToWidth } from "../utils/text-width";
+import { formatSlowModeResetClock } from "./anthropic-slow-mode";
 
 export type ScheduledPromptStatus = "active" | "paused" | "completed" | "cancelled";
 export type ScheduledPromptScheduleKind = "once" | "interval" | "cron";
 /** "steer" interrupts the current turn; "follow_up" waits for it to finish. */
 export type ScheduledPromptDeliveryMode = "steer" | "follow_up";
+/**
+ * Which command created a job. A `/heartbeat` job's prompt is wrapped as an
+ * automated turn; a `/schedule` job's prompt is sent verbatim as the user's turn.
+ */
+export type ScheduledPromptOrigin = "heartbeat" | "schedule";
+/** What happened to a due prompt handed to the session. */
+export type ScheduledPromptDelivery =
+	/** The session took it (started a turn or queued it), or refused it and handed the text back. */
+	| "done"
+	/** The session cannot take a prompt right now (compaction, turn setup); try again shortly. */
+	| "busy";
 
 export interface ScheduledPromptSchedule {
 	kind: ScheduledPromptScheduleKind;
@@ -40,6 +61,8 @@ export interface ScheduledPromptJob {
 	label?: string;
 	prompt: string;
 	deliveryMode: ScheduledPromptDeliveryMode;
+	/** Absent on jobs stored before `/schedule` existed: those are heartbeats. */
+	origin?: ScheduledPromptOrigin;
 	schedule: ScheduledPromptSchedule;
 	createdAt: string;
 	updatedAt: string;
@@ -52,16 +75,24 @@ export interface ScheduledPromptJob {
 
 export interface CreateScheduledPromptInput {
 	sessionId: string;
+	/** Schedule expression; with `dueAt` it is only the label shown for the one-shot (`2h30m`, `reset`). */
 	scheduleText: string;
 	prompt: string;
 	label?: string;
 	deliveryMode?: ScheduledPromptDeliveryMode;
+	origin?: ScheduledPromptOrigin;
+	/** Fire once at this time instead of parsing `scheduleText`. */
+	dueAt?: Date;
 	now?: Date;
 }
 
 export const SCHEDULED_PROMPTS_FILENAME = "scheduled-prompts.json";
 export const DEFAULT_SCHEDULED_PROMPT_DELIVERY: ScheduledPromptDeliveryMode = "follow_up";
 export const DEFAULT_MAX_SCHEDULED_PROMPT_JOBS = 8;
+/** `/schedule reset` fires this long after a rate-limit reset, so the first request does not race the provider's clock. */
+export const RESET_GRACE_MS = 30_000;
+/** How long a due prompt waits before trying again while the session cannot take it (compaction, turn setup). */
+export const BUSY_RETRY_MS = 2_000;
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const ONE_SECOND_MS = 1000;
@@ -450,7 +481,9 @@ export class ScheduledPromptStore {
 		const now = input.now ?? new Date();
 		const prompt = input.prompt.trim();
 		if (!prompt) throw new Error("Scheduled prompt cannot be empty");
-		const parsed = parseScheduledPromptSchedule(input.scheduleText, now);
+		const parsed: { schedule: ScheduledPromptSchedule; nextFireAt: Date } = input.dueAt
+			? { schedule: { kind: "once", expression: input.scheduleText.trim() }, nextFireAt: input.dueAt }
+			: parseScheduledPromptSchedule(input.scheduleText, now);
 		const nowIso = now.toISOString();
 		const job: ScheduledPromptJob = {
 			id: `hb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
@@ -459,6 +492,7 @@ export class ScheduledPromptStore {
 			label: input.label?.trim() || undefined,
 			prompt,
 			deliveryMode: input.deliveryMode ?? DEFAULT_SCHEDULED_PROMPT_DELIVERY,
+			origin: input.origin ?? "heartbeat",
 			schedule: parsed.schedule,
 			createdAt: nowIso,
 			updatedAt: nowIso,
@@ -539,24 +573,50 @@ export interface ScheduledPromptSchedulerHost {
 	enabled(): boolean;
 	/** Cap on live (active+paused) jobs per session (`scheduledPrompts.maxJobs`). */
 	maxJobs(): number;
-	/** Inject the prompt via the session's input paths. May throw (recorded as lastError). */
-	deliver(job: ScheduledPromptJob, promptText: string, mode: ScheduledPromptDeliveryMode): Promise<void>;
+	/**
+	 * Inject the prompt via the session's input paths. "busy" (or a rejection the
+	 * session reports as busy) hands the job back unfired; it is offered again after
+	 * {@link BUSY_RETRY_MS}. May throw (recorded as lastError).
+	 */
+	deliver(
+		job: ScheduledPromptJob,
+		promptText: string,
+		mode: ScheduledPromptDeliveryMode,
+	): Promise<ScheduledPromptDelivery>;
 	onError?(job: ScheduledPromptJob, error: unknown): void;
+	/** Called after a job is created, e.g. so a fresh session is written to disk and can be resumed. */
+	created?(job: ScheduledPromptJob): void;
 	now?(): Date;
+	/** Run `fire` after `delayMs`; the returned function cancels it. Defaults to an unref'd `setTimeout`. */
+	setTimer?(fire: () => void, delayMs: number): () => void;
+}
+
+function systemSetTimer(fire: () => void, delayMs: number): () => void {
+	const timer = setTimeout(fire, delayMs);
+	// Never keep a finished process alive just for a heartbeat.
+	timer.unref?.();
+	return () => clearTimeout(timer);
 }
 
 /**
- * Session-hosted timer loop: arms one `setTimeout` for the next due job,
- * rearms after every mutation and every fire, and delivers claimed jobs
- * through the host. `start()` performs catch-up (jobs due while the process
- * was down fire once, late).
+ * Session-hosted timer loop: arms one timer for the next due job, rearms after
+ * every mutation and every fire, and delivers claimed jobs through the host.
+ * `start()` performs catch-up (jobs due while the process was down fire once,
+ * late). Serves both `/heartbeat` and `/schedule`.
  */
 export class ScheduledPromptScheduler {
 	readonly #store: ScheduledPromptStore;
 	readonly #host: ScheduledPromptSchedulerHost;
-	#timer: Timer | undefined;
+	readonly #listeners = new Set<() => void>();
+	#cancelTimer: (() => void) | undefined;
 	#firing = false;
 	#stopped = true;
+	/** Bumped by {@link reload}: a delivery that spans it belongs to the old session. */
+	#generation = 0;
+	/** Epoch ms before which due jobs are not offered again (busy session, master switch off). */
+	#retryAt = 0;
+	/** Live jobs of the current session, soonest first; dropped on every change. */
+	#live: readonly ScheduledPromptJob[] | undefined;
 
 	constructor(store: ScheduledPromptStore, host: ScheduledPromptSchedulerHost) {
 		this.#store = store;
@@ -567,7 +627,13 @@ export class ScheduledPromptScheduler {
 		return this.#store;
 	}
 
-	/** Begin the timer loop. Due-on-load jobs fire on the next tick (once, late). */
+	/** Live (active and paused) jobs of this session, soonest first. */
+	get prompts(): readonly ScheduledPromptJob[] {
+		this.#live ??= this.list();
+		return this.#live;
+	}
+
+	/** Begin the timer loop. Due-on-load jobs fire on the next tick (once, late). Idempotent. */
 	start(): void {
 		this.#stopped = false;
 		this.#arm();
@@ -575,10 +641,21 @@ export class ScheduledPromptScheduler {
 
 	stop(): void {
 		this.#stopped = true;
-		if (this.#timer) {
-			clearTimeout(this.#timer);
-			this.#timer = undefined;
-		}
+		this.#cancelTimer?.();
+		this.#cancelTimer = undefined;
+	}
+
+	/** Re-read the session's jobs after the session changed (resume, `/new`, a fork). */
+	reload(): void {
+		this.#generation++;
+		this.#retryAt = 0;
+		this.#changed();
+	}
+
+	/** Called after every change to the job list; returns the unsubscribe. */
+	subscribe(listener: () => void): () => void {
+		this.#listeners.add(listener);
+		return () => this.#listeners.delete(listener);
 	}
 
 	list(includeInactive = false): ScheduledPromptJob[] {
@@ -592,11 +669,26 @@ export class ScheduledPromptScheduler {
 		const live = this.list().length;
 		const max = this.#host.maxJobs();
 		if (live >= max) {
-			throw new Error(`Scheduled prompt limit reached (${live}/${max}). Cancel one with /heartbeats cancel <id>.`);
+			throw new Error(
+				`Scheduled prompt limit reached (${live}/${max}). Cancel one with /heartbeats cancel <id> or /schedule cancel <id>.`,
+			);
 		}
-		const job = this.#store.create({ ...input, sessionId: this.#host.sessionId() });
-		this.#arm();
+		const job = this.#store.create({ now: this.#now(), ...input, sessionId: this.#host.sessionId() });
+		this.#host.created?.(job);
+		this.#changed();
 		return job;
+	}
+
+	/** `/schedule <when> <prompt>`: send `text` verbatim as the user's turn once, at `dueAt` (epoch ms). */
+	add(text: string, dueAt: number, when = new Date(dueAt).toISOString()): ScheduledPromptJob {
+		return this.create({
+			scheduleText: when,
+			prompt: text,
+			origin: "schedule",
+			deliveryMode: "follow_up",
+			dueAt: new Date(dueAt),
+			now: this.#now(),
+		});
 	}
 
 	pause(id: string): ScheduledPromptJob | undefined {
@@ -607,7 +699,7 @@ export class ScheduledPromptScheduler {
 			status: "paused",
 			nextFireAt: undefined,
 		}));
-		this.#arm();
+		this.#changed();
 		return updated;
 	}
 
@@ -623,7 +715,7 @@ export class ScheduledPromptScheduler {
 			status: "active",
 			nextFireAt: next.toISOString(),
 		}));
-		this.#arm();
+		this.#changed();
 		return updated;
 	}
 
@@ -635,16 +727,28 @@ export class ScheduledPromptScheduler {
 			status: "cancelled",
 			nextFireAt: undefined,
 		}));
-		this.#arm();
+		this.#changed();
 		return updated;
 	}
 
-	/** Resolve a job by exact id or unambiguous id prefix among live jobs. */
-	#resolve(id: string): ScheduledPromptJob | undefined {
+	/** Cancel every live job of this session; returns how many there were. */
+	cancelAll(): number {
 		const jobs = this.list();
-		const exact = jobs.find(job => job.id === id);
+		for (const job of jobs) {
+			this.#store.update(job.id, j => ({ ...j, status: "cancelled", nextFireAt: undefined }));
+		}
+		if (jobs.length > 0) this.#changed();
+		return jobs.length;
+	}
+
+	/** Resolve a job by exact id or unambiguous id prefix among live jobs; a leading `#` is ignored. */
+	#resolve(id: string): ScheduledPromptJob | undefined {
+		const wanted = id.trim().replace(/^#/, "");
+		if (!wanted) return undefined;
+		const jobs = this.list();
+		const exact = jobs.find(job => job.id === wanted);
 		if (exact) return exact;
-		const prefixed = jobs.filter(job => job.id.startsWith(id));
+		const prefixed = jobs.filter(job => job.id.startsWith(wanted));
 		return prefixed.length === 1 ? prefixed[0] : undefined;
 	}
 
@@ -652,53 +756,295 @@ export class ScheduledPromptScheduler {
 		return this.#host.now?.() ?? new Date();
 	}
 
-	#arm(minDelayMs = 0): void {
-		if (this.#timer) {
-			clearTimeout(this.#timer);
-			this.#timer = undefined;
-		}
-		if (this.#stopped || this.#host.isDisposed()) return;
+	#changed(): void {
+		this.#live = undefined;
+		this.#arm();
+		for (const listener of this.#listeners) listener();
+	}
+
+	#arm(): void {
+		this.#cancelTimer?.();
+		this.#cancelTimer = undefined;
+		if (this.#stopped || this.#firing || this.#host.isDisposed()) return;
 		const next = this.#store.nextFireAt(this.#host.sessionId());
 		if (!next) return;
-		const due = Math.max(0, next.getTime() - this.#now().getTime());
-		const delay = Math.min(Math.max(due, minDelayMs), MAX_TIMEOUT_MS);
-		this.#timer = setTimeout(() => {
+		const now = this.#now().getTime();
+		const delay = Math.min(Math.max(0, next.getTime() - now, this.#retryAt - now), MAX_TIMEOUT_MS);
+		this.#cancelTimer = (this.#host.setTimer ?? systemSetTimer)(() => {
+			this.#cancelTimer = undefined;
 			void this.#fireDue();
 		}, delay);
-		// Never keep a finished process alive just for a heartbeat.
-		this.#timer.unref?.();
 	}
 
 	async #fireDue(): Promise<void> {
 		if (this.#firing || this.#stopped || this.#host.isDisposed()) return;
+		if (!this.#host.enabled()) {
+			// Master switch off: keep jobs intact but re-check once a minute
+			// instead of hot-looping on the still-due timer.
+			this.#retryAt = this.#now().getTime() + ONE_MINUTE_MS;
+			this.#arm();
+			return;
+		}
 		this.#firing = true;
-		let deferMs = 0;
+		const generation = this.#generation;
+		const sessionId = this.#host.sessionId();
+		let changed = false;
 		try {
-			if (!this.#host.enabled()) {
-				// Master switch off: keep jobs intact but re-check once a minute
-				// instead of hot-looping on the still-due timer.
-				deferMs = ONE_MINUTE_MS;
-				return;
+			const now = this.#now();
+			// Pre-claim snapshots, so a job the busy session hands back is restored unfired.
+			const before = new Map(this.#store.listForSession(sessionId).map(job => [job.id, job]));
+			const claimed = this.#store.claimDue(sessionId, now);
+			changed = claimed.length > 0;
+			// Deliver the soonest-due first (ISO times compare as strings); the sort is stable for ties.
+			if (claimed.length > 1) {
+				claimed.sort((a, b) =>
+					(before.get(a.id)?.nextFireAt ?? "").localeCompare(before.get(b.id)?.nextFireAt ?? ""),
+				);
 			}
-			const claimed = this.#store.claimDue(this.#host.sessionId(), this.#now());
-			for (const job of claimed) {
+			this.#retryAt = 0;
+			for (const [i, job] of claimed.entries()) {
+				let delivery: ScheduledPromptDelivery | undefined;
 				try {
-					await this.#host.deliver(job, buildScheduledPromptText(job), job.deliveryMode);
+					delivery = await this.#host.deliver(job, buildScheduledPromptText(job), job.deliveryMode);
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
 					this.#store.update(job.id, j => ({ ...j, lastError: message }));
 					this.#host.onError?.(job, error);
 				}
+				if (generation !== this.#generation) {
+					// The session changed under the delivery: the rest stay due for when the old session is back.
+					for (const unsent of claimed.slice(i + 1)) this.#unclaim(unsent, before.get(unsent.id));
+					return;
+				}
+				if (delivery === "busy") {
+					for (const unsent of claimed.slice(i)) this.#unclaim(unsent, before.get(unsent.id));
+					this.#retryAt = this.#now().getTime() + BUSY_RETRY_MS;
+					break;
+				}
 			}
 		} finally {
 			this.#firing = false;
-			this.#arm(deferMs);
+			if (changed && generation === this.#generation) this.#changed();
+			else this.#arm();
 		}
+	}
+
+	/** Undo a claim the session could not take; a job cancelled or paused meanwhile stays so. */
+	#unclaim(job: ScheduledPromptJob, previous: ScheduledPromptJob | undefined): void {
+		if (!previous) return;
+		this.#store.update(job.id, current =>
+			current.status === "cancelled" || current.status === "paused"
+				? current
+				: {
+						...current,
+						status: previous.status,
+						nextFireAt: previous.nextFireAt,
+						lastFiredAt: previous.lastFiredAt,
+						runCount: previous.runCount,
+					},
+		);
 	}
 }
 
-/** Wrap the stored prompt so the model knows the turn is machine-initiated. */
+/**
+ * The text a due job sends. A `/schedule` prompt is the user's own words and goes
+ * verbatim; a heartbeat is wrapped so the model knows the turn is machine-initiated.
+ */
 export function buildScheduledPromptText(job: ScheduledPromptJob): string {
+	if (job.origin === "schedule") return job.prompt;
 	const name = job.label ?? job.id;
 	return `[Scheduled prompt "${name}" (${job.schedule.expression}) fired. This is an automated heartbeat, not a live user message; there may be nobody watching. Act on the instruction below, then end your turn.]\n${job.prompt}`;
+}
+
+// ─── `/schedule` arguments ──────────────────────────────────────────────────
+
+export type ScheduleCommand =
+	| { readonly kind: "list" }
+	| { readonly kind: "cancel"; readonly target: string }
+	| { readonly kind: "add"; readonly when: string; readonly text: string };
+
+/** `/schedule [list | cancel <id|all> | <when> <prompt…>]`; the prompt may span lines. */
+export function parseScheduleCommand(args: string): ScheduleCommand {
+	const trimmed = args.trim();
+	const split = trimmed.search(/\s/);
+	const head = split === -1 ? trimmed : trimmed.slice(0, split);
+	const rest = split === -1 ? "" : trimmed.slice(split).trim();
+	if (!head || head.toLowerCase() === "list") return { kind: "list" };
+	if (head.toLowerCase() === "cancel") return { kind: "cancel", target: rest };
+	return { kind: "add", when: head, text: rest };
+}
+
+const DURATION = /^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/i;
+const CLOCK = /^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/i;
+
+/** Why a `when` cannot be resolved, worded for the user. */
+export type ScheduleWhenError =
+	| { readonly kind: "invalid"; readonly message: string }
+	| { readonly kind: "unknown-reset"; readonly message: string };
+
+/**
+ * Resolve `/schedule`'s `when` to an epoch ms: a duration (`2h30m`, `45m`, `1d`), a local clock
+ * time (`14:05`, `9pm`, `7:30am`; its next occurrence), or `reset`/`limit` — when the current
+ * provider's rate-limit window resets, plus {@link RESET_GRACE_MS}. `resetAt` is only consulted
+ * for `reset`/`limit`.
+ */
+export async function resolveScheduleWhen(
+	when: string,
+	nowMs: number,
+	resetAt: () => Promise<number | undefined>,
+): Promise<{ dueAt: number } | ScheduleWhenError> {
+	const token = when.trim().toLowerCase();
+	if (token === "reset" || token === "limit") {
+		const at = await resetAt();
+		if (at === undefined || at <= nowMs) {
+			return {
+				kind: "unknown-reset",
+				message:
+					"oms does not know when the current provider's rate limit resets. Use a duration (2h30m) or a clock time (14:05).",
+			};
+		}
+		return { dueAt: at + RESET_GRACE_MS };
+	}
+	const duration = DURATION.exec(token);
+	if (duration && token.length > 0) {
+		const [, d, h, m, s] = duration;
+		const ms =
+			Number(d ?? 0) * 86_400_000 + Number(h ?? 0) * 3_600_000 + Number(m ?? 0) * 60_000 + Number(s ?? 0) * 1_000;
+		if (ms > 0) return { dueAt: nowMs + ms };
+		return { kind: "invalid", message: "A duration must be longer than zero." };
+	}
+	const clock = CLOCK.exec(token);
+	// A bare number is neither a duration nor a time: `/schedule 5 …` is ambiguous.
+	if (clock && (clock[2] !== undefined || clock[3] !== undefined)) {
+		let hour = Number(clock[1]);
+		const minute = Number(clock[2] ?? 0);
+		const meridiem = clock[3];
+		if (meridiem) {
+			if (hour < 1 || hour > 12) return invalidTime(when);
+			hour = (hour % 12) + (meridiem === "pm" ? 12 : 0);
+		}
+		if (hour > 23 || minute > 59) return invalidTime(when);
+		const at = new Date(nowMs);
+		at.setHours(hour, minute, 0, 0);
+		if (at.getTime() <= nowMs) {
+			// Next day's date first, then the time: a DST change keeps the wall-clock time.
+			at.setDate(at.getDate() + 1);
+			at.setHours(hour, minute, 0, 0);
+		}
+		return { dueAt: at.getTime() };
+	}
+	return {
+		kind: "invalid",
+		message: `Unknown time "${sanitizeText(when)}". Use a duration (2h30m), a clock time (14:05) or reset.`,
+	};
+}
+
+function invalidTime(when: string): ScheduleWhenError {
+	return { kind: "invalid", message: `"${sanitizeText(when)}" is not a valid clock time.` };
+}
+
+// ─── Rate-limit reset ───────────────────────────────────────────────────────
+
+/**
+ * When the active account can send again. Known blocks (provider headers, a usage-limit error's
+ * retry hint) and exhausted usage windows all have to lift, so the latest of them wins; with
+ * nothing exhausted it is the soonest window reset (the 5-hour window's, usually).
+ */
+export function resolveRateLimitResetAt(input: {
+	readonly nowMs: number;
+	readonly blockedUntil: readonly (number | undefined)[];
+	readonly limits: readonly UsageLimit[];
+}): number | undefined {
+	const { nowMs } = input;
+	let blocked: number | undefined;
+	for (const at of input.blockedUntil) {
+		if (at !== undefined && at > nowMs && (blocked === undefined || at > blocked)) blocked = at;
+	}
+	let soonest: number | undefined;
+	for (const limit of input.limits) {
+		const at = limit.window?.resetsAt;
+		if (at === undefined || !Number.isFinite(at) || at <= nowMs) continue;
+		const exhausted = limit.status === "exhausted" || (resolveUsedFraction(limit) ?? 0) >= 1;
+		if (exhausted) {
+			if (blocked === undefined || at > blocked) blocked = at;
+		} else if (soonest === undefined || at < soonest) {
+			soonest = at;
+		}
+	}
+	return blocked ?? soonest;
+}
+
+// ─── Display ────────────────────────────────────────────────────────────────
+
+function countdown(ms: number): string {
+	// Whole minutes above one, whole seconds below: the status refreshes on those edges.
+	return ms >= 60_000 ? formatDuration(Math.ceil(ms / 60_000) * 60_000) : `${Math.ceil(ms / 1_000)}s`;
+}
+
+function clockLabel(dueAt: number, nowMs: number): string {
+	return formatSlowModeResetClock(Math.round(dueAt / 1000), nowMs);
+}
+
+/** Due time (epoch ms) of a job that will fire; undefined for paused or finished jobs. */
+function dueAtOf(job: ScheduledPromptJob): number | undefined {
+	if (job.status !== "active" || job.nextFireAt === undefined) return undefined;
+	const at = Date.parse(job.nextFireAt);
+	return Number.isFinite(at) ? at : undefined;
+}
+
+/** The soonest job that will fire among `jobs` (soonest first), and how many will fire. */
+function nextDue(jobs: readonly ScheduledPromptJob[]): { dueAt: number; count: number } | undefined {
+	let dueAt: number | undefined;
+	let count = 0;
+	for (const job of jobs) {
+		const at = dueAtOf(job);
+		if (at === undefined) continue;
+		count++;
+		if (dueAt === undefined || at < dueAt) dueAt = at;
+	}
+	return dueAt === undefined ? undefined : { dueAt, count };
+}
+
+function whenLabel(dueAt: number, nowMs: number): string {
+	const remaining = dueAt - nowMs;
+	return remaining > 0 ? `${clockLabel(dueAt, nowMs)} (in ${countdown(remaining)})` : "sending";
+}
+
+/** One status-line row for the jobs that will fire, or undefined when there are none. */
+export function formatScheduledStatus(jobs: readonly ScheduledPromptJob[], nowMs: number): string | undefined {
+	const next = nextDue(jobs);
+	if (!next) return undefined;
+	const when = whenLabel(next.dueAt, nowMs);
+	return next.count === 1 ? `scheduled ${when}` : `${next.count} scheduled · next ${when}`;
+}
+
+/** Delay until {@link formatScheduledStatus} reads differently. */
+export function scheduledStatusRefreshMs(jobs: readonly ScheduledPromptJob[], nowMs: number): number | undefined {
+	const next = nextDue(jobs);
+	if (!next) return undefined;
+	const remaining = next.dueAt - nowMs;
+	if (remaining <= 0) return undefined;
+	const unit = remaining > 60_000 ? 60_000 : 1_000;
+	return remaining % unit || unit;
+}
+
+/** `/schedule`'s listing: every live job of the session, `/heartbeat` ones included. */
+export function formatScheduledList(jobs: readonly ScheduledPromptJob[], nowMs: number): string {
+	if (jobs.length === 0) {
+		return "No scheduled prompts. Schedule one with /schedule <2h30m|14:05|reset> <prompt>, or a recurring one with /heartbeat <interval|cron> <prompt>.";
+	}
+	const rows = jobs.map(job => {
+		const dueAt = dueAtOf(job);
+		const when = dueAt === undefined ? job.status : whenLabel(dueAt, nowMs);
+		const recurring = job.schedule.kind === "once" ? "" : `  [${job.schedule.expression}]`;
+		const preview = truncateToWidth(singleLine(sanitizeText(job.prompt)).trim(), TRUNCATE_LENGTHS.CONTENT);
+		return `${job.id}  ${when}${recurring}  ${preview}`;
+	});
+	return [...rows, "", "Cancel one with /schedule cancel <id>, or all with /schedule cancel all."].join("\n");
+}
+
+/** Confirmation after `/schedule <when> <prompt>`. */
+export function formatScheduledConfirmation(job: ScheduledPromptJob, nowMs: number): string {
+	const dueAt = dueAtOf(job) ?? nowMs;
+	return `Scheduled prompt ${job.id} for ${clockLabel(dueAt, nowMs)} (in ${countdown(dueAt - nowMs)}).`;
 }

@@ -1,9 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getTinyModelsCacheDir } from "@oh-my-soup/pi-utils";
 import { sttClient } from "./asr-client";
 import type { SttProgressStatus } from "./asr-protocol";
-import { resolveSttModelSpec } from "./models";
+import { resolveSttModelSpec, sttModelCacheDir } from "./models";
 
 export interface DownloadProgress {
 	stage: string;
@@ -45,7 +44,7 @@ export interface SttDownloadProgress {
 /** Only completed, nonempty checkpoint files count; ignore interrupted downloads. */
 export async function isSttModelCached(key: string): Promise<boolean> {
 	const spec = resolveSttModelSpec(key);
-	const repoDir = path.join(getTinyModelsCacheDir(), spec.repo);
+	const repoDir = sttModelCacheDir(spec);
 	const files = spec.engine === "transducer" ? Object.values(spec.files) : WHISPER_FILES;
 	try {
 		for (const file of files) {

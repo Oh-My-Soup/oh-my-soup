@@ -7,8 +7,11 @@ import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-soup/pi-utils";
-import { AgentRegistry, type AgentRef } from "../registry/agent-registry";
-import { ensurePersistedRoster } from "../registry/persisted-agents";
+import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
+import { ensurePersistedRoster, isSessionTreeRef } from "../registry/persisted-agents";
+import { CHANGE_JOURNAL_FILE, LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
+import { customSessionStorage, type SessionStorage } from "../session/session-storage";
+import { listSubSessionFiles } from "../session/sub-sessions";
 import type { ResolveContext } from "./types";
 
 const extraArtifactsDirs = new Set<string>();
@@ -29,25 +32,57 @@ export function resetRegisteredArtifactDirsForTests(): void {
 interface AgentLookup {
 	ref?: AgentRef;
 	visible: AgentRef[];
-	preferredArtifactDir?: string;
+	/** The caller's root session file, whose tree leads every retained-transcript scan. */
+	root?: string;
+	/** Custom backend of the caller's transcript tree; undefined for disk-backed callers. */
+	storage?: SessionStorage;
+	/** A seance caller's consulted artifacts dir: the only transcript tree it reads. */
+	seanceDir?: string;
 }
 
-/** Exact, then case-insensitive lookup, refreshing parked refs against the caller's root. */
+/**
+ * Exact, then case-insensitive lookup, refreshing parked refs against the caller's root. Only refs of
+ * the caller's own transcript backend (and, for a custom backend, its own tree) are visible. A seance
+ * sees no registry refs, only the consulted session's retained transcripts.
+ */
 export async function lookupAgent(agentId: string, context?: ResolveContext): Promise<AgentLookup> {
-	const registry = AgentRegistry.global();
-	const rootSessionFile = context?.sessionFile
-		? await ensurePersistedRoster(registry, context.sessionFile)
-		: undefined;
-	const preferredArtifactDir = rootSessionFile?.slice(0, -".jsonl".length);
+	const seanceDir = seanceSourceArtifactsDir(context);
+	if (seanceDir) return { visible: [], seanceDir };
+	const storage = callerTranscriptStorage(context);
+	const registry = (storage && context?.agentRegistry) || AgentRegistry.global();
+	const root = context?.sessionFile ? await ensurePersistedRoster(registry, context.sessionFile, storage) : undefined;
 	// Advisors are observability-only, never agent-facing peers.
-	const visible = registry.list().filter(ref => ref.kind !== "advisor");
-	let ref = registry.get(agentId);
-	if (ref?.kind === "advisor") ref = undefined;
+	const visible = registry.list().filter(ref => ref.kind !== "advisor" && isTranscriptRefInScope(ref, root, storage));
+	let ref = visible.find(candidate => candidate.id === agentId);
 	if (!ref) {
 		const lower = agentId.toLowerCase();
 		ref = visible.find(candidate => candidate.id.toLowerCase() === lower);
 	}
-	return { ref, visible, preferredArtifactDir };
+	return { ref, visible, root, storage };
+}
+
+/**
+ * The consulted source's artifacts dir when the caller is a seance fork. A seance reads the source's
+ * transcripts, agent outputs and spills in place and nothing else of the process-wide registry, so
+ * every artifact-dir consumer (`history://`, `agent://`, `local://`) checks this before it scans.
+ * The scalar on the context is the editor-completion binding, which has no tool session.
+ */
+export function seanceSourceArtifactsDir(
+	context: Pick<ResolveContext, "session" | "seanceSourceArtifactsDir"> | undefined,
+): string | undefined {
+	return context?.session?.seanceSourceArtifactsDir ?? context?.seanceSourceArtifactsDir;
+}
+
+/**
+ * The consulted source's `local://` root for a seance caller. A seance reads only its own spills plus
+ * the source's, in place: its own spill ids are allocated past the source's, so `local://<N>.log` in the
+ * inherited transcript keeps naming the source's spill and neither shadows the other.
+ */
+export function seanceSourceLocalRoot(
+	context: Pick<ResolveContext, "session" | "seanceSourceArtifactsDir"> | undefined,
+): string | undefined {
+	const dir = seanceSourceArtifactsDir(context);
+	return dir ? path.resolve(dir, LOCAL_ROOT_DIR) : undefined;
 }
 
 /**
@@ -69,7 +104,10 @@ export async function lookupAgent(agentId: string, context?: ResolveContext): Pr
  * registered at all). Absent a preferred dir, the pre-existing process-global
  * ordering is preserved unchanged.
  */
-export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): string[] {
+export function artifactsDirsFromRegistry(options?: {
+	preferredDir?: string;
+	diskTranscriptsOnly?: boolean;
+}): string[] {
 	const dirs: string[] = [];
 	const addDir = (dir: string | null | undefined) => {
 		if (!dir) return;
@@ -77,6 +115,7 @@ export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): 
 	};
 	if (options?.preferredDir) addDir(options.preferredDir);
 	for (const ref of AgentRegistry.global().list()) {
+		if (options?.diskTranscriptsOnly && agentTranscriptStorage(ref)) continue;
 		addDir(ref.session?.sessionManager?.getArtifactsDir());
 		if (ref.sessionFile) addDir(ref.sessionFile.slice(0, -6));
 	}
@@ -115,7 +154,7 @@ export async function sessionFilesFromDisk(
 	preferredDir?: string,
 	options?: { onlyPreferred?: boolean; preserveDuplicates?: boolean },
 ): Promise<Map<string, string> | Map<string, string[]>> {
-	const dirs = options?.onlyPreferred ? [] : artifactsDirsFromRegistry();
+	const dirs = options?.onlyPreferred ? [] : artifactsDirsFromRegistry({ diskTranscriptsOnly: true });
 	if (preferredDir) dirs.unshift(preferredDir);
 	const listings = new Map<string, Promise<Dirent[] | null>>();
 	const list = (dir: string, depth: number): Promise<Dirent[] | null> => {
@@ -142,7 +181,7 @@ export async function sessionFilesFromDisk(
 	const seenDirs = new Set<string>();
 	const recordFile = (dir: string, entry: Dirent): void => {
 		if (!entry.isFile() || !entry.name.endsWith(".jsonl")) return;
-		if (entry.name.startsWith("__advisor")) return;
+		if (entry.name === CHANGE_JOURNAL_FILE || entry.name.startsWith("__advisor")) return;
 		const id = entry.name.slice(0, -".jsonl".length);
 		const file = path.join(dir, entry.name);
 		if (options?.preserveDuplicates) {
@@ -180,6 +219,46 @@ export async function sessionFilesFromDisk(
 	return found;
 }
 
+/**
+ * What a caller can read without a registry ref. Custom stores never fall back to disk. A seance
+ * (`seanceDir`, see {@link seanceSourceArtifactsDir}) reads only the consulted session's tree.
+ */
+export async function transcriptFiles(
+	root: string | undefined,
+	storage: SessionStorage | undefined,
+	seanceDir?: string,
+): Promise<Map<string, string>> {
+	if (seanceDir) return sessionFilesFromDisk(seanceDir, { onlyPreferred: true });
+	if (!storage) return sessionFilesFromDisk(root?.slice(0, -6));
+	const files = new Map<string, string>();
+	if (root) {
+		for (const { agentId, file } of await listSubSessionFiles(root, { storage })) {
+			if (!files.has(agentId)) files.set(agentId, file);
+		}
+	}
+	return files;
+}
+
+/**
+ * Custom backend of the caller's saved transcript tree. An unsaved caller has no tree, so it reads like a
+ * disk-backed one; its in-memory store holds no child transcripts.
+ */
+export function callerTranscriptStorage(
+	context: Pick<ResolveContext, "sessionFile" | "sessionStorage" | "session"> | undefined,
+): SessionStorage | undefined {
+	if (!context?.sessionFile) return undefined;
+	return customSessionStorage(context.sessionStorage ?? context.session?.sessionManager?.getStorage?.());
+}
+
+/** A registry ref must use the caller's backend, and custom lookups are limited to the caller's tree. */
+export function isTranscriptRefInScope(
+	ref: AgentRef,
+	root: string | undefined,
+	storage: SessionStorage | undefined,
+): boolean {
+	return agentTranscriptStorage(ref) === storage && (!storage || (root !== undefined && isSessionTreeRef(ref, root)));
+}
+
 /** Directory entries of `dir`, or null when it is missing or not a directory. */
 async function readDirEntries(dir: string): Promise<Dirent[] | null> {
 	try {
@@ -190,12 +269,14 @@ async function readDirEntries(dir: string): Promise<Dirent[] | null> {
 	}
 }
 
-/** On-disk transcript: exact id wins, else the last case-insensitive match. */
+/** Retained `<id>.jsonl` in the caller's backend: exact id wins, else the last case-insensitive match. */
 export async function findAgentSessionFile(
 	agentId: string,
-	preferredArtifactDir?: string,
+	root: string | undefined,
+	storage: SessionStorage | undefined,
+	seanceDir?: string,
 ): Promise<{ id: string; file: string } | undefined> {
-	const files = await sessionFilesFromDisk(preferredArtifactDir);
+	const files = await transcriptFiles(root, storage, seanceDir);
 	const lower = agentId.toLowerCase();
 	let match: { id: string; file: string } | undefined;
 	for (const [id, file] of files) {
@@ -210,25 +291,32 @@ export async function findAgentSessionFile(
 /**
  * Availability half of the `history://` resolution semantics: true when a
  * transcript for `agentId` can be served from a registered ref's live session
- * or retained session file, or from an on-disk `.jsonl` under a known
- * artifacts dir. Hint surfaces use this so they only advertise
- * `history://<agentId>` links that `HistoryProtocolHandler` can actually
- * resolve. A retained sessionFile path is verified on disk before it counts,
- * and probing never throws: a stale path or unreadable artifacts subtree
- * reads as unavailable instead of disturbing the caller's delivery path.
+ * or a retained transcript in the caller's backend. Hint surfaces use this
+ * so they only advertise `history://<agentId>` links that can actually resolve.
+ * A retained key is checked in its own backend, and probing never throws.
  */
-export async function hasResolvableTranscript(agentId: string): Promise<boolean> {
+export async function hasResolvableTranscript(
+	agentId: string,
+	context?: Pick<ResolveContext, "sessionFile" | "sessionStorage" | "agentRegistry">,
+): Promise<boolean> {
 	try {
-		const registry = AgentRegistry.global();
+		const storage = callerTranscriptStorage(context);
+		const registry = context?.agentRegistry ?? AgentRegistry.global();
+		const root =
+			storage && context?.sessionFile
+				? await ensurePersistedRoster(registry, context.sessionFile, storage)
+				: undefined;
 		const lower = agentId.toLowerCase();
+		const visible = (ref: AgentRef) => ref.kind !== "advisor" && isTranscriptRefInScope(ref, root, storage);
 		let ref = registry.get(agentId);
-		if (ref?.kind === "advisor") ref = undefined;
-		ref ??= registry.list().find(candidate => candidate.kind !== "advisor" && candidate.id.toLowerCase() === lower);
+		if (ref && !visible(ref)) ref = undefined;
+		ref ??= registry.list().find(candidate => visible(candidate) && candidate.id.toLowerCase() === lower);
 		if (ref?.session) return true;
 		// A running worker resolves to a "no transcript yet" note, not an error.
 		if (ref?.status === "running") return true;
-		if (ref?.sessionFile && (await isReadableFile(ref.sessionFile))) return true;
-		const files = await sessionFilesFromDisk();
+		if (ref?.sessionFile && (await (storage?.exists(ref.sessionFile) ?? isReadableFile(ref.sessionFile))))
+			return true;
+		const files = await transcriptFiles(root, storage);
 		for (const id of files.keys()) {
 			if (id.toLowerCase() === lower) return true;
 		}

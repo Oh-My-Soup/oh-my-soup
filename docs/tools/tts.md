@@ -19,7 +19,7 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
 | Field         | Type             | Required | Description                                                                                                                                          |
 | ------------- | ---------------- | -------: | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `text`        | `string`         |      Yes | Text to synthesize. Must be `1..15000` JavaScript string characters.                                                                                 |
-| `voice_id`    | `string`         |       No | Cloud voice id. xAI defaults to `eve`; OpenAI-compatible speech forwards it only when explicitly set. Local synthesis uses `tts.localVoice` instead. |
+| `voice_id`    | `string`         |       No | Cloud voice id. Omitted: the model's configured `voice`, else xAI's `eve`; OpenAI-compatible speech without either sends no voice. Local synthesis uses `tts.localVoice` instead. |
 | `language`    | `string`         |       No | Speech language for xAI; omitted sends `auto` (auto-detect). Ignored by local and OpenAI-compatible speech.                                         |
 | `output_path` | `string`         |      Yes | Destination resolved relative to session cwd. Case-insensitive `.wav` requests WAV; any other suffix requests MP3.                                   |
 | `sample_rate` | `number.integer` |       No | xAI sample-rate override. Ignored by local and OpenAI-compatible speech.                                                                             |
@@ -30,7 +30,7 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
 - Success returns one text block and `details = { bytes, voiceId, codec, backend }`.
    - Cloud: `Saved <bytes> bytes to <path> (model=<provider>/<model>, voice=<voice>, codec=<codec>).`
    - Local: names the actual WAV path, `<model>/<voice>`, sample rate, and any container substitution.
-   - `backend` is `"local-inference"`, `"xai-tts"`, or `"openai-speech"`.
+   - `backend` is `"local-inference"`, `"xai-tts"`, `"openai-speech"`, or `"xiaomi-tts"`.
 - No matching speech model, exhaustion of missing-key/HTTP failures, or a `null` local-worker response returns `isError: true` with one text block and no `details`.
 - Other exceptions, caller cancellation, and transport timeouts propagate.
 
@@ -42,14 +42,18 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
 4. Try candidates sequentially:
    - `local-inference` calls the local worker with the selected model id, `tts.localVoice`, and `tts.localSpeed`, encodes PCM16 WAV, and writes it. Per-call voice, language, sample rate, and bit rate are ignored.
    - `xai-tts` calls the selected model's `<baseUrl>/tts` through the model-registry credential resolver. It sends text, voice, and `language` (`auto` when the caller gives none), and an explicit `output_format` only when WAV or non-default sample/MP3 bit rates require it.
-   - `openai-speech` calls the selected model's `<baseUrl>/audio/speech` with `{ model, input, response_format, voice? }`; voice is sent only when explicitly supplied. This includes compatible providers such as DeepInfra, not just OpenAI.
+   - `openai-speech` calls the selected model's `<baseUrl>/audio/speech` with `{ model, input, response_format, voice? }`; voice is `voice_id`, else the model's configured `voice`, else omitted. This includes compatible providers such as DeepInfra, not just OpenAI.
+   - `xiaomi-tts` posts Xiaomi MiMo's TTS request to `<baseUrl>/chat/completions`: the text as an `assistant` message, `instructions` as a leading `user` message when given, and `{ format, voice? }` under `audio`; the reply carries base64 audio at `choices[0].message.audio.data`.
+   - A cloud model whose `speechFormats` lacks the requested codec is asked for the other one (MP3 ↔ WAV) and the result goes to the sibling path with that extension; a model that returns neither is recorded as a failure and skipped.
 5. Missing API keys and provider HTTP errors advance to the next candidate. A local `null` response returns its error immediately; other failures do not trigger fallback.
 
 ## Modes / Variants
 
 - Local: `local/kokoro` runs Kokoro-82M in an OMS worker and produces 24 kHz mono PCM16 WAV.
+- Local (extra): `local/phonon-31m` runs Phonon 31M (`gradium/phonon-31m-en`, pinned revision) through the native `PhononTts` binding in oms-natives; English only, 24 kHz PCM16 WAV. Select it with `modelRoles.speech: local/phonon-31m`; its weights (~68 MB plus 12 voice embeddings) download on first use.
 - xAI: Grok Voice cloud synthesis; MP3 or WAV.
 - OpenAI-compatible speech: selected cloud model and endpoint; MP3 or WAV.
+- Xiaomi (`xiaomi-tts`): MiMo TTS preset voices; MP3 or WAV.
 
 ## Local setup
 
@@ -63,8 +67,8 @@ First use downloads about **333 MB** to `~/.oms/agent/cache/tiny-models/mlx-comm
 
 ## Side Effects
 
-- Filesystem: writes the destination, or a sibling `.wav` when the chain reaches local for a non-WAV destination.
-- Network: cloud synthesis calls the selected endpoint; local setup downloads missing model and voice files and installs the phonemizer.
+- Network: cloud synthesis calls the selected endpoint; local setup downloads missing model and voice files and installs the phonemizer (Kokoro only).
+- Filesystem: writes the destination, or a sibling `.wav` when the chain reaches local (or a WAV-only cloud model) for a non-WAV destination, or a sibling `.mp3` when an MP3-only cloud model serves a `.wav` destination.
 - Session state: reads cwd, model registry, session id, speech-role settings, `tts.localVoice`, and `tts.localSpeed`.
 - Cancellation: cloud requests combine the caller signal with a 60-second timeout; local synthesis receives the caller signal.
 - Streaming: single-shot; no `onUpdate` progress.
@@ -75,6 +79,7 @@ First use downloads about **333 MB** to `~/.oms/agent/cache/tiny-models/mlx-comm
 - xAI defaults: voice `eve`, sample rate `24000`, MP3 bit rate `128000`.
 - Built-in xAI voices: `ara`, `eve`, `leo`, `rex`, `sal`; custom voice ids are accepted.
 - Local rate: `tts.localSpeed` defaults to `1`, clamped to `0.5`–`2.5`. Assistant vocalization uses separate `speech.voice` and `speech.speed` settings.
+- Phonon voices: `harper`, `hadley`, `delia`, `everly`, `easton`, `preston`, `miles`, `trevor`, `maeve`, `bryony`, `edwin`, and `hugh`. Phonon's speaking rate is calibrated for `0.8`–`1.3`.
 - Default local voice: `af_heart`; the settings catalog also includes `af_bella`, `af_nicole`, `af_aoede`, `af_kore`, `af_sarah`, `am_michael`, `am_fenrir`, `am_puck`, `bf_emma`, `bm_george`, and `bm_fable`.
 
 ## Errors
@@ -89,3 +94,4 @@ First use downloads about **333 MB** to `~/.oms/agent/cache/tiny-models/mlx-comm
 
 - No local MP3 encoder is bundled. A local request for `speech.mp3` writes `speech.wav` and reports the substitution.
 - There is no per-call model selector. Configure the speech role and fallback chain; local voice selection remains a setting.
+- `speech.enabled` (vocalizer) stays on local synthesis unless `speech.cloud` is on. With it on, an explicitly configured cloud model first in the role chain speaks each segment as WAV (models whose `speechFormats` lack `wav` are skipped). A failing model is dropped for the rest of the utterance; one that fails with a missing key, a 4xx other than 408/425/429, or audio that is not decodable WAV is skipped for five minutes. Cloud segments use the model's configured `voice` and the provider's default rate; `speech.voice` and `speech.speed` apply to local synthesis only. Audio from a fallback model with another sample rate is resampled to the utterance's first rate, and a warning is logged when every model in the chain failed.

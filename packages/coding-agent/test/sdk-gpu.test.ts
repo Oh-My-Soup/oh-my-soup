@@ -117,10 +117,9 @@ describe("GPU tools in a live SDK session", () => {
 			"gpu.programmable": true,
 			"tools.approvalMode": "yolo",
 			"tools.approval": { gpu_kernel: "allow" },
-			"eval.autoBackground.enabled": false,
 		});
 		const session = await start(settings);
-		const requests: string[][] = [];
+		const requests: (string | undefined)[][] = [];
 		session.setClientBridge({
 			capabilities: { requestPermission: true },
 			async requestPermission(call, options) {

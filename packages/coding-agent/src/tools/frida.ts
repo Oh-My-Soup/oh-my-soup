@@ -4,11 +4,9 @@ import type {
 	AgentToolContext,
 	AgentToolResult,
 	AgentToolUpdateCallback,
-	RenderResultOptions,
 	ToolApprovalDecision,
 } from "@oh-my-soup/pi-agent-core";
 import type { ToolExample } from "@oh-my-soup/pi-ai";
-import { type Component, Text } from "@oh-my-soup/pi-tui";
 import { prompt } from "@oh-my-soup/pi-utils";
 import { fridaWorker } from "../frida";
 import type {
@@ -24,23 +22,11 @@ import type {
 	FridaScanMatch,
 	FridaSessionInfo,
 } from "../frida/types";
-import type { Theme } from "@oh-my-soup/pi-tui/theme";
 import fridaDescription from "../prompts/tools/frida.md" with { type: "text" };
-import { enforceInlineByteCap } from "@oh-my-soup/pi-tui/tools/streaming-output";
-import {
-	CachedOutputBlock,
-	formatExpandHint,
-	formatStatusIcon,
-	markFramedBlockComponent,
-	PREVIEW_LIMITS,
-	renderStatusLine,
-	replaceTabs,
-	TRUNCATE_LENGTHS,
-	truncateToWidth,
-} from "@oh-my-soup/pi-tui/render";
 import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
-import type { OutputMeta } from "@oh-my-soup/pi-tui/tools/output-meta";
+import type { OutputMeta } from "./output-meta-format";
+import { enforceInlineByteCap } from "./streaming-output";
 import { ToolError } from "./tool-errors";
 import { type ToolResultBuilder, toolResult } from "./tool-result";
 import { clampTimeout } from "./tool-timeouts";
@@ -154,74 +140,6 @@ export interface FridaToolDetails {
 	value?: unknown;
 	meta?: OutputMeta;
 }
-
-interface FridaRenderArgs extends Partial<FridaParams> {}
-
-function summarizeFridaCall(args: FridaRenderArgs): string {
-	const action = args.action ?? "request";
-	if (args.target) return `${action} ${truncateToWidth(args.target, TRUNCATE_LENGTHS.TITLE)}`;
-	if (args.program) return `${action} ${truncateToWidth(args.program, TRUNCATE_LENGTHS.TITLE)}`;
-	if (args.module) return `${action} ${truncateToWidth(args.module, TRUNCATE_LENGTHS.TITLE)}`;
-	if (args.pid !== undefined) return `${action} pid ${args.pid}`;
-	if (args.name) return `${action} ${truncateToWidth(args.name, TRUNCATE_LENGTHS.TITLE)}`;
-	if (args.session) return `${action} ${args.session}`;
-	return action;
-}
-
-export const fridaToolRenderer = {
-	animatedPartialResult: true,
-	renderCall(args: FridaRenderArgs, _options: RenderResultOptions, theme: Theme): Component {
-		const text = renderStatusLine({ icon: "pending", title: "Frida", description: summarizeFridaCall(args) }, theme);
-		return new Text(text, 0, 0);
-	},
-
-	renderResult(
-		result: { content: Array<{ type: string; text?: string }>; details?: FridaToolDetails; isError?: boolean },
-		options: RenderResultOptions,
-		theme: Theme,
-		args?: FridaRenderArgs,
-	): Component {
-		const outputBlock = new CachedOutputBlock();
-		return markFramedBlockComponent({
-			render(width: number): readonly string[] {
-				const action = args?.action ?? result.details?.action ?? "request";
-				const success = !options.isPartial && !result.isError;
-				const statusIcon = success
-					? theme.styledSymbol("tool.debug", "accent")
-					: formatStatusIcon(options.isPartial ? "running" : "error", theme, options.spinnerFrame);
-				const session = result.details?.session ? ` (${result.details.session})` : "";
-				const header = `${statusIcon} Frida ${action}${session}`;
-				const text = result.content.find(block => block.type === "text")?.text ?? "No output";
-				const rawLines = replaceTabs(text).split("\n");
-				const previewLimit = options.expanded ? PREVIEW_LIMITS.EXPANDED_LINES : PREVIEW_LIMITS.COLLAPSED_LINES;
-				const displayedLines = rawLines
-					.slice(0, previewLimit)
-					.map(line => truncateToWidth(line, TRUNCATE_LENGTHS.LINE));
-				const remaining = rawLines.length - displayedLines.length;
-				if (remaining > 0) {
-					displayedLines.push(
-						theme.fg("muted", `… ${remaining} more lines ${formatExpandHint(theme, options.expanded, true)}`),
-					);
-				}
-				return outputBlock.render(
-					{
-						header,
-						state: result.isError ? "error" : "success",
-						sections: [{ label: theme.fg("toolTitle", "Output"), lines: displayedLines }],
-						width,
-						applyBg: false,
-					},
-					theme,
-				);
-			},
-			invalidate() {
-				outputBlock.invalidate();
-			},
-		});
-	},
-	mergeCallAndResult: true,
-	inline: true,
-};
 
 export class FridaTool implements AgentTool<typeof fridaSchema, FridaToolDetails> {
 	readonly name = "frida";
@@ -754,7 +672,7 @@ async function capFridaOutput(session: ToolSession, fullText: string): Promise<s
 	return enforceInlineByteCap(fullText, {
 		saveArtifact: async text => {
 			try {
-				const alloc = await session.allocateOutputArtifact?.("frida-original");
+				const alloc = await session.allocateOutputArtifact?.();
 				if (!alloc?.path || !alloc.id) return undefined;
 				await Bun.write(alloc.path, text);
 				return alloc.id;

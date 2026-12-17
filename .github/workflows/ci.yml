@@ -23,6 +23,10 @@ on:
          - "LICENSE"
          - "rust-toolchain.toml"
          - "rustfmt.toml"
+         - "tsconfig.base.json"
+         - "tsconfig.json"
+         - "tsconfig.tools.json"
+         - "types/**"
          # A root dependency change (lockfile/catalog/patches) affects every
          # job; without these a lockfile-only push shipped untested — and a
          # release retagged onto such a commit never triggered its run.
@@ -53,12 +57,25 @@ on:
          - "LICENSE"
          - "rust-toolchain.toml"
          - "rustfmt.toml"
+         - "tsconfig.base.json"
+         - "tsconfig.json"
+         - "tsconfig.tools.json"
+         - "types/**"
          - "bun.lock"
          - "bunfig.toml"
          - "package.json"
          - "patches/**"
          - ".github/**"
    workflow_dispatch:
+      inputs:
+         # A main push takes the mode from its release commit's `Signing:`
+         # line (scripts/release.ts --signing), else skip: this fork has no
+         # access to the upstream signing key.
+         signing:
+            description: "Release signing: best-effort ships a file unsigned when signing it fails, required fails the release, skip signs nothing"
+            type: choice
+            options: [best-effort, required, skip]
+            default: skip
 
 # Release runs publish a `v*` tag pushed atomically with main HEAD; sharing
 # the cheap branch-wide `CI-refs/heads/main` group meant a later main push
@@ -74,10 +91,10 @@ concurrency:
 
 env:
    FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-   # native_addons builds the pair TS jobs need; native_addons_cross builds the
-   # rest. Together they must equal //:natives-all (checked in the cross job),
-   # so a filegroup addition cannot silently skip both.
-   NATIVES_X64_TARGETS: natives-linux-x64-baseline natives-linux-x64-modern
+   # native_addons builds the linux-x64 addon TS jobs need; native_addons_cross
+   # builds the rest. Together they must equal //:natives-all (checked in the
+   # cross job), so a filegroup addition cannot silently skip both.
+   NATIVES_X64_TARGETS: natives-linux-x64
    # Per-test wall-clock ceiling (seconds) for scripts/ci-test-ts.ts. The
    # SQLite/subprocess-heavy coding-agent suites ran 1.5-2x slower on the
    # previous self-hosted microVM runners, which put several cases
@@ -109,10 +126,13 @@ jobs:
          release-tag: ${{ steps.detect.outputs.release-tag }}
          # Share one list between the cross matrix and its coverage check.
          cross-targets: >-
-            ["natives-darwin-arm64", "natives-darwin-x64-baseline",
+            ["natives-darwin-arm64", "natives-darwin-x64",
             "natives-linux-arm64", "natives-linux-musl-arm64",
-            "natives-linux-musl-x64-baseline", "natives-win32-arm64",
-            "natives-win32-x64-baseline"]
+            "natives-linux-musl-x64", "natives-win32-arm64",
+            "natives-win32-x64"]
+         # best-effort, required or skip: the run's `signing` input, else the
+         # release commit's `Signing:` line, else skip.
+         signing: ${{ steps.detect.outputs.signing }}
       steps:
          # Only a main-branch run needs tags fetched, so `git tag --points-at
          # HEAD` can see the freshly-pushed `v*`. A tag-ref dispatch reads the
@@ -125,7 +145,16 @@ jobs:
          - name: Detect release tag at HEAD
            id: detect
            shell: bash
+           env:
+              SIGNING: ${{ inputs.signing }}
            run: |
+              signing=${SIGNING:-$(git log -1 --format=%B | sed -n 's/^Signing: //p' | tail -n 1)}
+              signing=${signing:-skip}
+              case $signing in
+                best-effort | required | skip) ;;
+                *) echo "::error::unknown signing mode $signing"; exit 1 ;;
+              esac
+              echo "signing=$signing" >> "$GITHUB_OUTPUT"
               is_release=false
               release_tag=""
               case "${{ github.ref }}" in
@@ -216,7 +245,7 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.4
+              bun-version: 1.4.5
          - name: Check crate_universe entry
            run: bun scripts/gen-bazel-lock.ts --check
          - name: Refresh MODULE.bazel.lock
@@ -252,22 +281,22 @@ jobs:
               if [ "$(ulimit -Sn)" != unlimited ] && [ "$(ulimit -Sn)" -lt 65536 ]; then ulimit -Sn 65536 || true; fi
               bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" test //crates/...
          # Clippy scope mirrors `cargo clippy --workspace` (libraries plus
-         # pi-shell's obash binary, no tests), split by lint policy: crates with
+         # oms-shell's obash binary, no tests), split by lint policy: crates with
          # `[lints] workspace = true` get the workspace policy.
-         # pi-builtins allows every clippy group in its own manifest (ported
+         # oms-builtins allows every clippy group in its own manifest (ported
          # uutils/jaq code) but is still held to zero rustc warnings;
          # Cargo honors that via `[lints]`, Bazel via the clippy-ported config.
          - name: Clippy (workspace lint policy on opted-in crates)
            run: |
-              bazelisk query "kind('rust_library|rust_shared_library|rust_binary', //crates/pi-ast/... + //crates/pi-diff/... + //crates/pi-edit/... + //crates/pi-iso/... + //crates/pi-natives/... + //crates/pi-shell/... + //crates/pi-vcs/... + //crates/pi-voice/... + //crates/pi-walker/...)" \
+              bazelisk query "kind('rust_library|rust_shared_library|rust_binary', //crates/ast/... + //crates/diff/... + //crates/edit/... + //crates/iso/... + //crates/natives/... + //crates/shell/... + //crates/vcs/... + //crates/voice/... + //crates/vulkan/... + //crates/xfs/...)" \
                 | xargs bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=clippy-strict --
          - name: Clippy (default lints elsewhere)
            run: |
-              bazelisk query "kind('rust_library|rust_shared_library', //crates/... - (//crates/pi-ast/... + //crates/pi-diff/... + //crates/pi-edit/... + //crates/pi-iso/... + //crates/pi-natives/... + //crates/pi-shell/... + //crates/pi-vcs/... + //crates/pi-voice/... + //crates/pi-walker/...) - //crates/pi-builtins/...)" \
+              bazelisk query "kind('rust_library|rust_shared_library', //crates/... - (//crates/ast/... + //crates/diff/... + //crates/edit/... + //crates/iso/... + //crates/natives/... + //crates/shell/... + //crates/vcs/... + //crates/voice/... + //crates/vulkan/... + //crates/xfs/...) - //crates/builtins/...)" \
                 | xargs bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=clippy --
-         - name: Clippy (manifest allows on ported pi-builtins)
+         - name: Clippy (manifest allows on ported oms-builtins)
            run: |
-              bazelisk query "kind('rust_library|rust_shared_library', //crates/pi-builtins/...)" \
+              bazelisk query "kind('rust_library|rust_shared_library', //crates/builtins/...)" \
                 | xargs bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=clippy-ported --
          - name: Rustfmt
            run: bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=rustfmt //crates/...
@@ -286,16 +315,16 @@ jobs:
                  ~/.cache/oms-bazel-repo
               key: ${{ steps.cache.outputs.cache-key }}
 
-   # Provides the linux-x64 addon pair every downstream TS job installs.
+   # Provides the linux-x64 addon every downstream TS job installs.
    #
-   # PRs restore the pair main built for the same native sources from
+   # PRs restore the addon main built for the same native sources from
    # actions/cache (key = hash of toolchain/build settings, crates/** and
    # BUILD.bazel). With no exact entry they take main's newest entry; with
-   # no entry at all they build the pair like main. This fork publishes no
+   # no entry at all they build the addon like main. This fork publishes no
    # npm addon leaves to fall back on. Workspace loads skip the version
    # sentinel so the cache can serve a newer checkout. Only main saves.
    #
-   # Main builds only the pair here so the TS fan-out starts as soon as it
+   # Main builds only linux-x64 here so the TS fan-out starts as soon as it
    # links; native_addons_cross builds every other target in parallel.
    # Job name says "bazel" for continuity with required checks.
    native_addons:
@@ -315,8 +344,8 @@ jobs:
               # saved for the same inputs.
               NATIVE_INPUTS_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', 'MODULE.bazel', 'MODULE.bazel.lock', 'rust-toolchain.toml', 'rustfmt.toml', '.bazelrc', '.bazelignore', '.bazelversion', 'bazel/**', 'crates/**', 'BUILD.bazel') }}
            run: |
-              echo "prefix=natives-linux-x64-v1-" >> "$GITHUB_OUTPUT"
-              echo "key=natives-linux-x64-v1-$NATIVE_INPUTS_HASH" >> "$GITHUB_OUTPUT"
+              echo "prefix=natives-linux-x64-v2-" >> "$GITHUB_OUTPUT"
+              echo "key=natives-linux-x64-v2-$NATIVE_INPUTS_HASH" >> "$GITHUB_OUTPUT"
 
          # ---- PR path: main-built addons from actions/cache ----
          # `ci-natives` is a plain workspace-relative path on purpose: the
@@ -346,10 +375,10 @@ jobs:
               elif [ -n "$MATCHED" ]; then
                 echo "::notice title=Native addons not source-matched::No main build matches this PR's native sources; testing against main's newest addon build ($MATCHED). Native changes are validated post-merge on main and at release."
               else
-                echo "::notice title=Native addons built from source::No main-built addon cache entry is available; building the linux-x64 pair with bazel."
+                echo "::notice title=Native addons built from source::No main-built addon cache entry is available; building the linux-x64 addon with bazel."
               fi
 
-         # ---- build path (main, or a PR without a main-built entry): bazel build of the linux-x64 pair ----
+         # ---- build path (main, or a PR without a main-built entry): bazel build of the linux-x64 addon ----
          - id: cache
            if: github.event_name != 'pull_request' || steps.natives-cache.outputs.cache-matched-key == ''
            uses: ./.github/actions/bazel-cache
@@ -391,7 +420,7 @@ jobs:
               echo "::notice title=Bazel build summary::${summary:-no process summary found}"
          # Hosted runners have no remote cache: save the archive this build
          # refreshed (see rust_validate) so the next main run rebuilds only
-         # what changed instead of linking both addons cold.
+         # what changed instead of linking the addon cold.
          - name: Save bazel disk cache
            if: always() && steps.cache.outputs.save-needed == 'true'
            uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -423,8 +452,7 @@ jobs:
               loader=node
               if command -v bun >/dev/null 2>&1; then loader=bun; fi
               "$loader" "$RUNNER_TEMP/smoke-addons.js" \
-                "$PWD/ci-natives/natives-linux-x64-baseline/pi_natives.linux-x64-baseline.node" \
-                "$PWD/ci-natives/natives-linux-x64-modern/pi_natives.linux-x64-modern.node"
+                "$PWD/ci-natives/natives-linux-x64/pi_natives.linux-x64.node"
          # Only main saves: an entry saved on any other ref is readable by
          # that ref alone yet counts against the shared 10 GB repo quota,
          # whose LRU eviction has already cost the darwin release archives.
@@ -483,7 +511,9 @@ jobs:
            uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
            with:
               name: natives-linux-x64
-              path: ci-natives/natives-linux-x64-*/*.node
+              # The wildcard directory keeps `natives-linux-x64/` in the
+              # artifact; bazel-natives.ts --source expects natives-<target>/.
+              path: ci-natives/natives-*/*.node
               if-no-files-found: error
               retention-days: 1
 
@@ -597,7 +627,7 @@ jobs:
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
          - name: Test coding-agent native/unit bucket
            env:
               # Real CLI chunks spawn child processes; four workers starve event delivery on 4-core runners.
@@ -620,7 +650,7 @@ jobs:
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
          - name: Test workspace packages and native build contracts (TS)
            env:
               OMS_TEST_CONCURRENCY: "4"
@@ -639,7 +669,7 @@ jobs:
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
          - name: Test coding-agent singleton/global-state bucket
            # Keep global Settings/env/fake-timer tests serial; native addon
            # artifacts are still available like every other coding-agent bucket.
@@ -656,7 +686,7 @@ jobs:
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
          - name: Install project-local TUI debug tool dependencies
            run: bun install --cwd .oms/tools --frozen-lockfile
          - name: Test native/TUI/browser-ish packages (TS)
@@ -675,7 +705,7 @@ jobs:
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
          - name: Test coding-agent UI/TUI bucket
            env:
               OMS_TEST_CONCURRENCY: "2"
@@ -692,7 +722,7 @@ jobs:
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
          - name: Test coding-agent runtime bucket
            # Runtime/session tests import native-backed barrels too; keep this
            # separate for concurrency, not as a native-free guardrail.
@@ -712,7 +742,7 @@ jobs:
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
          - name: CLI smoke test
            run: bun run ci:test:smoke
 
@@ -726,7 +756,7 @@ jobs:
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
          # Host builds require AOT.
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
@@ -749,11 +779,9 @@ jobs:
          matrix:
             include:
                - os: ubuntu-22.04
-                 native_targets: linux-x64-baseline
+                 native_targets: linux-x64
                - os: windows-2022
-                 native_targets: win32-x64-baseline
-      env:
-         PI_NATIVE_VARIANT: baseline
+                 native_targets: win32-x64
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -770,7 +798,7 @@ jobs:
            with:
               tool: nextest
          - name: Test edit engine and doctests
-           run: bun run test:rs -- --package pi-edit
+           run: bun run test:rs -- --package oms-edit
          - name: Test read, child capability, and updater contracts
            run: bun run ci:test:regressions
 
@@ -946,7 +974,7 @@ jobs:
                     platform: darwin,
                     target_id: darwin-x64,
                     binary_path: packages/coding-agent/binaries/oms-darwin-x64,
-                    native_targets: darwin-x64-baseline,
+                    native_targets: darwin-x64,
                  }
                - {
                     platform: darwin,
@@ -958,13 +986,13 @@ jobs:
                     platform: linux,
                     target_id: linux-x64,
                     binary_path: packages/coding-agent/binaries/oms-linux-x64,
-                    native_targets: linux-x64-baseline linux-x64-modern,
+                    native_targets: linux-x64,
                  }
                - {
                     platform: linux,
                     target_id: linux-musl-x64,
                     binary_path: packages/coding-agent/binaries/oms-linux-musl-x64,
-                    native_targets: linux-musl-x64-baseline,
+                    native_targets: linux-musl-x64,
                  }
                - {
                     platform: linux,
@@ -985,7 +1013,7 @@ jobs:
                     # (baseline) AND oms-windows-x64-modern.exe (AVX2); the
                     # smoke steps that consume binary_path skip win32.
                     binary_path: packages/coding-agent/binaries/oms-windows-x64*.exe,
-                    native_targets: win32-x64-baseline,
+                    native_targets: win32-x64,
                  }
                # Addon cross-built by Bazel (clang-cl + xwin arm64 splat) in
                # native_addons_cross.
@@ -998,11 +1026,13 @@ jobs:
       runs-on: ubuntu-22.04
       permissions:
          contents: read
+         # The OIDC token scripts/codesign.ts reaches the Cloud KMS signing key with.
+         id-token: write
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.4
+              bun-version: 1.4.5
          - name: Restore bun store
            id: bun-cache
            uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -1024,12 +1054,31 @@ jobs:
          - name: Read transport artifact target
            id: agy-target
            run: echo "triple=$(cat ci-agy-transport/target-triple)" >> "$GITHUB_OUTPUT"
+         # The standalone binary writes its embedded addon to disk and loads it,
+         # where Windows judges the DLL on its own signature. Signed after the
+         # version stamp, which leaves an already stamped addon untouched.
+         # Every signing step follows the release's signing mode: skip (the
+         # fork's default) signs nothing, required fails the release when
+         # Cloud KMS or the timestamp authority fails it, best-effort leaves
+         # the file unsigned. codesign.ts replaces a file only after checking
+         # its signature.
+         - name: Sign Windows native addon
+           if: matrix.platform == 'win32' && needs.release_metadata.outputs.signing != 'skip'
+           continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
+           run: bun scripts/codesign.ts sign "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node"
          - name: Build release binary
            env:
               RELEASE_TARGETS: ${{ matrix.target_id }}
               OMS_AGY_TRANSPORT_BINARY: ${{ github.workspace }}/ci-agy-transport/agy-transport${{ matrix.platform == 'win32' && '.exe' || '' }}
               OMS_AGY_TRANSPORT_TRIPLE: ${{ steps.agy-target.outputs.triple }}
            run: bun run ci:release:build-binaries
+         - name: Sign Windows release binary
+           if: matrix.platform == 'win32' && needs.release_metadata.outputs.signing != 'skip'
+           continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
+           env:
+              BINARY: ${{ matrix.binary_path }}
+           # Unquoted: the win32-x64 binary_path is a glob covering both exes.
+           run: bun scripts/codesign.ts sign $BINARY
          - name: Sign macOS binary
            # Developer ID + hardened runtime when APPLE_* secrets exist;
            # otherwise ad hoc, retaining the required JIT entitlements.
@@ -1122,7 +1171,25 @@ jobs:
            shell: pwsh
            env:
               BINARY: binaries/${{ matrix.binary }}
+              SIGNING: ${{ needs.release_metadata.outputs.signing }}
            run: |
+              # An unsigned file fails only when the release requires signing,
+              # else passes with a warning; a broken or foreign signature fails.
+              function Assert-StencilSigned([string] $Path) {
+                $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+                if ($signature.Status -eq 'NotSigned') {
+                  if ($env:SIGNING -eq 'required') { throw "$Path is not Authenticode-signed" }
+                  Write-Output "::warning::$Path is not Authenticode-signed"
+                  return
+                }
+                if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode') {
+                  throw "Invalid embedded Authenticode signature on ${Path}: $($signature.Status)"
+                }
+                $publisher = $signature.SignerCertificate.GetNameInfo('SimpleName', $false)
+                if ($publisher -cne 'Stencil Labs, Inc.') { throw "Unexpected publisher on ${Path}: $publisher" }
+                if ($null -eq $signature.TimeStamperCertificate) { throw "Missing Authenticode timestamp on $Path" }
+              }
+              Assert-StencilSigned $env:BINARY
               $runtimeDir = Join-Path $env:RUNNER_TEMP "oms-smoke"
               $env:HOME = Join-Path $runtimeDir "home"
               $env:USERPROFILE = $env:HOME
@@ -1133,6 +1200,13 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               & $env:BINARY --smoke-test
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              # The addon the binary wrote under the smoke HOME and loaded.
+              $addons = @(Get-ChildItem -LiteralPath $runtimeDir -Recurse -File -Filter 'pi_natives.*.node')
+              if ($addons.Count -eq 0) {
+                if ($env:SIGNING -eq 'required') { throw "--smoke-test left no native addon under $runtimeDir to check" }
+                Write-Output "::warning::--smoke-test left no native addon under $runtimeDir to check"
+              }
+              foreach ($addon in $addons) { Assert-StencilSigned $addon.FullName }
          - name: Download target transport helper
            uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
            with:
@@ -1221,11 +1295,13 @@ jobs:
       runs-on: ubuntu-22.04
       permissions:
          contents: write
+         id-token: write
+         attestations: write
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.4
+              bun-version: 1.4.5
          - name: Generate release notes from CHANGELOGs
            env:
               # `gh release list` (used to find the latest published GitHub
@@ -1241,8 +1317,7 @@ jobs:
               pattern: oms-binary-*
               path: packages/coding-agent/binaries
               merge-multiple: true
-         # Dependency-free build (bun APIs + zip only), so no `bun install`
-         # is needed on this runner.
+         - run: bun install --frozen-lockfile
          - name: Build browser relay artifacts
            run: bun run --cwd packages/browser-relay build
          - name: Assemble third-party notices
@@ -1257,6 +1332,18 @@ jobs:
                 packages/coding-agent/binaries/oms-* \
                 packages/browser-relay/dist/oms-browser-relay-extension.zip \
                 LICENSE THIRD-PARTY-NOTICES.txt
+         # SHA256SUMS.txt.p7s: a detached, timestamped CMS signature from the
+         # release code signing certificate, for checks without gh. Without it
+         # (best-effort or skip, the fork's default) the release ships the
+         # attestation alone.
+         - name: Sign checksum manifest
+           if: needs.release_metadata.outputs.signing != 'skip'
+           continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
+           run: bun scripts/codesign.ts sign-detached SHA256SUMS.txt
+         - name: Attest checksum manifest
+           uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+           with:
+              subject-path: SHA256SUMS.txt
          - name: Create GitHub Release
            uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
            with:
@@ -1267,6 +1354,7 @@ jobs:
                  LICENSE
                  THIRD-PARTY-NOTICES.txt
                  SHA256SUMS.txt
+                 SHA256SUMS.txt.p7s
               body_path: release-notes.md
               generate_release_notes: true
 
@@ -1322,7 +1410,7 @@ jobs:
            if: env.HAS_TAP_KEY == 'true'
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.4
+              bun-version: 1.4.5
            if: env.HAS_TAP_KEY == 'true'
          - name: Check out the Homebrew tap
            if: env.HAS_TAP_KEY == 'true'

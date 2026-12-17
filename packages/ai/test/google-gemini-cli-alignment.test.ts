@@ -83,8 +83,9 @@ const validationRequiredBody = JSON.stringify({
 describe("Google Gemini CLI alignment", () => {
 	it("encodes enriched OAuth JSON while preserving token + projectId", async () => {
 		const expiresAt = Date.now() + 60 * 60 * 1000;
-		const result = await getOAuthApiKey("google-gemini-cli", {
-			"google-gemini-cli": {
+		// The Gemini CLI login is retired; Antigravity is the structured-key OAuth provider on this transport.
+		const result = await getOAuthApiKey("google-antigravity", {
+			"google-antigravity": {
 				access: "access-token",
 				refresh: "refresh-token",
 				expires: expiresAt,
@@ -722,6 +723,8 @@ describe("Google Gemini CLI alignment", () => {
 	});
 
 	describe("planning leak interception", () => {
+		// `flash-stream-leak-workaround` is scoped to Antigravity flash models (rules/classes/gemini.kdl);
+		// the retired Gemini CLI login no longer carries it.
 		it("intercepts a fragmented planning leak and retries after discarding it", async () => {
 			const sseChunks = [
 				'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"{\\n"}]}}]}}\n\n',
@@ -758,7 +761,7 @@ describe("Google Gemini CLI alignment", () => {
 				return response;
 			};
 
-			const model = createModel("google-gemini-cli");
+			const model = createModel("google-antigravity");
 			const events: AssistantMessageEvent[] = [];
 			const stream = streamGoogleGeminiCli(model, createContext(), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
@@ -801,7 +804,7 @@ describe("Google Gemini CLI alignment", () => {
 				});
 			};
 
-			const model = createModel("google-gemini-cli");
+			const model = createModel("google-antigravity");
 			const events: AssistantMessageEvent[] = [];
 			const stream = streamGoogleGeminiCli(model, createContext(), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
@@ -845,7 +848,7 @@ describe("Google Gemini CLI alignment", () => {
 				});
 			};
 
-			const model = createModel("google-gemini-cli");
+			const model = createModel("google-antigravity");
 			const events: AssistantMessageEvent[] = [];
 			const stream = streamGoogleGeminiCli(model, createContext(), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
@@ -885,7 +888,7 @@ describe("Google Gemini CLI alignment", () => {
 					headers: { "Content-Type": "text/event-stream" },
 				});
 			};
-			const model = createModel("google-gemini-cli");
+			const model = createModel("google-antigravity");
 			const events: AssistantMessageEvent[] = [];
 			const stream = streamGoogleGeminiCli(model, createContext(), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
@@ -921,7 +924,7 @@ describe("Google Gemini CLI alignment", () => {
 					headers: { "Content-Type": "text/event-stream" },
 				});
 			};
-			const model = createModel("google-gemini-cli");
+			const model = createModel("google-antigravity");
 			const events: AssistantMessageEvent[] = [];
 			const stream = streamGoogleGeminiCli(model, createContext(), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
@@ -958,7 +961,7 @@ describe("Google Gemini CLI alignment", () => {
 					headers: { "Content-Type": "text/event-stream" },
 				});
 			};
-			const model = createModel("google-gemini-cli");
+			const model = createModel("google-antigravity");
 			const events: AssistantMessageEvent[] = [];
 			const stream = streamGoogleGeminiCli(model, createContext(), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
@@ -998,7 +1001,7 @@ describe("Google Gemini CLI alignment", () => {
 				});
 			};
 
-			const model = createModel("google-gemini-cli");
+			const model = createModel("google-antigravity");
 			const events: AssistantMessageEvent[] = [];
 			const stream = streamGoogleGeminiCli(model, createContext(), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
@@ -1021,14 +1024,14 @@ describe("Google Gemini CLI alignment", () => {
 
 		it("lands held reply text ahead of the thought that ends it", async () => {
 			// "{" is held as a possible planning leak; the thought ends that run of reply text.
-			const result = await streamParts(createModel("google-gemini-cli"), [
+			const result = await streamParts(createModel("google-antigravity"), [
 				[{ text: "{" }, { thought: true, text: "plan" }],
 				[{ text: " x: 1 }" }],
 			]);
 
 			expect(result.content).toEqual([
 				{ type: "text", text: "{" },
-				{ type: "thinking", thinking: "plan", summary: true },
+				{ type: "thinking", thinking: "plan", summary: true, duration: expect.any(Number) },
 				{ type: "text", text: " x: 1 }" },
 			]);
 		});
@@ -1040,13 +1043,13 @@ describe("Google Gemini CLI alignment", () => {
 			["markup healing", "<thi", "", "<thi"],
 		] as const) {
 			it(`signs reply text held by the ${stage} with a trailing signature`, async () => {
-				const result = await streamParts(createModel("google-gemini-cli"), [
+				const result = await streamParts(createModel("google-antigravity"), [
 					[{ thought: true, text: "plan" }, { text: held }, { text: "", thoughtSignature: "U0lH" }],
 					rest ? [{ text: rest }] : [],
 				]);
 
 				expect(result.content).toEqual([
-					{ type: "thinking", thinking: "plan", summary: true },
+					{ type: "thinking", thinking: "plan", summary: true, duration: expect.any(Number) },
 					{ type: "text", text, textSignature: "U0lH" },
 				]);
 			});
@@ -1071,7 +1074,7 @@ describe("Google Gemini CLI alignment", () => {
 					headers: { "Content-Type": "text/event-stream" },
 				});
 			};
-			const model = createModel("google-gemini-cli");
+			const model = createModel("google-antigravity");
 			const events: AssistantMessageEvent[] = [];
 			const stream = streamGoogleGeminiCli(model, createContext(), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
@@ -1107,7 +1110,7 @@ describe("Google Gemini CLI alignment", () => {
 					headers: { "Content-Type": "text/event-stream" },
 				});
 			};
-			const model = createModel("google-gemini-cli");
+			const model = createModel("google-antigravity");
 			const events: AssistantMessageEvent[] = [];
 			const stream = streamGoogleGeminiCli(model, createContext(), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),

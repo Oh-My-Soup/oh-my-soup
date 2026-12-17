@@ -1,11 +1,9 @@
 // ── Error serialization ─────────────────────────────────────────────
 
+export { errorMessage } from "@oh-my-soup/pi-utils";
+
 export function errorText(error: unknown): string {
 	return error instanceof Error ? (error.stack ?? error.message) : String(error);
-}
-
-export function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 // ── Structured logging ──────────────────────────────────────────────

@@ -16,7 +16,7 @@ import {
 	retainIsolationWorkspace,
 	runIsolatedSubprocess,
 } from "@oh-my-soup/pi-coding-agent/task/isolation-runner";
-import type { SingleResult } from "@oh-my-soup/pi-tui/tools/task";
+import type { SingleResult } from "@oh-my-soup/pi-coding-agent/task/task-details";
 import * as worktreeModule from "@oh-my-soup/pi-coding-agent/task/worktree";
 import * as natives from "@oh-my-soup/pi-natives";
 import * as vcs from "@oh-my-soup/pi-natives/vcs";
@@ -128,20 +128,23 @@ describe("runIsolatedSubprocess", () => {
 			fellBack: false,
 			fallbackReason: null,
 		});
-		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result({ id: "PreserveBranchFailure" }));
+		// The launch frees the id first; the run registers the agent as runSubprocess does.
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async () => {
+			AgentRegistry.global().register({
+				id: "PreserveBranchFailure",
+				displayName: "PreserveBranchFailure",
+				kind: "sub",
+				session: null,
+				status: "parked",
+			});
+			return result({ id: "PreserveBranchFailure" });
+		});
 		vi.spyOn(worktreeModule, "commitToBranch").mockRejectedValue(new Error("remote: object corrupt"));
 		const captureSpy = vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({
 			rootPatch,
 			nestedPatches: [],
 		});
 		const cleanupSpy = vi.spyOn(worktreeModule, "cleanupIsolation").mockResolvedValue();
-		AgentRegistry.global().register({
-			id: "PreserveBranchFailure",
-			displayName: "PreserveBranchFailure",
-			kind: "sub",
-			session: null,
-			status: "parked",
-		});
 		// No branch was ever created, so the rescue probe finds nothing to keep.
 		const deleteSpy = vi.fn(async () => true);
 		const repository = {
@@ -420,6 +423,7 @@ describe("runIsolatedSubprocess", () => {
 				keepAlive: true,
 				isolated: true,
 				agentIdleTtlMs: 0,
+				maxIdleAgents: 0,
 				reviveSession: async () => liveSession,
 				onRelease: options.onRelease,
 			});
@@ -508,6 +512,7 @@ describe("runIsolatedSubprocess", () => {
 				keepAlive: false,
 				isolated: true,
 				agentIdleTtlMs: 0,
+				maxIdleAgents: 0,
 				reviveSession: null,
 				onRelease: options.onRelease,
 			});
@@ -642,20 +647,23 @@ describe("runIsolatedSubprocess", () => {
 			fellBack: false,
 			fallbackReason: null,
 		});
-		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result({ id: "NestedPersist" }));
+		// The launch frees the id first; the run registers the agent as runSubprocess does.
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async () => {
+			AgentRegistry.global().register({
+				id: "NestedPersist",
+				displayName: "NestedPersist",
+				kind: "sub",
+				session: null,
+				status: "parked",
+			});
+			return result({ id: "NestedPersist" });
+		});
 		// The agent only touched the nested repo: the root diff is empty.
 		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({
 			rootPatch: "",
 			nestedPatches: [{ relativePath: "inner", patch: nestedPatch }],
 		});
 		const cleanupSpy = vi.spyOn(worktreeModule, "cleanupIsolation").mockResolvedValue();
-		AgentRegistry.global().register({
-			id: "NestedPersist",
-			displayName: "NestedPersist",
-			kind: "sub",
-			session: null,
-			status: "parked",
-		});
 
 		const outcome = await runIsolatedSubprocess({
 			baseOptions: {

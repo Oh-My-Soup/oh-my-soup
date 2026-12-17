@@ -3,7 +3,6 @@
  * POSIX remotes retain an owner-isolated shell; native Windows shells remain one-shot.
  */
 import { postmortem, ptree } from "@oh-my-soup/pi-utils";
-import { OutputSink } from "@oh-my-soup/pi-tui/tools/streaming-output";
 import { Settings } from "../config/settings";
 import type { BashResult } from "../exec/bash-executor";
 import {
@@ -11,6 +10,7 @@ import {
 	resolveOutputSinkArtifactMaxBytes,
 	resolveOutputSinkHeadBytes,
 } from "../tools/output-meta";
+import { type ArtifactAllocator, OutputSink } from "../tools/streaming-output";
 import {
 	buildRemoteCommand,
 	ensureConnection,
@@ -37,9 +37,10 @@ export interface SSHExecutorOptions {
 	signal?: AbortSignal;
 	/** Remote working directory (absolute; `~` is refused by the caller). */
 	cwd?: string;
-	/** Artifact path/id for full output storage. */
-	artifactPath?: string;
-	artifactId?: string;
+	/** Claims the spill file once output stops fitting inline (`local://<id>.log`). */
+	allocateArtifact?: ArtifactAllocator;
+	/** Redacts the preview and the retained artifact (session secrets). */
+	sanitizeOutput?: (text: string) => string;
 }
 
 function quotePowerShellPath(value: string): string {
@@ -108,8 +109,8 @@ export async function executeSSH(
 						onPreview?.(sink.preview());
 					}
 				: undefined,
-		artifactPath: options.artifactPath,
-		artifactId: options.artifactId,
+		allocateArtifact: options.allocateArtifact,
+		sanitizeOutput: options.sanitizeOutput,
 		headBytes: resolveOutputSinkHeadBytes(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),

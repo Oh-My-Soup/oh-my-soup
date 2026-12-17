@@ -10,9 +10,9 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { Subprocess } from "bun";
 import { IpcConnection, ipcEndpoint } from "@oh-my-soup/pi-natives";
 import { acquireFileLock, logger, toError } from "@oh-my-soup/pi-utils";
+import type { SpawnedDetached } from "./detached";
 import type { RefCountedWorkerHandle } from "./worker-client";
 
 const CONNECT_TIMEOUT_MS = 3_000;
@@ -32,20 +32,14 @@ export type SharedWorkerPong = { type: "pong"; id: string; tag: string };
 /** Error surfaced when a worker closes the connection (idle exit, replacement, crash); clients reconnect on demand. */
 export const WORKER_CONNECTION_CLOSED = "worker connection closed";
 
-/** A spawned worker process and the file its stdout/stderr go to. */
-export interface SpawnedWorker {
-	proc: Subprocess;
-	logPath: string;
-}
-
 /** How to start one shared worker. */
 export interface SharedWorkerLaunch {
 	/** Names the worker in errors, e.g. `tiny native worker for lfm2.5-230m`. */
 	label: string;
 	/** Launch identity echoed in `pong`; a live worker answering with another tag is told to shut down and replaced. */
 	tag: string;
-	/** Start the worker (normally via {@link spawnDetached}) so it binds `endpoint` and logs to `logPath`. */
-	spawn(endpoint: string, logPath: string): Promise<SpawnedWorker>;
+	/** Start the worker (normally via `spawnDetached` from `./detached`) so it binds `endpoint` and logs to `logPath`. */
+	spawn(endpoint: string, logPath: string): Promise<SpawnedDetached>;
 }
 
 /** Stdout/stderr log file of the worker called `name` (kept beside its endpoint, never derived from a pipe name). */
@@ -228,37 +222,6 @@ async function probeSharedWorker(endpoint: string, tag: string): Promise<ProbeRe
 	return { kind: "absent" };
 }
 
-/**
- * Detach a worker so it outlives this oms process; its output goes to
- * `logPath`, truncated first unless `append` (for a worker that may lose a
- * start race to a live one writing the same log).
- */
-export function spawnDetached(
-	cmd: string[],
-	cwd: string | undefined,
-	env: Record<string, string>,
-	logPath: string,
-	options: { append?: boolean } = {},
-): SpawnedWorker {
-	const log = fs.openSync(logPath, options.append ? "a" : "w");
-	try {
-		const proc = Bun.spawn({
-			cmd,
-			cwd,
-			env,
-			detached: true,
-			stdin: "ignore",
-			stdout: log,
-			stderr: log,
-			windowsHide: true,
-		});
-		proc.unref();
-		return { proc, logPath };
-	} finally {
-		fs.closeSync(log);
-	}
-}
-
 async function waitForEndpointRelease(endpoint: string): Promise<void> {
 	const deadline = Date.now() + SHUTDOWN_WAIT_MS;
 	while (Date.now() < deadline) {
@@ -285,7 +248,7 @@ async function logTail(logPath: string): Promise<string> {
 /** Probe until the spawned worker answers with the launch tag; throws with its log tail once it exits or the time runs out. */
 async function awaitSpawnedWorker(
 	launch: SharedWorkerLaunch,
-	spawned: SpawnedWorker,
+	spawned: SpawnedDetached,
 	endpoint: string,
 	timeoutMs: number,
 ): Promise<LineChannel> {

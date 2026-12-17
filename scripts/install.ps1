@@ -23,14 +23,33 @@
     renaming the mapped image aside and moving the new file into place; stale
     renamed images are cleaned up on the next run.
 
+    -Uninstall removes what the script installs: oms.exe and its update
+    leftovers, the install directory once nothing else lives there, and the
+    user PATH entry for it. It keeps oms's state directory (%USERPROFILE%\.oms,
+    or $env:PI_CONFIG_DIR under the profile) unless you confirm at the prompt;
+    -Purge uninstalls and deletes that state without asking.
+
 .PARAMETER Ref
     Release tag to install, for example v17.2.13. Defaults to the newest release.
+
+.PARAMETER Uninstall
+    Remove the installed binary instead of installing one. Does not combine
+    with -Ref.
+
+.PARAMETER Purge
+    Uninstall and also delete oms's state directory without asking.
 
 .EXAMPLE
     irm https://raw.githubusercontent.com/pickpocket/oh-my-soup/main/scripts/install.ps1 | iex
 
 .EXAMPLE
     & ([scriptblock]::Create((irm https://raw.githubusercontent.com/pickpocket/oh-my-soup/main/scripts/install.ps1))) -Ref v17.2.13
+
+.EXAMPLE
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Oh-My-Soup/oh-my-soup/main/scripts/install.ps1))) -Uninstall
+
+.EXAMPLE
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Oh-My-Soup/oh-my-soup/main/scripts/install.ps1))) -Purge
 
 .INPUTS
     None.
@@ -47,7 +66,13 @@
 param(
     [Parameter()]
     [ValidatePattern('^$|^[A-Za-z0-9][A-Za-z0-9._-]*$')]
-    [string]$Ref
+    [string]$Ref,
+
+    [Parameter()]
+    [switch]$Uninstall,
+
+    [Parameter()]
+    [switch]$Purge
 )
 
 function Write-OmsStep {
@@ -104,6 +129,20 @@ function New-OmsHttpClient {
     $Client.Timeout = [timespan]::FromSeconds($TimeoutSeconds)
     $Client.DefaultRequestHeaders.UserAgent.ParseAdd('oms-installer')
     $Client
+}
+
+function Get-OmsInstallDir {
+    [OutputType([string])]
+    param()
+
+    $InstallDir = $env:OMS_INSTALL_DIR
+    if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+        $InstallDir = $env:PI_INSTALL_DIR
+    }
+    if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+        $InstallDir = Join-Path -Path $env:LOCALAPPDATA -ChildPath 'oms'
+    }
+    $InstallDir
 }
 
 function Resolve-OmsReleaseTag {
@@ -436,13 +475,7 @@ function Install-Oms {
             [pscustomobject]@{ Name = 'oms-windows-x64.exe'; Label = 'baseline'; IsFallback = $true }
         )
     }
-    $InstallDir = $env:OMS_INSTALL_DIR
-    if ([string]::IsNullOrWhiteSpace($InstallDir)) {
-        $InstallDir = $env:PI_INSTALL_DIR
-    }
-    if ([string]::IsNullOrWhiteSpace($InstallDir)) {
-        $InstallDir = Join-Path -Path $env:LOCALAPPDATA -ChildPath 'oms'
-    }
+    $InstallDir = Get-OmsInstallDir
     $TargetPath = Join-Path -Path $InstallDir -ChildPath 'oms.exe'
     # The temp name must keep the .exe extension: PowerShell's call operator
     # refuses to launch non-PATHEXT files, and the download is smoke-tested
@@ -566,4 +599,167 @@ function Install-Oms {
     Write-OmsStep -Message ("Done in {0:N1}s. Run 'oms' to get started!" -f $Stopwatch.Elapsed.TotalSeconds)
 }
 
-Install-Oms -Ref $Ref
+function Remove-OmsItem {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Path
+    )
+
+    if (-not $PSCmdlet.ShouldProcess($Path, 'Remove')) {
+        return
+    }
+    Write-OmsStep -Message "Removing $Path"
+    try {
+        Remove-Item -LiteralPath $Path -Recurse -Force
+    } catch {
+        throw "Could not remove ${Path}: $($_.Exception.GetBaseException().Message). Close running oms processes (or stop oms daemons), then rerun the uninstall."
+    }
+}
+
+function Remove-OmsUpdateLeftover {
+    # What updates leave beside the binary: oms's self-update temporaries and
+    # backups (<name>.<timestamp>.<pid>[.<seq>].bak|.new|.patch, legacy
+    # <name>.bak and <name>.new), and this script's renamed-aside images
+    # (oms.exe.old-<timestamp>) and download temp (oms.new.exe).
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory)]
+        [string]$TargetPath
+    )
+
+    $Dir = Split-Path -Path $TargetPath -Parent
+    if (-not [System.IO.Directory]::Exists($Dir)) {
+        return
+    }
+    $Leaf = [regex]::Escape((Split-Path -Path $TargetPath -Leaf))
+    $Pattern = '^' + $Leaf + '\.(?:\d+(?:\.\d+)*\.(?:bak|new|patch)|bak|new|old-\d+)$|^oms\.new\.exe$'
+    foreach ($Item in @(Get-ChildItem -LiteralPath $Dir -Force | Where-Object { $_.Name -match $Pattern })) {
+        Remove-OmsItem -Path $Item.FullName
+    }
+}
+
+function Remove-OmsPathEntry {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Directory
+    )
+
+    $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if ([string]::IsNullOrEmpty($UserPath)) {
+        return
+    }
+    $Normalized = $Directory.TrimEnd('\')
+    $Entries = @($UserPath.Split(';'))
+    $Kept = @($Entries | Where-Object { $_.TrimEnd('\') -ne $Normalized })
+    if ($Kept.Count -eq $Entries.Count) {
+        return
+    }
+    if (-not $PSCmdlet.ShouldProcess($Normalized, 'Remove from user PATH')) {
+        return
+    }
+    Write-OmsStep -Message "Removing $Normalized from your user PATH"
+    [Environment]::SetEnvironmentVariable('Path', ($Kept -join ';'), 'User')
+}
+
+function Remove-OmsState {
+    # Delete oms's state directory with -Purge, or when an interactive user
+    # confirms; otherwise keep it and say how to delete it.
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter()]
+        [switch]$Purge
+    )
+
+    $DirName = $env:PI_CONFIG_DIR
+    if ([string]::IsNullOrWhiteSpace($DirName)) {
+        $DirName = '.oms'
+    }
+    $StateRoot = [System.IO.Path]::GetFullPath((Join-Path -Path $env:USERPROFILE -ChildPath $DirName))
+    if (-not [System.IO.Directory]::Exists($StateRoot)) {
+        return
+    }
+    # A PI_CONFIG_DIR of "." or ".." would otherwise name the profile directory
+    # or one of its ancestors.
+    $Separator = [System.IO.Path]::DirectorySeparatorChar
+    $ProfileFull = [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd($Separator) + $Separator
+    if ($ProfileFull.StartsWith($StateRoot.TrimEnd($Separator) + $Separator, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to delete oms's state at ${StateRoot}: it contains your profile directory (check PI_CONFIG_DIR)"
+    }
+
+    if (-not $Purge) {
+        $Confirmed = $false
+        $NonInteractive = @([Environment]::GetCommandLineArgs() | Where-Object { $_ -match '^-noni' })
+        if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and $NonInteractive.Count -eq 0) {
+            Write-OmsStep -Message ''
+            Write-OmsStep -Message "oms's state is stored in $StateRoot"
+            Write-OmsStep -Message 'It holds your sessions, settings, credentials, caches and the git'
+            Write-OmsStep -Message 'worktrees oms created, which may contain uncommitted work.'
+            $Answer = Read-Host -Prompt 'Delete it too? [y/N]'
+            $Confirmed = $Answer -match '^(y|yes)$'
+        }
+        if (-not $Confirmed) {
+            Write-OmsStep -Message ''
+            Write-OmsStep -Message "Kept oms's state (sessions, settings, credentials, caches, worktrees) in $StateRoot"
+            Write-OmsStep -Message 'To delete it as well, re-run with -Purge.'
+            return
+        }
+    }
+
+    Remove-OmsItem -Path $StateRoot
+    Write-OmsStep -Message "[OK] Deleted oms's state" -Color Green
+}
+
+function Uninstall-Oms {
+    # PSUseSingularNouns misreads the product name oms as a plural noun.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'Oms is the product name, not a plural.')]
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter()]
+        [switch]$Purge
+    )
+
+    Set-StrictMode -Version 3.0
+    $ErrorActionPreference = 'Stop'
+
+    $InstallDir = Get-OmsInstallDir
+    $TargetPath = Join-Path -Path $InstallDir -ChildPath 'oms.exe'
+    $Removed = [System.IO.File]::Exists($TargetPath)
+    if ($Removed) {
+        Remove-OmsItem -Path $TargetPath
+    }
+    Remove-OmsUpdateLeftover -TargetPath $TargetPath
+    # The installer creates InstallDir and adds it to the user PATH; once
+    # nothing else lives there, undo both.
+    if ([System.IO.Directory]::Exists($InstallDir) -and
+        -not (Get-ChildItem -LiteralPath $InstallDir -Force | Select-Object -First 1)) {
+        Remove-OmsItem -Path $InstallDir
+    }
+    if (-not [System.IO.Directory]::Exists($InstallDir)) {
+        Remove-OmsPathEntry -Directory $InstallDir
+    }
+
+    if ($Removed) {
+        Write-OmsStep -Message ''
+        Write-OmsStep -Message '[OK] Uninstalled oms' -Color Green
+    } else {
+        Write-OmsStep -Message "No oms install found in $InstallDir."
+    }
+
+    $Active = Get-Command oms -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($Active) {
+        Write-OmsStep -Message "[WARN] 'oms' still resolves to $($Active.Source), which this script did not install; remove it with the tool that installed it." -Color Yellow
+    }
+
+    Remove-OmsState -Purge:$Purge
+}
+
+if ($Uninstall -or $Purge) {
+    if (-not [string]::IsNullOrWhiteSpace($Ref)) {
+        throw '-Uninstall and -Purge do not combine with -Ref'
+    }
+    Uninstall-Oms -Purge:$Purge
+} else {
+    Install-Oms -Ref $Ref
+}

@@ -1,25 +1,58 @@
 /**
- * HTTP contract for the project-shared blob service thread. Every oms session
- * in the project reuses the same exposure and store. The control socket is
- * private to the project runtime directory, separate from the public origin.
+ * Cross-process contracts for the project-shared blob broker.
+ *
+ * Sessions reach it over HTTP on the project-shared blob service thread
+ * (`server.ts`/`daemon.ts`): every oms session in the project reuses the same
+ * exposure and store. The control socket is private to the project runtime
+ * directory, separate from the public origin; lazy blobs render through a
+ * loopback callback into the registering session.
+ *
+ * The oms daemon's `blob` module speaks the same request and result shapes as
+ * `call("blob", method, params, { unit })` ({@link BlobBrokerCalls}), with lazy
+ * renders on a {@link BLOB_RENDER_CHANNEL} tunnel.
  */
 import * as path from "node:path";
 import type { BlobDestinationId } from "./destinations";
 import type { BlobPublication, RemoteDeleteAction } from "./publication";
 import type { BlobBrokerSavingsStatus } from "./savings";
-import type { DestinationRuntimeConfig } from "./uploader-runtime";
+import type { DestinationProcessContext, DestinationRuntimeConfig } from "./uploader-runtime";
 
-/** Stable identity for the exact configuration handed to the worker. */
-export function blobBrokerConfigKey(configJson: string): string {
-	return Bun.hash(configJson).toString(16);
+/** Daemon unit kind and `call` module name. */
+export const BLOB_BROKER_KIND = "blob";
+
+/** Protocol version for control calls, open parameters, and render tunnel messages. */
+export const BLOB_MODULE_VERSION = 1;
+/** Stage one base64 slice before publishing an upload too large for the control line. */
+export const BLOB_APPEND_METHOD = "append";
+/** Maximum base64 slice; a multiple of four so slices decode independently. */
+export const BLOB_CALL_CHUNK_CHARS = 4 * 1024 * 1024;
+
+/** Tunnel channel on which the daemon asks the registering session to render lazy blobs. */
+export const BLOB_RENDER_CHANNEL = "render";
+
+/**
+ * Stable identity for a worker config: the daemon unit key, and the service
+ * thread's replacement check, so differing configs never share a backend.
+ */
+export function blobBrokerConfigKey(config: BlobBrokerWorkerConfig): string {
+	return Bun.hash(JSON.stringify(config)).toString(16);
 }
 
-/** Resolve the control socket path for one project scope. */
+/** Resolve the service thread's control socket path for one project scope. */
 export function blobBrokerEndpoint(runtimeDir: string): string {
 	return path.join(runtimeDir, "blob-broker.sock");
 }
 
-/** Exposure or upload configuration serialized into worker data. */
+/** `open` params of a `blob` unit. Credentials ride in `config`; never log them. */
+export interface BlobUnitParams {
+	config: BlobBrokerWorkerConfig;
+	/** Environment and cwd of the opening client, for tunnel and uploader children. */
+	spawn: DestinationProcessContext;
+	/** How long a lazy render may take before its fetch answers 410 (ms); default 30 s, at most 60 s. */
+	renderTimeoutMs?: number;
+}
+
+/** Exposure or upload configuration serialized into worker data or unit params. */
 export interface BlobBrokerWorkerConfig {
 	kind: BlobDestinationId;
 	/** Destination-specific non-secret settings used by the worker. */
@@ -39,22 +72,23 @@ export interface BlobBrokerWorkerConfig {
 	};
 }
 
-/** `GET /info` — exposure state advertised by the worker. */
+/** `GET /info` or `info` call result: exposure state advertised by the backend. */
 export interface BlobBrokerInfo {
 	/** Public base URL for served blobs; empty for uploader backends. */
 	baseUrl: string;
 	/** Whether lazy (render-on-fetch) blobs are supported. */
 	lazy: boolean;
+	/** {@link blobBrokerConfigKey} of the unit's config. */
+	configKey: string;
 }
 
-/** The instance ID fences replacement requests against a concurrent restart. */
+/** Service thread `/info`: the instance ID fences replacement requests against a concurrent restart. */
 export interface BlobBrokerInstance extends BlobBrokerInfo {
-	configKey: string;
 	instanceId: string;
 }
 
 /**
- * `POST /blob` request body. Probe first (no `data`): a persisted or live
+ * `blob` call params. Probe first (no `data`): a persisted or live
  * registration answers without the bytes ever crossing the socket; only a
  * miss pays the transfer.
  */
@@ -66,17 +100,25 @@ export interface EnsureBlobRequest {
 	data?: string;
 }
 
-/** `POST /lazy` request body. */
+/** `lazy` call params. */
 export interface EnsureLazyRequest {
+	key: string;
+	mimeType: string;
+	/** Owner id the caller announced on its {@link BLOB_RENDER_CHANNEL} tunnel. */
+	owner: string;
+}
+
+/** Service thread `POST /lazy` body: renders call back into the owning session. */
+export interface EnsureLazyCallbackRequest {
 	key: string;
 	mimeType: string;
 	/** Loopback port of the owning session's render callback server. */
 	callbackPort: number;
-	/** Bearer token the daemon presents to the callback server. */
+	/** Bearer token the service presents to the callback server. */
 	callbackToken: string;
 }
 
-/** Response body for `POST /blob` and `POST /lazy`. */
+/** Result of the `blob` and `lazy` calls. */
 export interface EnsureBlobResponse {
 	/** Durable publication returned by the selected backend. */
 	publication?: BlobPublication;
@@ -133,10 +175,8 @@ export interface BlobStoreStatus {
 	recentFetches: readonly BlobFetchAttributionEvent[];
 }
 
-/** `GET /status` response for daemon and backend health inspection. */
+/** `status` call result for daemon and backend health inspection. */
 export interface BlobBrokerStatus extends BlobBrokerInfo, BlobStoreStatus {
-	/** Stable hash of the worker configuration. */
-	configKey: string;
 	/** Aggregate inline-versus-reference bytes recorded for this project. */
 	savings: BlobBrokerSavingsStatus;
 }
@@ -153,13 +193,13 @@ export interface BlobBrokerDoctorCheck {
 	detail: string;
 }
 
-/** `POST /doctor` request selecting active checks. */
+/** `doctor` call params selecting active checks. */
 export interface BlobBrokerDoctorRequest {
 	/** Include a live public health request; defaults to `true`. */
 	probe?: boolean;
 }
 
-/** `POST /doctor` response with daemon status and checks. */
+/** `doctor` call result with daemon status and checks. */
 export interface BlobBrokerDoctorResponse {
 	/** Store and exposure snapshot observed by the doctor. */
 	status: BlobBrokerStatus;
@@ -167,13 +207,13 @@ export interface BlobBrokerDoctorResponse {
 	checks: readonly BlobBrokerDoctorCheck[];
 }
 
-/** `POST /probe` request for the configured destination's public health endpoint. */
+/** `probe` call params for the configured destination's public health endpoint. */
 export interface BlobBrokerProbeRequest {
 	/** Per-attempt public request timeout in milliseconds. */
 	timeoutMs?: number;
 }
 
-/** `POST /probe` response from an actual public health request. */
+/** `probe` call result from an actual public health request. */
 export interface BlobBrokerProbeResponse {
 	/** Whether the public health endpoint answered successfully. */
 	ok: boolean;
@@ -183,7 +223,7 @@ export interface BlobBrokerProbeResponse {
 	detail: string;
 }
 
-/** `POST /purge` request selecting registrations to remove. */
+/** `purge` call params selecting registrations to remove. */
 export interface BlobBrokerPurgeRequest {
 	/** Execute remote deletion requests and remove registrations. Defaults to dry-run. */
 	apply?: boolean;
@@ -195,7 +235,7 @@ export interface BlobBrokerPurgeRequest {
 	before?: number;
 }
 
-/** `POST /purge` response describing removed registrations. */
+/** `purge` call result describing removed registrations. */
 export interface BlobBrokerPurgeResponse {
 	/** Whether this request performed mutations. */
 	applied: boolean;
@@ -215,7 +255,32 @@ export interface BlobBrokerPurgeResponse {
 	errors: readonly string[];
 }
 
+/** First line a client sends on its {@link BLOB_RENDER_CHANNEL} tunnel. */
+export interface BlobRenderHello {
+	owner: string;
+}
+
+/** Daemon -> client line on the render tunnel: produce the bytes of lazy blob `key`. */
+export interface BlobRenderRequest {
+	id: number;
+	key: string;
+}
+
+/** Client -> daemon line answering a {@link BlobRenderRequest}. */
+export type BlobRenderResponse = { id: number; mime: string; base64: string } | { id: number; error: string };
+
 /** Path prefix of the session-side render callback server. */
 export const RENDER_CALLBACK_PATH = "/render/";
-/** Header carrying {@link EnsureLazyRequest.callbackToken} on render callbacks. */
+/** Header carrying {@link EnsureLazyCallbackRequest.callbackToken} on render callbacks. */
 export const RENDER_CALLBACK_TOKEN_HEADER = "x-oms-blob-token";
+
+/** `call("blob", method)` params and results. */
+export interface BlobBrokerCalls {
+	info: { params: Record<string, never>; result: BlobBrokerInfo };
+	status: { params: Record<string, never>; result: BlobBrokerStatus };
+	doctor: { params: BlobBrokerDoctorRequest; result: BlobBrokerDoctorResponse };
+	probe: { params: BlobBrokerProbeRequest; result: BlobBrokerProbeResponse };
+	purge: { params: BlobBrokerPurgeRequest; result: BlobBrokerPurgeResponse };
+	blob: { params: EnsureBlobRequest; result: EnsureBlobResponse };
+	lazy: { params: EnsureLazyRequest; result: EnsureBlobResponse };
+}

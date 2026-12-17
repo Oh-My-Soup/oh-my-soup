@@ -147,11 +147,6 @@ export function clearOmsExtensionCliRoots(): void {
 	injectedCliRootMode = "merge";
 }
 
-/** Inspect currently-injected CLI roots (read-only). Exposed for diagnostics + tests. */
-export function getInjectedOmsExtensionCliRoots(): readonly OmsExtensionRoot[] {
-	return injectedCliRoots.map(({ path: p, level }) => ({ path: p, level, name: path.basename(p) }));
-}
-
 interface ScopeDirs {
 	project: string;
 	user: string;

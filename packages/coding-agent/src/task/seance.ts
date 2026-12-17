@@ -9,12 +9,11 @@ import seanceTaskGuidanceTemplate from "../prompts/tools/seance-task-guidance.md
 import { buildSessionContext, getRestorableSessionModels } from "../session/session-context";
 import { findSessionFiles, listSessionsReadOnly } from "../session/session-listing";
 import { sessionDirForCwd } from "../session/session-paths";
-import { resolveSessionLeafId, type SessionEntry } from "../session/session-entries";
+import { type PersistedSessionInit, resolveSessionLeafId, type SessionEntry } from "../session/session-entries";
 import { FileSessionStorage, type SessionStorage } from "../session/session-storage";
-import type { PersistedSessionInit } from "../session/session-manager";
 import { loadSessionFile } from "../session/session-loader";
 import type { ModelRegistry } from "../config/model-registry";
-import type { TaskItem, TaskParams } from "@oh-my-soup/pi-tui/tools/task";
+import type { TaskItem, TaskParams } from "./task-details";
 import type { ToolSession } from "../tools";
 import { resolveToCwd } from "../tools/path-utils";
 import { getBundledAgent } from "./agents";

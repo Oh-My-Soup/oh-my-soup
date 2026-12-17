@@ -25,8 +25,8 @@ interface VectorCache {
 // Retain neither the bank nor the original assertions after their lifetimes.
 const caches = new WeakMap<Mnemopi, VectorCache>();
 
-function validVector(vector: Float32Array, dimension: number): boolean {
-	if (vector.length !== dimension) return false;
+function validVector(vector: Float32Array | null, dimension: number): vector is Float32Array {
+	if (vector?.length !== dimension) return false;
 	let nonzero = false;
 	for (const value of vector) {
 		if (!Number.isFinite(value)) return false;
@@ -64,7 +64,8 @@ export async function semanticVectors(
 	if (missing.size) {
 		const batch = await embed(Array.from(missing.values()));
 		if (signal.aborted || batch?.length !== missing.size) return;
-		const dimension = batch[0].length;
+		// A provider may fail single rows (null); one failed row voids the batch.
+		const dimension = batch[0]?.length ?? 0;
 		if (!batch.every(vector => validVector(vector, dimension))) return;
 		if (vectors.size && vectors.values().next().value?.length !== dimension) {
 			cache.vectors.clear();

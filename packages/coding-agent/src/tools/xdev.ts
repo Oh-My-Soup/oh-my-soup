@@ -37,14 +37,14 @@ import {
 	validateAgentToolArguments,
 } from "@oh-my-soup/pi-agent-core";
 import { type Tool as AiTool, jsonSchemaToTypeScript, toolWireSchema } from "@oh-my-soup/pi-ai";
+import { isEvalBridgeToolCall, isEvalBridgeToolCallable } from "../eval/tool-bridge-policy";
 import { schemaDeclaresIntentField } from "../utils/tool-schema";
 import { resolveToolWireName } from "../utils/tool-wire-name";
-import { stripXdUrlPrefix, XD_URL_PREFIX } from "@oh-my-soup/pi-tui/tools/xd-url";
-import { truncateHeadBytes } from "@oh-my-soup/pi-tui/tools/streaming-output";
 import { resolveToolTier, type ToolTier } from "./approval";
-import type { Tool, ToolSession } from "./index";
-import { renderError, ToolAbortError } from "./tool-errors";
-import { ToolError } from "@oh-my-soup/pi-tui/tools/tool-errors";
+import type { Tool } from "./registry";
+import { truncateHeadBytes } from "./streaming-output";
+import { renderError, ToolAbortError, ToolError } from "./tool-errors";
+import { stripXdUrlPrefix, XD_URL_PREFIX } from "./xd-url";
 
 /**
  * Discoverable built-ins that must stay top-level even when xdev mounting is
@@ -93,14 +93,6 @@ export type XdevDocsMode = "inline" | "builtins" | "catalog";
 export function isMountableUnderXdev(tool: { name: string; loadMode?: ToolLoadMode }): boolean {
 	if (tool.name in XDEV_TRANSPORT_TOOLS || tool.name in XDEV_KEEP_TOP_LEVEL) return false;
 	return tool.loadMode === "discoverable";
-}
-
-/**
- * Whether the session can open `xd://<tool>/<topic>` doc topics: `read` is their only
- * transport. A tool whose description links a topic inlines it instead when this is false.
- */
-export function docTopicsReadable(session: Pick<ToolSession, "isToolActive">): boolean {
-	return session.isToolActive?.("read") !== false;
 }
 
 /** Dispatch metadata carried on write-tool details for renderer delegation. */
@@ -459,6 +451,11 @@ export async function dispatchXdevTool(
 	let xdev: XdevDispatch = { tool: name, mode: "execute" };
 	try {
 		const canonical = resolveRequiredXdevTool(state, name);
+		if (isEvalBridgeToolCall(state) && !isEvalBridgeToolCallable(canonical)) {
+			throw new ToolError(
+				`\`${canonical.name}\` cannot run through the eval bridge; call the direct \`${canonical.name}\` tool.`,
+			);
+		}
 
 		if (HELP_CONTENT_RE.test(content)) {
 			return {
@@ -479,10 +476,11 @@ export async function dispatchXdevTool(
 		} catch {
 			tier = undefined;
 		}
-		// Don't duplicate large request bodies or numeric buffers in result details.
+		// Don't duplicate large request bodies or numeric buffers in result details:
+		// PR creation/update records every argument but the body.
 		let renderArgs = validated;
-		if (name === "github" && validated.op === "pr_create") {
-			renderArgs = { op: validated.op, repo: validated.repo };
+		if (name === "github" && (validated.op === "pr_create" || validated.op === "pr_update")) {
+			renderArgs = { ...validated, body: undefined };
 		} else if (name === "gpu" || name === "gpu_kernel") {
 			renderArgs = { op: name === "gpu" ? validated.op : "kernel", device: validated.device };
 		}

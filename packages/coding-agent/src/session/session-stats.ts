@@ -1,9 +1,10 @@
-import type { Agent, AgentMessage } from "@oh-my-soup/pi-agent-core";
+import type { Agent, AgentMessage, Tokenizer } from "@oh-my-soup/pi-agent-core";
 import {
 	calculatePromptTokens,
 	findTranscriptUsageAnchor,
 	isTranscriptUsageAnchor,
 	type SessionMessageEntry,
+	usageTailStart,
 } from "@oh-my-soup/pi-agent-core/compaction";
 import type { AssistantMessage, Model, ProviderResponseMetadata, Usage } from "@oh-my-soup/pi-ai";
 import { type } from "@oh-my-soup/omstype";
@@ -11,12 +12,13 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 
 import type { ContextUsage } from "../extensibility/extensions/types";
+import { RemoteUsage } from "../thread/services/auth-remote";
 import {
 	computeNonMessageBreakdown,
 	computeNonMessageTokens,
 	estimateContextToolSchemaTokens,
 	type NonMessageTokenSource,
-} from "@oh-my-soup/pi-tui/status-line/context-usage";
+} from "./context-usage";
 import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types";
 import { getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
@@ -50,7 +52,6 @@ export interface SessionStatsTrackerHost {
 	sessionManager: SessionManager;
 	modelRegistry: ModelRegistry;
 	model(): Model | undefined;
-	sessionId(): string;
 	importantNotesReferenceTokens(): number;
 	/** Whether the session journal currently holds any saved notes. */
 	hasImportantNotes(): boolean;
@@ -112,9 +113,9 @@ export class SessionStatsTracker {
 	}
 
 	/** Tool-schema tokens the active model carries in its prompt. */
-	#currentToolSchemaTokens(): number {
+	#currentToolSchemaTokens(tokenizer = this.#tokenizer): number {
 		const session = this.#host.session;
-		return estimateContextToolSchemaTokens(session.agent?.state?.tools ?? [], this.#tokenizer, session.model, {
+		return estimateContextToolSchemaTokens(session.agent?.state?.tools ?? [], tokenizer, session.model, {
 			sourceRevision: session.settings?.revision,
 			pruneDescriptions: session.agent?.prunesToolDescriptions?.(session.model),
 		});
@@ -135,6 +136,7 @@ export class SessionStatsTracker {
 		tailFromIndex: number,
 		activeMessages: readonly AgentMessage[],
 		pendingTokens: number,
+		tokenizer: Tokenizer,
 	): number {
 		const nonMessageDelta =
 			anchor.toolSchemaTokens === undefined
@@ -149,7 +151,7 @@ export class SessionStatsTracker {
 					anchor.toolSchemaTokens;
 		return (
 			Math.max(0, base + nonMessageDelta) +
-			this.#tokenizer.countMessages(activeMessages.slice(tailFromIndex)) +
+			tokenizer.countMessages(activeMessages.slice(tailFromIndex)) +
 			pendingTokens
 		);
 	}
@@ -200,6 +202,7 @@ export class SessionStatsTracker {
 		let committedCreditCost = 0;
 		let committedAcuCost = 0;
 		let hasCredits = false;
+		let tokensMissingCalls = 0;
 		const routedModels: Record<string, number> = {};
 		const editRejections: Record<string, number> = {};
 		const addUsage = (usage: Usage): void => {
@@ -211,6 +214,7 @@ export class SessionStatsTracker {
 			totalTokens += usage.totalTokens;
 			totalPremiumRequests += usage.premiumRequests ?? 0;
 			totalCost += usage.cost.total;
+			if (usage.tokensMissing) tokensMissingCalls++;
 			const credits = usage.credits;
 			if (credits !== undefined) {
 				hasCredits = true;
@@ -251,7 +255,7 @@ export class SessionStatsTracker {
 		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), addUsage);
 		return {
 			sessionFile: this.#host.sessionManager.getSessionFile(),
-			sessionId: this.#host.sessionId(),
+			sessionId: this.#host.sessionManager.getSessionId(),
 			userMessages,
 			assistantMessages,
 			toolCalls,
@@ -267,6 +271,7 @@ export class SessionStatsTracker {
 			},
 			cost: totalCost,
 			premiumRequests: totalPremiumRequests,
+			...(tokensMissingCalls > 0 ? { tokensMissingCalls } : undefined),
 			...(hasCredits
 				? {
 						credits: {
@@ -282,22 +287,12 @@ export class SessionStatsTracker {
 		};
 	}
 
-	/** Returns the current provider-context token breakdown. */
-	getContextBreakdown(options?: {
-		contextWindow?: number;
-		pendingMessages?: AgentMessage[];
-	}): ContextUsageBreakdown | undefined {
-		const rawContextWindow = options?.contextWindow ?? this.#host.model()?.contextWindow ?? 0;
-		const contextWindow = Number.isFinite(rawContextWindow) && rawContextWindow > 0 ? rawContextWindow : 0;
-		const settings = this.#host.session.settings;
-		const { skillsTokens, instructionFilesTokens, toolsTokens, systemContextTokens, systemPromptTokens } =
-			computeNonMessageBreakdown(this.#host.session, this.#tokenizer, settings?.revision);
-		const categoryNonMessageTokens =
-			skillsTokens + instructionFilesTokens + toolsTokens + systemContextTokens + systemPromptTokens;
-		const current = {
-			nonMessageTokens: computeNonMessageTokens(this.#host.session, this.#tokenizer, settings?.revision),
-			toolSchemaTokens: toolsTokens,
-		};
+	/** Resolves active context token count against provider anchors, pending snapshots, and live tail. */
+	#computeUsedTokens(
+		tokenizer: Tokenizer,
+		current: Required<NonMessageSnapshot>,
+		pendingMessages?: AgentMessage[],
+	): { usedTokens: number; anchored: boolean } {
 		const importantNotesTokens = this.#host.importantNotesReferenceTokens();
 		const branchEntries = this.#host.sessionManager.getBranchView();
 		const latestCompaction = getLatestCompactionEntry(branchEntries);
@@ -305,8 +300,8 @@ export class SessionStatsTracker {
 		let usedTokens = 0;
 		let anchored = false;
 		let anchoredImportantNotesTokens: number | undefined;
-		const pendingMessages = options?.pendingMessages ?? [];
-		const pendingTokens = this.#tokenizer.countMessages(pendingMessages);
+		const pendingTokens =
+			pendingMessages && pendingMessages.length > 0 ? tokenizer.countMessages(pendingMessages) : 0;
 		const pending = this.#pendingContextSnapshot;
 
 		let anchorEntry: SessionMessageEntry | undefined;
@@ -322,13 +317,15 @@ export class SessionStatsTracker {
 		let anchorAssistant: AssistantMessage | undefined;
 		if (anchorEntry?.message.role === "assistant") {
 			const assistant = anchorEntry.message;
-			anchorAssistant = assistant;
 			anchorIndex = activeMessages.indexOf(assistant);
 			if (anchorIndex === -1) {
 				anchorIndex = activeMessages.findIndex(
 					message => message.role === "assistant" && message.timestamp === assistant.timestamp,
 				);
 			}
+			// A branch-local shake may have credited this anchor without altering the journal row.
+			const projected = activeMessages[anchorIndex];
+			if (projected?.role === "assistant") anchorAssistant = projected;
 		}
 
 		const anchorEpoch = anchorAssistant?.contextSnapshot?.compactionEpoch ?? 0;
@@ -349,9 +346,10 @@ export class SessionStatsTracker {
 				correctedPromptTokens(anchorAssistant),
 				anchorAssistant.contextSnapshot ?? current,
 				current,
-				anchorIndex + 1,
+				usageTailStart(activeMessages, anchorIndex),
 				activeMessages,
 				pendingTokens,
+				tokenizer,
 			);
 		} else if (pending) {
 			anchored = true;
@@ -363,6 +361,7 @@ export class SessionStatsTracker {
 				pending.cutoffCount,
 				activeMessages,
 				pendingTokens,
+				tokenizer,
 			);
 		}
 
@@ -373,9 +372,10 @@ export class SessionStatsTracker {
 					correctedPromptTokens(liveAnchor.message),
 					liveAnchor.message.contextSnapshot ?? current,
 					current,
-					liveAnchor.index + 1,
+					usageTailStart(activeMessages, liveAnchor.index),
 					activeMessages,
 					pendingTokens,
+					tokenizer,
 				);
 				anchored = true;
 				anchoredImportantNotesTokens = liveAnchor.message.contextSnapshot?.importantNotesTokens;
@@ -383,25 +383,44 @@ export class SessionStatsTracker {
 		}
 		if (!anchored) {
 			usedTokens =
-				current.nonMessageTokens +
-				importantNotesTokens +
-				this.#tokenizer.countMessages(activeMessages) +
-				pendingTokens;
+				current.nonMessageTokens + importantNotesTokens + tokenizer.countMessages(activeMessages) + pendingTokens;
 		}
 		if (anchored) {
 			// Older snapshots cannot prove what note cost was billed. Never subtract
 			// an unknown reference from the provider anchor.
 			usedTokens = Math.max(0, usedTokens + importantNotesTokens - (anchoredImportantNotesTokens ?? 0));
 			if (importantNotesTokens > 0 && anchoredImportantNotesTokens === undefined) {
+				const opts = { excludeEncryptedReasoning: true } as const;
 				usedTokens = Math.max(
 					usedTokens,
 					current.nonMessageTokens +
 						importantNotesTokens +
-						this.#tokenizer.countMessages(activeMessages, { excludeEncryptedReasoning: true }) +
-						this.#tokenizer.countMessages(pendingMessages, { excludeEncryptedReasoning: true }),
+						tokenizer.countMessages(activeMessages, opts) +
+						(pendingMessages && pendingMessages.length > 0 ? tokenizer.countMessages(pendingMessages, opts) : 0),
 				);
 			}
 		}
+		return { usedTokens, anchored };
+	}
+
+	/** Returns the current provider-context token breakdown. */
+	getContextBreakdown(options?: {
+		contextWindow?: number;
+		pendingMessages?: AgentMessage[];
+	}): ContextUsageBreakdown | undefined {
+		const rawContextWindow = options?.contextWindow ?? this.#host.model()?.contextWindow ?? 0;
+		const contextWindow = Number.isFinite(rawContextWindow) && rawContextWindow > 0 ? rawContextWindow : 0;
+		const tokenizer = this.#tokenizer;
+		const revision = this.#host.session.settings?.revision;
+		const { skillsTokens, instructionFilesTokens, toolsTokens, systemContextTokens, systemPromptTokens } =
+			computeNonMessageBreakdown(this.#host.session, tokenizer, revision);
+		const categoryNonMessageTokens =
+			skillsTokens + instructionFilesTokens + toolsTokens + systemContextTokens + systemPromptTokens;
+		const current = {
+			nonMessageTokens: computeNonMessageTokens(this.#host.session, tokenizer, revision),
+			toolSchemaTokens: toolsTokens,
+		};
+		const { usedTokens, anchored } = this.#computeUsedTokens(tokenizer, current, options?.pendingMessages);
 		return {
 			contextWindow,
 			anchored,
@@ -417,12 +436,15 @@ export class SessionStatsTracker {
 
 	/** Returns current context tokens, capacity, and percentage. */
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined {
-		const breakdown = this.getContextBreakdown(options);
-		if (!breakdown) return undefined;
+		const rawContextWindow = options?.contextWindow ?? this.#host.model()?.contextWindow ?? 0;
+		const contextWindow = Number.isFinite(rawContextWindow) && rawContextWindow > 0 ? rawContextWindow : 0;
+		const tokenizer = this.#tokenizer;
+		const current = this.#currentNonMessageSnapshot(tokenizer);
+		const { usedTokens } = this.#computeUsedTokens(tokenizer, current);
 		return {
-			tokens: breakdown.usedTokens,
-			contextWindow: breakdown.contextWindow,
-			percent: breakdown.contextWindow > 0 ? (breakdown.usedTokens / breakdown.contextWindow) * 100 : 0,
+			tokens: usedTokens,
+			contextWindow,
+			percent: contextWindow > 0 ? (usedTokens / contextWindow) * 100 : 0,
 		};
 	}
 
@@ -450,50 +472,32 @@ export class SessionStatsTracker {
 		return this.#currentNonMessageSnapshot();
 	}
 
-	#currentNonMessageSnapshot(): Required<NonMessageSnapshot> {
+	#currentNonMessageSnapshot(tokenizer = this.#tokenizer): Required<NonMessageSnapshot> {
 		return {
 			nonMessageTokens: computeNonMessageTokens(
 				this.#host.session,
-				this.#tokenizer,
+				tokenizer,
 				this.#host.session.settings?.revision,
 			),
-			toolSchemaTokens: this.#currentToolSchemaTokens(),
+			toolSchemaTokens: this.#currentToolSchemaTokens(tokenizer),
 		};
 	}
 
-	/**
-	 * Apply an estimated prompt-prefix reduction to the current provider anchor.
-	 *
-	 * History after the anchor is estimated live by {@link getContextBreakdown};
-	 * callers must pass only savings from entries already included in the
-	 * anchor's provider-reported prompt. Persisting the correction on the
-	 * assistant snapshot keeps reloads accurate, and the next successful
-	 * assistant response naturally replaces it with a fresh provider anchor.
-	 */
-	recordAnchoredHistoryRewrite(tokensRemoved: number): void {
-		if (!Number.isFinite(tokensRemoved) || tokensRemoved <= 0) return;
-
-		const branchEntries = this.#host.sessionManager.getBranchView();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
-		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
-		for (let index = branchEntries.length - 1; index > compactionIndex; index--) {
-			const entry = branchEntries[index];
-			if (entry.type !== "message" || !isTranscriptUsageAnchor(entry.message)) continue;
-			const assistant = entry.message;
-
-			if (!assistant.contextSnapshot) {
-				assistant.contextSnapshot = {
-					promptTokens: calculatePromptTokens(assistant.usage),
-					...this.#currentNonMessageSnapshot(),
-					importantNotesTokens: this.#host.importantNotesReferenceTokens(),
-					compactionEpoch: this.#compactionEpoch,
-				};
-			}
-			const snapshot = assistant.contextSnapshot;
-			snapshot.historyRewriteTokensRemoved = (snapshot.historyRewriteTokensRemoved ?? 0) + Math.floor(tokensRemoved);
-			this.#contextUsageRevision++;
-			return;
-		}
+	/** Copy the projected anchor snapshot and credit the prefix that the provider previously billed. */
+	shakeAnchorSnapshot(
+		assistant: AssistantMessage,
+		tokensRemoved: number,
+	): NonNullable<AssistantMessage["contextSnapshot"]> {
+		const snapshot = assistant.contextSnapshot ?? {
+			promptTokens: calculatePromptTokens(assistant.usage),
+			...this.#currentNonMessageSnapshot(),
+			importantNotesTokens: this.#host.importantNotesReferenceTokens(),
+			compactionEpoch: this.#compactionEpoch,
+		};
+		return {
+			...snapshot,
+			historyRewriteTokensRemoved: (snapshot.historyRewriteTokensRemoved ?? 0) + Math.floor(tokensRemoved),
+		};
 	}
 
 	/** Sets or clears the in-flight context snapshot. */
@@ -508,15 +512,16 @@ export class SessionStatsTracker {
 	rebaseAfterCompaction(): void {
 		this.#compactionEpoch++;
 		if (!this.#pendingContextSnapshot) return;
+		const tokenizer = this.#tokenizer;
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.session,
-			this.#tokenizer,
+			tokenizer,
 			this.#host.session.settings?.revision,
 		);
 		const messages = this.#host.agent.state.messages;
 		const importantNotesTokens = this.#host.importantNotesReferenceTokens();
 		this.setPendingSnapshot({
-			promptTokens: nonMessageTokens + importantNotesTokens + this.#tokenizer.countMessages(messages),
+			promptTokens: nonMessageTokens + importantNotesTokens + tokenizer.countMessages(messages),
 			nonMessageTokens,
 			importantNotesTokens,
 			cutoffCount: messages.length,
@@ -527,11 +532,14 @@ export class SessionStatsTracker {
 	ingestProviderUsageHeaders(response: ProviderResponseMetadata, model?: Model): void {
 		const provider = model?.provider;
 		if (!provider) return;
-		this.#host.modelRegistry.authStorage.usage.ingestHeaders(provider, response.headers, {
+		const { usage } = this.#host.modelRegistry.authStorage;
+		const options = {
 			sessionId: this.#host.agent.sessionId,
 			baseUrl: this.#host.modelRegistry.getProviderBaseUrl?.(provider),
 			responseStatus: response.status,
-		});
+		};
+		if (usage instanceof RemoteUsage) usage.recordHeaders(provider, response.headers, options);
+		else usage.ingestHeaders(provider, response.headers, options);
 	}
 }
 

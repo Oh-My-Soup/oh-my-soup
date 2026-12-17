@@ -1,5 +1,4 @@
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-soup/pi-utils";
 import { LRUCache } from "@oh-my-soup/pi-utils/lru";
@@ -14,6 +13,7 @@ import {
 	validateRelativePath,
 } from "./filesystem-resource";
 import { parseInternalUrl } from "./parse";
+import { seanceSourceLocalRoot } from "./registry-helpers";
 import type {
 	InternalResource,
 	InternalUrl,
@@ -24,26 +24,9 @@ import type {
 	UrlCompletion,
 } from "./types";
 import { formatByteSize } from "../utils/video";
+import { type LocalProtocolOptions, resolveLocalRoot } from "./local-root";
 
-export interface LocalProtocolOptions {
-	getArtifactsDir?: () => string | null;
-	getSessionId?: () => string | null;
-}
-
-const WINDOWS_LOCAL_ROOT_MAX_CHARS = 180;
-
-function safeSessionId(options: LocalProtocolOptions): string {
-	const raw = options.getSessionId?.() ?? "session";
-	const safe = raw.replace(/[^a-zA-Z0-9_.-]/g, "_");
-	return safe && safe !== "." && safe !== ".." ? safe : "session";
-}
-
-function shortLocalRoot(options: LocalProtocolOptions): string {
-	// Derive the short root from the stable session id, never the artifact path,
-	// so `SessionManager.moveTo()` and the resume-after-move flow keep finding
-	// the same `local://` directory the session wrote pre-move.
-	return path.join(os.tmpdir(), "oms-local", safeSessionId(options));
-}
+export * from "./local-root";
 
 const LOCAL_TEXT_SNIFF_BYTES = 8 * 1024;
 const LOCAL_TEXT_RESOURCE_MAX_BYTES = 1024 * 1024;
@@ -236,20 +219,6 @@ function extractRelativePath(url: InternalUrl): string {
 	return decoded;
 }
 
-/** Resolve the session-scoped local:// root, shortening long Windows artifact paths before writes hit MAX_PATH. */
-export function resolveLocalRoot(options: LocalProtocolOptions, platform: NodeJS.Platform = process.platform): string {
-	const artifactsDir = options.getArtifactsDir?.();
-	if (artifactsDir) {
-		const candidate = path.resolve(artifactsDir, "local");
-		if (platform === "win32" && candidate.length >= WINDOWS_LOCAL_ROOT_MAX_CHARS) {
-			return shortLocalRoot(options);
-		}
-		return candidate;
-	}
-
-	return path.join(os.tmpdir(), "oms-local", safeSessionId(options));
-}
-
 export interface LocalFileEntry {
 	/** Root-relative, `/`-separated name, e.g. `plans/x-plan.md`. */
 	name: string;
@@ -379,7 +348,11 @@ type ResolvedLocalTarget =
  * local root. Does NOT read or decode file contents — callers decide how to
  * consume the resolved path.
  */
-async function resolveLocalTarget(url: InternalUrl, opts: LocalProtocolOptions): Promise<ResolvedLocalTarget> {
+async function resolveLocalTarget(
+	url: InternalUrl,
+	opts: LocalProtocolOptions,
+	sourceRoot: string | undefined,
+): Promise<ResolvedLocalTarget> {
 	const localRoot = path.resolve(resolveLocalRoot(opts));
 	await fs.mkdir(localRoot, { recursive: true });
 
@@ -401,7 +374,9 @@ async function resolveLocalTarget(url: InternalUrl, opts: LocalProtocolOptions):
 		return { kind: "listing", root: resolvedRoot };
 	}
 
-	const realTargetPath = await containedRealPath(targetPath, resolvedRoot, "local", url.href);
+	const realTargetPath =
+		(await containedRealPath(targetPath, resolvedRoot, "local", url.href)) ??
+		(sourceRoot ? await sourceRealPath(url, relativePath, sourceRoot) : undefined);
 	if (realTargetPath === undefined) {
 		throw new Error(`Local file not found: ${url.href}`);
 	}
@@ -417,39 +392,64 @@ async function resolveLocalTarget(url: InternalUrl, opts: LocalProtocolOptions):
 }
 
 /**
+ * Realpath of `relativePath` under a seance's consulted `local://` root (see {@link seanceSourceLocalRoot}),
+ * or undefined when that root or the target is missing. Read-only: nothing is ever created in the source.
+ */
+async function sourceRealPath(url: InternalUrl, relativePath: string, sourceRoot: string): Promise<string | undefined> {
+	let realRoot: string;
+	try {
+		realRoot = await fs.realpath(sourceRoot);
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	const targetPath = path.resolve(realRoot, relativePath);
+	if (targetPath === realRoot) return undefined;
+	return containedRealPath(targetPath, realRoot, "local", url.href);
+}
+
+/**
  * Locate a local:// URL without creating anything. With `create`, returns the
  * lexical path under the session root (writes land where `resolveLocalUrlToPath`
  * points) once creating it provably stays inside the root — the deepest existing
  * ancestor must realpath inside it and no entry may be a dangling symlink (the
  * root included; a merely missing root is created on write). Otherwise returns
- * the realpath of an existing target, else null.
+ * the realpath of an existing target, else the realpath of the same path under
+ * a seance's consulted `sourceRoot` (reads only), else null.
  */
 async function locateLocalTarget(
 	url: InternalUrl,
 	opts: LocalProtocolOptions,
 	create: boolean,
+	sourceRoot: string | undefined,
 ): Promise<string | null> {
 	const localRoot = path.resolve(resolveLocalRoot(opts));
 	const relativePath = extractRelativePath(url);
 	const targetPath = relativePath ? path.resolve(localRoot, relativePath) : localRoot;
 	ensureWithinRoot(targetPath, localRoot, "local", url.href);
 
-	let realRoot: string;
+	let realRoot: string | undefined;
 	try {
 		realRoot = await fs.realpath(localRoot);
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
-		if (!create) return null;
-		// Missing root: nothing to escape through unless the root itself is a dangling symlink.
-		await ensureCreatableWithinRoot(targetPath, localRoot, "local", url.href);
-		return targetPath;
+		if (create) {
+			// Missing root: nothing to escape through unless the root itself is a dangling symlink.
+			await ensureCreatableWithinRoot(targetPath, localRoot, "local", url.href);
+			return targetPath;
+		}
 	}
-	const underRealRoot = relativePath ? path.resolve(realRoot, relativePath) : realRoot;
-	if (create) {
-		await ensureCreatableWithinRoot(underRealRoot, realRoot, "local", url.href);
-		return targetPath;
+	if (realRoot !== undefined) {
+		const underRealRoot = relativePath ? path.resolve(realRoot, relativePath) : realRoot;
+		if (create) {
+			await ensureCreatableWithinRoot(underRealRoot, realRoot, "local", url.href);
+			return targetPath;
+		}
+		const own = await containedRealPath(underRealRoot, realRoot, "local", url.href);
+		if (own !== undefined) return own;
 	}
-	return (await containedRealPath(underRealRoot, realRoot, "local", url.href)) ?? null;
+	if (!sourceRoot || !relativePath) return null;
+	return (await sourceRealPath(url, relativePath, sourceRoot)) ?? null;
 }
 
 /**
@@ -458,6 +458,10 @@ async function locateLocalTarget(
  * URL forms:
  * - local:// - Lists files at the session local root
  * - local://<path> - Reads a file under the session local root
+ * - local://<N>.log - Reads a session spill with full-width lines
+ *
+ * A seance falls back to the consulted source's `local://` root for paths its own root lacks (reads only;
+ * writes always land in the seance's own root), so `local://<N>.log` in the inherited transcript resolves.
  */
 export class LocalProtocolHandler implements ProtocolHandler {
 	readonly scheme = "local";
@@ -466,6 +470,7 @@ export class LocalProtocolHandler implements ProtocolHandler {
 		backing: "file",
 		selectors: "lines",
 		immutable: false,
+		unspilledPages: true,
 		pathAuthority: true,
 		linkable: true,
 		imageQuestion: true,
@@ -532,7 +537,7 @@ export class LocalProtocolHandler implements ProtocolHandler {
 			throw new Error("No session - local:// unavailable");
 		}
 
-		const resolved = await resolveLocalTarget(url, opts);
+		const resolved = await resolveLocalTarget(url, opts, seanceSourceLocalRoot(context));
 		if (resolved.kind === "listing") {
 			return buildListing(url, resolved.root);
 		}
@@ -548,7 +553,8 @@ export class LocalProtocolHandler implements ProtocolHandler {
 		if (!opts) {
 			throw new Error("No session - local:// unavailable");
 		}
-		return locateLocalTarget(url, opts, options?.create === true);
+		const create = options?.create === true;
+		return locateLocalTarget(url, opts, create, create ? undefined : seanceSourceLocalRoot(context));
 	}
 
 	locateSync(url: InternalUrl, context?: ResolveContext): string | undefined {
@@ -568,13 +574,25 @@ export class LocalProtocolHandler implements ProtocolHandler {
 	async complete(_query?: string, context?: ResolveContext): Promise<UrlCompletion[]> {
 		const opts = LocalProtocolHandler.resolveOptions(context);
 		if (!opts) return [];
-		const localRoot = path.resolve(resolveLocalRoot(opts));
-		try {
-			const files = await listCompletionFiles(localRoot);
-			return files.map(value => ({ value }));
-		} catch (err) {
-			if (isEnoent(err)) return [];
-			throw err;
+		const roots = [path.resolve(resolveLocalRoot(opts))];
+		const sourceRoot = seanceSourceLocalRoot(context);
+		if (sourceRoot) roots.push(sourceRoot);
+		const seen = new Set<string>();
+		const completions: UrlCompletion[] = [];
+		for (const root of roots) {
+			let files: string[];
+			try {
+				files = await listCompletionFiles(root);
+			} catch (err) {
+				if (isEnoent(err)) continue;
+				throw err;
+			}
+			for (const value of files) {
+				if (seen.has(value)) continue;
+				seen.add(value);
+				completions.push({ value });
+			}
 		}
+		return completions;
 	}
 }

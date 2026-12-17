@@ -150,12 +150,13 @@ export function completedOutput(output: string, exitCode: number): string | unde
 		)
 	)
 		return;
-	const notice = /\nCommand exited with code (\d+)$/.exec(body);
+	// Bash closes a failed run with `[exit code N]` (formatExitCodeNotice).
+	const notice = /\n\[exit code (\d+)\]$/.exec(body);
 	if (notice) {
 		if (Number(notice[1]) !== exitCode) return;
 		body = body.slice(0, notice.index).trimEnd();
 	}
-	return body.replace(/\nWall time: [\d.]+ seconds$/, "").trimEnd();
+	return body;
 }
 
 /** An exit status alone is never evidence that a test ran. */

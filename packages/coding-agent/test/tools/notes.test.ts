@@ -3,7 +3,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
 import { cfgNotesEnabled } from "@oh-my-soup/pi-coding-agent/session/settings";
-import { getThemeByName } from "@oh-my-soup/pi-tui/theme";
 import {
 	getImportantNotesFromEntries,
 	getImportantNotesState,
@@ -15,11 +14,11 @@ import { SessionManager } from "@oh-my-soup/pi-coding-agent/session/session-mana
 import { FileSessionStorage } from "@oh-my-soup/pi-coding-agent/session/session-storage";
 import { createTools, type ToolSession } from "@oh-my-soup/pi-coding-agent/tools";
 import { resolveApproval } from "@oh-my-soup/pi-coding-agent/tools/approval";
-import { NotesTool, notesToolRenderer } from "@oh-my-soup/pi-coding-agent/tools/notes";
+import { NotesTool } from "@oh-my-soup/pi-coding-agent/tools/notes";
 import { NativeBeadsRepository } from "@oh-my-soup/pi-coding-agent/tools/beads";
-import { PREVIEW_LIMITS } from "@oh-my-soup/pi-tui/render";
 import { WriteTool } from "@oh-my-soup/pi-coding-agent/tools/write";
 import { sanitizeText, TempDir } from "@oh-my-soup/pi-utils";
+import { toolText } from "../helpers/tool-text";
 
 function toolSession(manager: SessionManager, overrides: Partial<ToolSession> = {}): ToolSession {
 	return {
@@ -653,7 +652,8 @@ describe("session important notes", () => {
 
 	it("omits the notes tool when notes.enabled is false", async () => {
 		const manager = SessionManager.inMemory();
-		const settings = Settings.isolated();
+		// Auto-QA off: without a discovery mount, report_issue would otherwise be presented top-level.
+		const settings = Settings.isolated({ "dev.autoqa": false });
 		cfgNotesEnabled.set(settings, false);
 		expect(await createTools(toolSession(manager, { settings }), ["notes"])).toEqual([]);
 		const all = await createTools(toolSession(manager, { settings }));
@@ -695,31 +695,31 @@ describe("session important notes", () => {
 		expect(journalNotes(manager.getBranch())).toEqual([{ key: "file", text: "src/server.ts" }]);
 	});
 
-	it("bounds and sanitizes pending, success, and error terminal previews", async () => {
-		const theme = await getThemeByName("dark");
-		if (!theme) throw new Error("Dark theme unavailable");
-		const options = { expanded: false, isPartial: false };
+	it("bounds and sanitizes pending, success, and error transcript cards", () => {
+		const width = 70;
 		const unsafe = "\u001b[31munsafe\u0007\t";
 		const notes = Array.from({ length: 32 }, (_, index) => ({ key: `n${index}`, text: unsafe + "x".repeat(300) }));
-		const success = notesToolRenderer
-			.renderResult(
-				{ content: [], details: { op: "list", notes, storage: "memory", scope: "session" } },
-				options,
-				theme,
-			)
-			.render(70);
-		expect(success.length).toBeLessThanOrEqual(PREVIEW_LIMITS.COLLAPSED_ITEMS + 2);
-		const pending = notesToolRenderer
-			.renderCall({ op: "set", key: unsafe + "x".repeat(300) }, options, theme)
-			.render(70);
-		const failed = notesToolRenderer
-			.renderResult({ content: [{ type: "text", text: unsafe.repeat(200) }], isError: true }, options, theme)
-			.render(70);
+		const success = toolText({
+			name: "notes",
+			args: { op: "list" },
+			result: { content: [], details: { op: "list", notes, storage: "memory", scope: "session" } },
+			width,
+		}).split("\n");
+		expect(success.length).toBeLessThan(notes.length);
+		const pending = toolText({ name: "notes", args: { op: "set", key: unsafe + "x".repeat(300) }, width }).split(
+			"\n",
+		);
+		const failed = toolText({
+			name: "notes",
+			args: { op: "list" },
+			result: { content: [{ type: "text", text: unsafe.repeat(200) }], isError: true },
+			width,
+		}).split("\n");
 		for (const line of [...success, ...pending, ...failed]) {
-			expect(Bun.stringWidth(line)).toBeLessThanOrEqual(70);
+			expect(Bun.stringWidth(line)).toBeLessThanOrEqual(width);
 			expect(line).not.toContain("\t");
 			expect(line).not.toContain("\u0007");
 		}
-		expect(sanitizeText(success.join("\n"))).not.toContain("n31:");
+		expect(sanitizeText(success.join("\n"))).not.toContain("n31");
 	});
 });

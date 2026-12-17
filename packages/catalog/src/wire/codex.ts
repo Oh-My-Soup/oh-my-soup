@@ -22,8 +22,10 @@ export function isOfficialCodexApiUrl(baseUrl: string | undefined): boolean {
 }
 
 /**
- * Pinned OpenAI Codex client version (corresponds to @openai/codex package version).
- * Updated from npm by `bun run check-spoofed-versions --update`.
+ * Pinned OpenAI Codex client version (corresponds to @openai/codex package version):
+ * the floor and offline fallback for `getCodexClientVersion()` in `./codex-version`,
+ * which tracks the latest npm release at runtime. Read the version through that
+ * function, not this constant. Updated from npm by `bun run check-spoofed-versions --update`.
  *
  * The backend version-gates model availability against this value on both
  * `/models?client_version=` and `/responses`, independently of a model's
@@ -41,9 +43,8 @@ export const OPENAI_HEADERS = {
 	ACCOUNT_ID: "chatgpt-account-id",
 	ORIGINATOR: "originator",
 	VERSION: "version",
-	SESSION_ID: "session_id",
-	CONVERSATION_ID: "conversation_id",
-	SCOPED_SESSION_ID: "session-id",
+	/** Session correlation header (codex-rs `SESSION_ID_HEADER`); value is the session-id string. */
+	SESSION_ID: "session-id",
 	THREAD_ID: "thread-id",
 	INSTALLATION_ID: "x-codex-installation-id",
 	WINDOW_ID: "x-codex-window-id",
