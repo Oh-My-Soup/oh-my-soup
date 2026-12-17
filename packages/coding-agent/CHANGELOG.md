@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed npm installs exiting at startup on Bun 1.5 when an extension imports `@oh-my-soup/pi-natives`.
+
 ## [19.2.0] - 2026-12-16
 
 ### Breaking Changes

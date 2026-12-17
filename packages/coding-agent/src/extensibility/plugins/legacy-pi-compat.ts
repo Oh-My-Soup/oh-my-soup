@@ -19,6 +19,8 @@ import {
 import { registerPluginCacheInvalidator } from "../../discovery/helpers";
 
 const USE_BUNDLED_PI_MODULES = isCompiledBinary() || Boolean(process.env.PI_BUNDLED);
+/** The single file holding every host module in a compiled binary or npm bundle. */
+const BUNDLED_HOST_MODULE_PATH = USE_BUNDLED_PI_MODULES ? import.meta.path : undefined;
 
 // === Bundled host modules (issue #3423) ===
 //
@@ -2781,6 +2783,13 @@ function resolveLegacyPiSpecifier(args: { path: string; importer: string }): Leg
 	// natively from the directory that call chose (the host location first, so
 	// canonical imports keep landing on the host copy, not a plugin-local one).
 	if (isResolvingLegacyPiSpecifier) {
+		return undefined;
+	}
+	// The host bundle's own imports are the registry loaders of its external
+	// packages (`import("@oh-my-soup/pi-natives")`). Bun 1.5 consults runtime
+	// plugins for them; answering with the virtual module whose `onLoad` awaits
+	// that very import never settles, so the host resolves them natively.
+	if (args.importer === BUNDLED_HOST_MODULE_PATH) {
 		return undefined;
 	}
 	const remappedSpecifier = remapLegacyPiSpecifier(args.path);
