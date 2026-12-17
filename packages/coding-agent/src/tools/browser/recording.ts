@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
-import { ToolError } from "@oh-my-soup/pi-tui/tools/tool-errors";
+import { ToolError } from "../tool-errors";
 import { untilAborted } from "@oh-my-soup/pi-utils/abortable";
 import type { HTMLElement } from "@oh-my-soup/pi-utils/dom";
 import { TempDir } from "@oh-my-soup/pi-utils/temp";
@@ -495,7 +495,7 @@ export class RecordingController {
 		this.#starting = true;
 		let spool: TempDir | undefined;
 		try {
-			spool = await TempDir.create("@oms-browser-recording-");
+			spool = await TempDir.create("oms-browser-recording-");
 			if (validated.cursor) await source.installCursor(signal);
 			const viewport = await source.viewport(signal);
 			const active: ActiveRecording = {

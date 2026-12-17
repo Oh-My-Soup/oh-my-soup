@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { $which, ptree, removeWithRetries } from "@oh-my-soup/pi-utils";
 import { isPosixShell, resolveWindowsShell } from "@oh-my-soup/pi-utils/procmgr";
-import { OutputSink, type OutputSummary } from "@oh-my-soup/pi-tui/tools/streaming-output";
+import { OutputSink, type OutputSummary } from "@oh-my-soup/pi-coding-agent/tools/streaming-output";
 import {
 	closeConnection,
 	registerSSHConnectionCloseListener,
@@ -154,7 +154,10 @@ describe.skipIf(!executable)("retained SSH shell protocol", () => {
 
 	it("streams through existing truncation/artifact caps without storing framing bytes", async () => {
 		const artifactPath = path.join(workDir, "output.txt");
-		const sink = new OutputSink({ artifactPath, artifactId: "ssh-protocol-test", spillThreshold: 32 });
+		const sink = new OutputSink({
+			allocateArtifact: async () => ({ id: "ssh-protocol-test", path: artifactPath }),
+			spillThreshold: 32,
+		});
 		const result = await run("i=0; while [ \"$i\" -lt 512 ]; do printf '0123456789'; i=$((i + 1)); done", { sink });
 		expect(result.outcome.exitCode).toBe(0);
 		expect(result.summary.truncated).toBe(true);

@@ -1,5 +1,5 @@
-import { MAIN_AGENT_ID } from "@oh-my-soup/pi-tui/overlays/agent-hub-types";
 import { normalizePathForComparison } from "@oh-my-soup/pi-utils";
+import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import type { ToolSession } from "../tools";
 import type { RewardSession } from "./reward-session";
 import type { MnemopiSessionState } from "./state";

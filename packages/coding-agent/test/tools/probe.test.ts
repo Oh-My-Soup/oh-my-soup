@@ -6,11 +6,11 @@ import type { ToolSession } from "@oh-my-soup/pi-coding-agent/tools";
 import { ProbeTool } from "@oh-my-soup/pi-coding-agent/tools/insight/probe";
 import { dispatchXdevTool } from "@oh-my-soup/pi-coding-agent/tools/xdev";
 import { countTokens } from "@oh-my-soup/pi-natives";
-import { computeFileHash } from "@oh-my-soup/pi-tui/tools/hashline-format";
-import { TempDir } from "@oh-my-soup/pi-utils";
+import { parseSpillUrl, TempDir } from "@oh-my-soup/pi-utils";
+import { computeFileHash } from "@oh-my-soup/pi-coding-agent/tools/hashline-format";
 
 function setup(dir: TempDir, enabled = ["context", "slice", "impact", "contract", "verify"]) {
-	const artifacts = new ArtifactManager(dir.join("artifacts"));
+	const artifacts = new ArtifactManager(dir.join("artifacts"), null);
 	const session: ToolSession = {
 		cwd: dir.absolute(),
 		hasUI: false,
@@ -18,7 +18,7 @@ function setup(dir: TempDir, enabled = ["context", "slice", "impact", "contract"
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
 		getEnabledToolNames: () => enabled,
-		allocateOutputArtifact: name => artifacts.allocatePath(name),
+		allocateOutputArtifact: () => artifacts.allocatePath(),
 	};
 	const tool = new ProbeTool(session);
 	return { tool, session, artifacts };
@@ -61,8 +61,8 @@ describe("probe", () => {
 		const report = text(result);
 		expect(report).toContain(`${countTokens(initial)}t`);
 		expect(report).not.toContain("fixture-only");
-		const id = report.match(/artifact:\/\/(\d+)/)![1];
-		const raw = await Bun.file((await artifacts.getPath(id))!).text();
+		const id = parseSpillUrl(report.match(/local:\/\/\d+\.log/)![0])!;
+		const raw = await Bun.file((await artifacts.getPath(String(id)))!).text();
 		expect(raw).toContain(initial);
 		expect(raw).toContain("Changed since #");
 		expect(await Bun.file(dir.join(args.path)).exists()).toBe(false);

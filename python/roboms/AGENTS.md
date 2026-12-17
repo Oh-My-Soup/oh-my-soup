@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-`robooms` is a self-hosted GitHub triage-and-fix bot that drives [`oms --mode rpc`](https://github.com/pickpocket/oh-my-soup) as a subprocess. On every issue opened in an allowlisted repository it classifies the issue, applies labels, then branches into one of: reproduce → fix → PR (`bug` / `documentation`), single-comment answer (`question`), single thoughtful comment (`enhancement` / `proposal`), or brief comment (`invalid` / `duplicate`). Follow-up comments and PR review comments resume the same oms session so the agent keeps its prior reasoning. If the orchestrator restarts mid-task, the dispatcher resumes the same session via `oms --continue` from the per-issue `session_dir`, so an interrupted task re-enters its prior reasoning instead of restarting from scratch. The orchestrator runs as a single FastAPI process inside Docker with SQLite-backed durable event state.
+`robooms` is a self-hosted GitHub triage-and-fix bot that drives [`oms --mode rpc`](https://github.com/pickpocket/oh-my-soup) as a subprocess. On every issue opened in an allowlisted repository it classifies the issue, applies labels, then branches into one of: reproduce → fix → PR (`bug` / `documentation`), single-comment answer (`question`), single thoughtful comment (`enhancement` / `proposal`), brief comment (`invalid`), or comment-and-close (`duplicate`). Follow-up comments and PR review comments resume the same oms session so the agent keeps its prior reasoning. If the orchestrator restarts mid-task, the dispatcher resumes the same session via `oms --continue` from the per-issue `session_dir`, so an interrupted task re-enters its prior reasoning instead of restarting from scratch. The orchestrator runs as a single FastAPI process inside Docker with SQLite-backed durable event state.
 
 ## Architecture & Data Flow
 
@@ -23,7 +23,7 @@ Webhook → durable queue → async dispatcher → per-issue git worktree → om
 - `src/prompts/` — Mustache-style `{{var}}` templates loaded by `persona.py` via `@cache` and `importlib.resources`. Shipped as package data (`pyproject.toml` `package-data`).
 - `tests/` — pytest suite. `test_worker_smoke.py` is gated on `ROBOMS_INTEGRATION=1`.
 - `data/` — runtime state (sqlite + WAL, `workspaces/`, `logs/`). Never committed.
-- `/Dockerfile` (pi root) — produces `oh-my-soup/pi:dev` (pi runtime image: python + bun + rustup + pi-natives + oms_rpc + `/usr/local/bin/oms` shim + the full pi source under `/pi`). Stages: `natives-builder` → `wheel-builder` → `pi-base` → `pi-runtime` (default). Built via `bun run pi:image`. Roboms's image extends `pi-base` via `FROM ${PI_BASE}` in `/Dockerfile.roboms`.
+- `/Dockerfile` (pi root) — produces `oh-my-soup/pi:dev` (pi runtime image: python + bun + rustup + oms-natives + oms_rpc + `/usr/local/bin/oms` shim + the full pi source under `/pi`). Stages: `natives-builder` → `wheel-builder` → `pi-base` → `pi-runtime` (default). Built via `bun run pi:image`. Roboms's image extends `pi-base` via `FROM ${PI_BASE}` in `/Dockerfile.roboms`.
 
 ## Development Commands
 
@@ -97,7 +97,7 @@ Lint + format: TypeScript via Biome (config in `biome.json`), Python via Ruff (c
 - `src/cli.py` — Click CLI (`serve`, `triage`, `replay`, `status`, `cleanup`).
 - `src/dashboard.py` — single-page HTML dashboard served from `/`.
 - `pyproject.toml` — packaging + pytest config (`asyncio_mode = "auto"`, `testpaths = ["tests"]`).
-- `/Dockerfile.roboms` (pi root) — roboms's image. `FROM ${PI_BASE}` (default `oh-my-soup/pi:dev`), adds the SolidJS dashboard bundle, the roboms Python package, and the `roboms-entrypoint` shim. Tini entrypoint, exposes `8080`, `VOLUME /data`. The toolchain (python + bun + rustup + pi-natives + oms_rpc + `oms` shim) comes from `pi-base` — no duplication in this file.
+- `/Dockerfile.roboms` (pi root) — roboms's image. `FROM ${PI_BASE}` (default `oh-my-soup/pi:dev`), adds the SolidJS dashboard bundle, the roboms Python package, and the `roboms-entrypoint` shim. Tini entrypoint, exposes `8080`, `VOLUME /data`. The toolchain (python + bun + rustup + oms-natives + oms_rpc + `oms` shim) comes from `pi-base` — no duplication in this file.
 - `docker-compose.yml` — `build.args.PI_BASE`, mounts `$PI_ROOT:/work/pi:ro`, `./data:/data`, `~/.oms/agent/models.container.yml:ro` (mapped to `models.yml` inside the container — kept separate from the host's `~/.oms/agent/models.yml` so the host oms doesn't pick up gateway routing intended only for the container), `extra_hosts: llm-gateway.internal:host-gateway`.
 - `entrypoint.sh` — validates `PI_ROOT`, creates `/data/{workspaces,logs}` + build caches.
 - `.env.example` — authoritative list of required runtime env vars.

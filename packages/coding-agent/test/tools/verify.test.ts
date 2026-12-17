@@ -14,12 +14,10 @@ function sessionFor(cwd: string, bashPolicy?: "allow" | "deny"): ToolSession {
 	return {
 		cwd,
 		hasUI: false,
+		timedPromotion: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
-		settings: Settings.isolated({
-			"bash.autoBackground.enabled": false,
-			...(bashPolicy && { "tools.approval": { bash: bashPolicy } }),
-		}),
+		settings: Settings.isolated(bashPolicy ? { "tools.approval": { bash: bashPolicy } } : {}),
 	};
 }
 
@@ -37,7 +35,7 @@ async function participant(
 	session.getAgentId = () => agent;
 	session.getArtifactsDir = () => artifacts.dir;
 	session.getArtifactManager = () => artifacts;
-	session.allocateOutputArtifact = name => artifacts.allocatePath(name);
+	session.allocateOutputArtifact = () => artifacts.allocatePath();
 	const bash = (await BUILTIN_TOOLS.bash(session)) ?? undefined;
 	session.getToolForEvalBridge = name => (name === "bash" ? bash : undefined);
 	return { tool: new VerifyTool(session), session };
@@ -265,7 +263,7 @@ false
 	it("keeps raw failure sites visible beside a replayable digest and refuses a clipped baseline", async () => {
 		await using dir = await TempDir.create("verify-digest-");
 		await using storage = await TempDir.create("verify-artifacts-");
-		const { tool, session } = await participant(dir, new ArtifactManager(storage.absolute()), "Checker");
+		const { tool, session } = await participant(dir, new ArtifactManager(storage.absolute(), null), "Checker");
 		const repeated = "code.ts(1,1): error TS1001: repeated failure\n".repeat(100);
 		const distinct = "code.ts(17,1): error TS1002: distinct failure\n";
 		const params = { commands: ["cat errors.log; false"], baseline: true };
@@ -273,7 +271,7 @@ false
 		const report = text(await tool.execute("inline", params));
 		expect(report).toContain("#1 code.ts:17:1 TS1002 distinct failure");
 		expect(report).toContain("Baseline recorded.");
-		const source = report.match(/#1 digest \(raw: (artifact:\/\/\d+)\)/)![1];
+		const source = report.match(/#1 digest \(raw: (local:\/\/\d+\.log)\)/)![1];
 		expect(await readDigestArtifact(session, source)).toContain(repeated + distinct);
 
 		const large = repeated.repeat(20) + distinct;
@@ -281,7 +279,7 @@ false
 		const clipped = text(await tool.execute("spill", params));
 		expect(clipped).toContain("output shortened");
 		expect(clipped).not.toContain("Baseline recorded.");
-		const spill = clipped.match(/#1 digest \(raw: (artifact:\/\/\d+)\)/)![1];
+		const spill = clipped.match(/#1 digest \(raw: (local:\/\/\d+\.log)\)/)![1];
 		expect(await readDigestArtifact(session, spill)).toContain(large);
 	});
 
@@ -289,7 +287,7 @@ false
 		await using dir = await TempDir.create("verify-reuse-");
 		await project(dir);
 		await using storage = await TempDir.create("verify-artifacts-");
-		const artifacts = new ArtifactManager(storage.absolute());
+		const artifacts = new ArtifactManager(storage.absolute(), null);
 		const first = await participant(dir, artifacts, "First");
 		const params = { paths: ["source.ts"] };
 		const initial = await first.tool.execute("initial", { ...params, baseline: true });
@@ -328,7 +326,7 @@ false
 			'console.log("source.ts(1,1): error TS1001: private-message"); process.exit(1);',
 		);
 		await using storage = await TempDir.create("verify-artifacts-");
-		const { tool, session } = await participant(dir, new ArtifactManager(storage.absolute()), "Author");
+		const { tool, session } = await participant(dir, new ArtifactManager(storage.absolute(), null), "Author");
 		const params = { paths: ["source.ts"] };
 		const first = await tool.execute("author", { ...params, baseline: true });
 		const report = text(first);
@@ -362,7 +360,7 @@ false
 	it("never caches explicit commands or reports a gap as a passing check", async () => {
 		await using dir = await TempDir.create("verify-unbound-");
 		await using storage = await TempDir.create("verify-artifacts-");
-		const { tool, session } = await participant(dir, new ArtifactManager(storage.absolute()), "Caller");
+		const { tool, session } = await participant(dir, new ArtifactManager(storage.absolute(), null), "Caller");
 		await Bun.write(
 			dir.join("only.test.ts"),
 			'import { expect, test } from "bun:test"; test("ok", () => expect(1 + 1).toBe(2));',

@@ -1,11 +1,12 @@
 import * as natives from "@oh-my-soup/pi-natives";
-import type { MinimizedMeta } from "@oh-my-soup/pi-tui/tools/output-meta";
+import { spillUrl } from "@oh-my-soup/pi-utils";
 import { LRUCache } from "@oh-my-soup/pi-utils/lru";
 import type { BashResult } from "../../exec/bash-executor";
 import { cfgShellMinimizer } from "../../exec/settings";
 import { nativeShapingOff } from "../../spotlight";
 import type { ToolSession } from "..";
 import { resolveArtifactSpillThreshold } from "../output-meta";
+import type { MinimizedMeta } from "../output-meta-format";
 import { getToolConversationState, type ToolConversationState } from "../tool-state";
 import { readDigestArtifact } from "./digest-artifacts";
 
@@ -31,7 +32,7 @@ const history = new WeakMap<ToolConversationState, LRUCache<string, Previous>>()
 
 export async function saveBashOriginalArtifact(session: ToolSession, original: string): Promise<string | undefined> {
 	try {
-		const alloc = await session.allocateOutputArtifact?.("bash-original");
+		const alloc = await session.allocateOutputArtifact?.();
 		if (!alloc?.path || !alloc.id) return;
 		if ((await Bun.write(alloc.path, original)) === Buffer.byteLength(original)) return alloc.id;
 	} catch {
@@ -62,7 +63,7 @@ async function visibleBaseline(
 		);
 	if (!visible) return;
 	try {
-		const text = await readDigestArtifact(session, `artifact://${previous.artifactId}`, signal);
+		const text = await readDigestArtifact(session, spillUrl(previous.artifactId), signal);
 		if (Bun.SHA256.hash(text, "hex") === previous.rawHash) return text;
 	} catch {
 		// Expired or incomplete baseline: show the current diagnostics on their own.
@@ -107,7 +108,7 @@ export async function digestBashOutput(
 			return;
 	}
 	try {
-		const raw = artifactId ? await readDigestArtifact(session, `artifact://${artifactId}`, signal) : result.output;
+		const raw = artifactId ? await readDigestArtifact(session, spillUrl(artifactId), signal) : result.output;
 		if (Buffer.byteLength(raw) !== inputBytes || !current()) return;
 		const state = getToolConversationState(session);
 		const key = Bun.SHA256.hash(JSON.stringify([sessionId, cwd, command, environment, overrides]), "hex");
@@ -117,7 +118,7 @@ export async function digestBashOutput(
 		const report = await natives.digestOutput({ text: raw, command, compare, signal });
 		if (!report.eligible || !report.text || !current()) return;
 		const body = report.text.trimEnd();
-		const summary = compare && previous ? `[baseline: artifact://${previous.artifactId}]\n${body}` : body;
+		const summary = compare && previous ? `[baseline: ${spillUrl(previous.artifactId)}]\n${body}` : body;
 		const outputBytes = Buffer.byteLength(summary);
 		// Compare against the actual inline body, not an arbitrarily large spill. Leave room
 		// for the longest artifact footer, so the final cap cannot cut a replay reference.
@@ -127,10 +128,10 @@ export async function digestBashOutput(
 		if (!artifactId) {
 			artifactId = await saveBashOriginalArtifact(session, raw);
 			if (!artifactId || !current()) return;
-			if ((await readDigestArtifact(session, `artifact://${artifactId}`, signal)) !== raw) return;
+			if ((await readDigestArtifact(session, spillUrl(artifactId), signal)) !== raw) return;
 		}
 		if (!current() || session.state !== state) return;
-		const text = `${summary}\n[raw output: artifact://${artifactId}]`;
+		const text = `${summary}\n[raw output: ${spillUrl(artifactId)}]`;
 		if (session.getContextMessages) {
 			let cache = history.get(state);
 			if (!cache) {

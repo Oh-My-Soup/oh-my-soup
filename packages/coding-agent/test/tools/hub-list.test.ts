@@ -15,8 +15,7 @@ import { CURRENT_SESSION_VERSION } from "@oh-my-soup/pi-coding-agent/session/ses
 import { collectIrcPeerRoster } from "@oh-my-soup/pi-coding-agent/task/executor";
 import type { ToolSession } from "@oh-my-soup/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-soup/pi-coding-agent/tools/write";
-import type { IrcMessage } from "@oh-my-soup/pi-tui/tools/irc";
-import { DEFAULT_PEER_ROSTER_LIMIT } from "@oh-my-soup/pi-tui/tools/irc";
+import { DEFAULT_PEER_ROSTER_LIMIT, type IrcMessage } from "@oh-my-soup/pi-coding-agent/irc/irc-types";
 import { prompt, TempDir } from "@oh-my-soup/pi-utils";
 
 function sessionHeader(id: string): string {

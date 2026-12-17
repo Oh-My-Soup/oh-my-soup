@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { runSetupCommand } from "@oh-my-soup/pi-coding-agent/cli/setup-cli";
-import { initTheme } from "@oh-my-soup/pi-tui/theme";
+import { initTheme } from "@oh-my-soup/pi-coding-agent/ui/theme/service";
 import * as toolsManager from "@oh-my-soup/pi-coding-agent/utils/tools-manager";
 import * as piUtils from "@oh-my-soup/pi-utils";
 
@@ -18,7 +18,7 @@ beforeEach(async () => {
 	process.exitCode = 0;
 	output = [];
 	errors = [];
-	await initTheme(false, "unicode", false, "titanium", "light");
+	initTheme({ symbolPreset: "unicode", colorBlindMode: false, dark: "titanium", light: "light" });
 	vi.spyOn(piUtils, "getToolsDir").mockReturnValue(toolsDir);
 	vi.spyOn(os, "platform").mockReturnValue("win32");
 	vi.spyOn(os, "arch").mockReturnValue("x64");

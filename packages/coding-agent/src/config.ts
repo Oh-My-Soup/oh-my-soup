@@ -2,27 +2,22 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir, getProjectDir, LEGACY_CONFIG_DIR_NAME } from "@oh-my-soup/pi-utils";
-import { isUserSourceEnabled } from "./capability";
-import { resolveClaudePaths } from "./config/claude-paths";
 import { expandTilde } from "./tools/path-utils";
 
 export * from "./config/config-file";
 
 /**
- * Config sources, highest priority first. `userBase` overrides the default
- * `~/<dir>` user-level location: oms's own user dir follows `getAgentDir()`
- * (profile, `PI_CONFIG_DIR`, and `PI_CODING_AGENT_DIR` aware), Claude's follows
- * its active config directory.
+ * oms config roots, highest priority first. The canonical `.oms` root comes
+ * first; the pre-rebrand `.omp` root still loads below it so migrated
+ * configuration wins when both locations exist. The user-level `.oms` root
+ * follows `getAgentDir()` (profile, `PI_CONFIG_DIR`, and `PI_CODING_AGENT_DIR` aware).
  */
-const priorityList: Array<{ dir: string; userBase?: () => string }> = [
-	{ dir: CONFIG_DIR_NAME, userBase: getAgentDir },
-	// Pre-rebrand tier: `.omp` trees still load below `.oms` so migrated
-	// configuration wins when both locations exist.
-	{ dir: LEGACY_CONFIG_DIR_NAME, userBase: () => path.join(os.homedir(), LEGACY_CONFIG_DIR_NAME, "agent") },
-	{ dir: ".claude", userBase: () => resolveClaudePaths().configDir },
-	{ dir: ".codex" },
-	{ dir: ".gemini" },
+const USER_CONFIG_BASES: ReadonlyArray<() => string> = [
+	getAgentDir,
+	() => path.join(os.homedir(), LEGACY_CONFIG_DIR_NAME, "agent"),
 ];
+
+const PROJECT_CONFIG_BASES: readonly string[] = [CONFIG_DIR_NAME, LEGACY_CONFIG_DIR_NAME];
 
 // =============================================================================
 // Package Directory (for optional external docs/examples)
@@ -87,23 +82,12 @@ export function getChangelogPath(): string | undefined {
 // =============================================================================
 
 /**
- * User-level: the oms agent dir (~/.oms/agent), ~/.omp/agent (legacy), Claude's active config directory,
- * ~/.codex, ~/.gemini
- * Project-level: .oms, .omp (legacy), .claude, .codex, .gemini
+ * oms's config directories, highest priority first. User-level: the agent dir
+ * (`getAgentDir()`: profile, `PI_CONFIG_DIR`, and `PI_CODING_AGENT_DIR` aware), then
+ * ~/.omp/agent (legacy). Project-level: `<cwd>/.oms`, then `<cwd>/.omp` (legacy).
  */
-const USER_CONFIG_BASES = priorityList.map(({ dir, userBase }) => ({
-	base: userBase ?? (() => path.join(os.homedir(), dir)),
-	name: dir,
-}));
-
-const PROJECT_CONFIG_BASES = priorityList.map(({ dir }) => ({
-	base: dir,
-	name: dir,
-}));
-
 export interface ConfigDirEntry {
 	path: string;
-	source: string; // e.g., ".oms", ".claude"
 	level: "user" | "project";
 }
 
@@ -128,7 +112,7 @@ export interface GetConfigDirsOptions {
  * @example
  * // Get all command directories
  * getConfigDirs("commands")
- * // → [{ path: "~/.oms/agent/commands", source: ".oms", level: "user" }, ...]
+ * // → [{ path: "~/.oms/agent/commands", level: "user" }, { path: "<cwd>/.oms/commands", level: "project" }]
  *
  * @example
  * // Get only existing project skill directories
@@ -140,32 +124,25 @@ export function getConfigDirs(subpath: string, options: GetConfigDirsOptions = {
 	// A configured canonical root can resolve to the legacy path. Preserve the
 	// priority order while avoiding duplicate discovery in that case.
 	const seen = new Set<string>();
-	const push = (resolvedPath: string, source: string, level: ConfigDirEntry["level"]) => {
+	const push = (resolvedPath: string, level: ConfigDirEntry["level"]) => {
 		if (seen.has(resolvedPath)) return;
 		seen.add(resolvedPath);
 		if (!existingOnly || fs.existsSync(resolvedPath)) {
-			results.push({ path: resolvedPath, source, level });
+			results.push({ path: resolvedPath, level });
 		}
 	};
 
 	// User-level directories (highest priority)
 	if (user) {
-		for (const { base, name } of USER_CONFIG_BASES) {
-			if (
-				name !== CONFIG_DIR_NAME &&
-				name !== LEGACY_CONFIG_DIR_NAME &&
-				!isUserSourceEnabled(name.replace(/^\./, ""))
-			) {
-				continue;
-			}
-			push(path.resolve(base(), subpath), name, "user");
+		for (const base of USER_CONFIG_BASES) {
+			push(path.resolve(base(), subpath), "user");
 		}
 	}
 
 	// Project-level directories
 	if (project) {
-		for (const { base, name } of PROJECT_CONFIG_BASES) {
-			push(path.resolve(cwd, base, subpath), name, "project");
+		for (const base of PROJECT_CONFIG_BASES) {
+			push(path.resolve(cwd, base, subpath), "project");
 		}
 	}
 
@@ -178,13 +155,6 @@ export function getConfigDirs(subpath: string, options: GetConfigDirsOptions = {
  */
 export function getConfigDirPaths(subpath: string, options: GetConfigDirsOptions = {}): string[] {
 	return getConfigDirs(subpath, options).map(e => e.path);
-}
-
-export interface ConfigFileResult<T> {
-	path: string;
-	source: string;
-	level: "user" | "project";
-	content: T;
 }
 
 /**
@@ -204,61 +174,31 @@ export function findConfigFile(subpath: string, options: GetConfigDirsOptions = 
 	return undefined;
 }
 
-/**
- * Find the first existing config file with metadata.
- */
-export function findConfigFileWithMeta(
-	subpath: string,
-	options: GetConfigDirsOptions = {},
-): Omit<ConfigFileResult<never>, "content"> | undefined {
-	const dirs = getConfigDirs("", { ...options, existingOnly: false });
-
-	for (const { path: base, source, level } of dirs) {
-		const filePath = path.join(base, subpath);
-		if (fs.existsSync(filePath)) {
-			return { path: filePath, source, level };
-		}
-	}
-
-	return undefined;
-}
-
 // =============================================================================
 // Walk-Up Config Discovery (for monorepo scenarios)
 // =============================================================================
 
 /**
- * Find all nearest config directories by walking up from cwd.
- * Returns one entry per config base (.oms, .claude) - the nearest one found.
- * Results are in priority order (highest first).
+ * Find the nearest project config directory for each root (`.oms/<subpath>`, then the
+ * legacy `.omp/<subpath>`) by walking up from cwd. Results are in priority order
+ * (highest first); an empty array means no ancestor has either.
  */
 export function findAllNearestProjectConfigDirs(subpath: string, cwd: string = getProjectDir()): ConfigDirEntry[] {
 	const results: ConfigDirEntry[] = [];
-	const foundBases = new Set<string>();
-
-	let currentDir = cwd;
-
-	while (foundBases.size < PROJECT_CONFIG_BASES.length) {
-		for (const { base, name } of PROJECT_CONFIG_BASES) {
-			if (foundBases.has(name)) continue;
-
+	for (const base of PROJECT_CONFIG_BASES) {
+		let currentDir = cwd;
+		while (true) {
 			const candidate = path.join(currentDir, base, subpath);
 			try {
 				if (fs.statSync(candidate).isDirectory()) {
-					results.push({ path: candidate, source: name, level: "project" });
-					foundBases.add(name);
+					results.push({ path: candidate, level: "project" });
+					break;
 				}
 			} catch {}
+			const parentDir = path.dirname(currentDir);
+			if (parentDir === currentDir) break;
+			currentDir = parentDir;
 		}
-
-		const parentDir = path.dirname(currentDir);
-		if (parentDir === currentDir) break;
-		currentDir = parentDir;
 	}
-
-	// Sort by priority order
-	const order = PROJECT_CONFIG_BASES.map(b => b.name);
-	results.sort((a, b) => order.indexOf(a.source) - order.indexOf(b.source));
-
 	return results;
 }

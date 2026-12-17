@@ -145,25 +145,20 @@ async function makeHarness(
 			},
 			extensionRunner: runner,
 		},
-		statusContainer: { clear: () => {} },
-		pendingMessagesContainer: { clear: () => {} },
+		clearTransientSessionUi: () => {},
+		clearWorking: () => false,
+		ensureWorkingRow: () => {},
+		updatePendingMessagesDisplay: () => {},
 		compactionQueuedMessages: [],
-		streamingComponent: undefined,
-		streamingMessage: undefined,
 		transcriptMessageComponents: new WeakMap(),
 		pendingTools: new Map(),
-		loadingAnimation: undefined,
-		ensureLoadingAnimation: () => {},
-		autoCompactionLoader: undefined,
-		retryLoader: undefined,
 		statusLine: {
 			setCollabStatus: () => {},
-			invalidate: () => {},
+			refresh: () => {},
 			resetActiveTime: () => {},
 			markActivityStart: () => {},
 			markActivityEnd: () => {},
 		},
-		ui: { requestRender: () => {} },
 		chatContainer: { clear: () => {}, disposeChildren: () => {} },
 		resetObserverRegistry: () => {},
 		renderInitialMessages: () => {},
@@ -184,12 +179,15 @@ async function makeHarness(
 		updateEditorTopBorder: () => {},
 		updateEditorBorderColor: () => {},
 		eventController: options.eventController ?? {
-			dispatchSessionEvent: (event: AgentSessionEvent) => {
+			dispatchMainEvent: (event: AgentSessionEvent) => {
 				dispatched.push(event);
 				return Promise.resolve();
 			},
 			takeDisplaceableComponents: () => [],
 			resetTranscriptAnchors: () => {},
+			reconcileMainRun: () => {},
+			resetMainRun: () => {},
+			reconcileHostViewActivity: () => Promise.resolve(),
 		},
 		syncRunningSubagentBadge: () => {},
 		eventBus: new EventBus(),
@@ -498,7 +496,7 @@ describe("collab guest extension lifecycle mirror", () => {
 			await harness.barrier();
 			updateGate.resolve();
 			// A trailing dispatch settles only after every event queued ahead of it.
-			await controller.dispatchSessionEvent({ type: "turn_start" } as AgentSessionEvent);
+			await controller.dispatchMainEvent({ type: "turn_start" } as AgentSessionEvent);
 
 			expect(handled.filter(type => type !== "message_start" && type !== "turn_start")).toEqual([
 				"message_update",
@@ -539,7 +537,7 @@ describe("collab guest extension lifecycle mirror", () => {
 				event: { type: "message_end", message: makeAssistant("abc") },
 			} as CollabFrame);
 			await harness.barrier();
-			await controller.dispatchSessionEvent({ type: "turn_start" } as AgentSessionEvent);
+			await controller.dispatchMainEvent({ type: "turn_start" } as AgentSessionEvent);
 
 			expect(handledUpdates).toEqual(["abc"]);
 		} finally {
@@ -570,7 +568,7 @@ describe("collab guest extension lifecycle mirror", () => {
 			await harness.guest.leave("mid-stream");
 			// The coalescing window elapses after the boundary: nothing may flush.
 			vi.advanceTimersByTime(1_000);
-			await controller.dispatchSessionEvent({ type: "turn_start" } as AgentSessionEvent);
+			await controller.dispatchMainEvent({ type: "turn_start" } as AgentSessionEvent);
 
 			expect(handled).not.toContain("message_update");
 		} finally {

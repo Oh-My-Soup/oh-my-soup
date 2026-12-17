@@ -1,20 +1,18 @@
 import { rm } from "node:fs/promises";
-import * as path from "node:path";
 import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-soup/pi-ai";
 import { hostMatchesUrl } from "@oh-my-soup/pi-catalog/hosts";
 import { clampThinkingLevelForModel } from "@oh-my-soup/pi-catalog/model-thinking";
-import type { Mnemopi } from "@oh-my-soup/pi-mnemopi";
 import { BeliefLedger } from "@oh-my-soup/pi-mnemopi/core/beliefs";
 import type { RewardMode } from "@oh-my-soup/pi-mnemopi/core/rewards";
 import type { MnemopiLlmCompleteOptions } from "@oh-my-soup/pi-mnemopi/core/runtime-options";
 import type * as MnemopiDiagnoseNs from "@oh-my-soup/pi-mnemopi/diagnose";
 import type { DiagnosticSummary } from "@oh-my-soup/pi-mnemopi/diagnose";
-import { logger, prompt, withLoopPhase } from "@oh-my-soup/pi-utils";
+import { logger, withLoopPhase } from "@oh-my-soup/pi-utils";
 import { cfgNoJudge, cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { roleCandidatePool } from "../config/model-roles";
 import { resolveRoleChain } from "../config/model-resolver";
-import { type JudgmentUsageLedger, journalJudgmentUsage } from "../judgment";
+import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
 import type {
 	MemoryBackend,
 	MemoryBackendSaveInput,
@@ -26,28 +24,28 @@ import type {
 import { memoryToolRefs } from "../memory-backend/tool-names";
 import memoryConsolidationPrompt from "../prompts/system/memory-consolidation-system.md" with { type: "text" };
 import memoryExtractionPrompt from "../prompts/system/memory-extraction-system.md" with { type: "text" };
-import mnemopiInstructions from "../prompts/system/mnemopi-instructions.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { tinyModelClient } from "../tiny/title-client";
-import { shortenPath } from "@oh-my-soup/pi-tui/render/render-utils";
-import { concreteThinkingLevel, shouldDisableReasoning, toReasoningEffort } from "@oh-my-soup/pi-tui/thinking";
+import { unmeteredMessage } from "../utils/title-generator";
+import { shortenPath } from "../utils/render-utils";
+import { concreteThinkingLevel, shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import {
 	loadMnemopiConfig,
 	type MnemopiBackendConfig,
 	type MnemopiProviderOptions,
 	truncateApproxTokens,
 } from "./config";
+import { embeddingFailureNotifier } from "./embedding-notice";
+import { loadMnemopi, loadMnemopiCore, requireMnemopiCore } from "./module";
 import {
 	getMnemopiScopedBanks,
 	getMnemopiScopedDbPaths,
 	getMnemopiSessionState,
-	loadMnemopi,
-	loadMnemopiCore,
 	type MnemopiBankStats,
 	MnemopiSessionState,
 	type MnemopiSessionStateApi,
-	requireMnemopi,
-	requireMnemopiCore,
+	openBank,
+	renderMnemopiInstructions,
 	setMnemopiSessionState,
 } from "./state";
 
@@ -62,7 +60,7 @@ import {
 } from "./settings";
 
 // `/diagnose` is the only user of this subpath; load it lazily alongside the
-// loaders in ./state to keep mnemopi off the CLI startup module graph.
+// loaders in ./module to keep mnemopi off the CLI startup module graph.
 let mnemopiDiagnoseMod: typeof MnemopiDiagnoseNs | undefined;
 
 async function loadMnemopiDiagnose(): Promise<typeof MnemopiDiagnoseNs> {
@@ -117,7 +115,7 @@ async function installMnemopiState(
 		state.attachSessionListeners();
 		// Promote age-eligible working memory to episodic before the session's
 		// first write can TTL-trim unconsolidated retain/learn rows (#10770).
-		state.promoteEligibleWorkingMemory();
+		await state.promoteEligibleWorkingMemory();
 		return state;
 	} catch (error) {
 		setMnemopiSessionState(session, undefined);
@@ -167,14 +165,13 @@ export const mnemopiBackend: MemoryBackend = {
 		}
 	},
 
-	async buildDeveloperInstructions(_agentDir, _cwd, settings, session): Promise<string | undefined> {
+	async buildDeveloperInstructions(_agentDir, _cwd, settings, session, taskDepth): Promise<string | undefined> {
 		return withLoopPhase("mnemopi.recall", () => {
 			const state = getMnemopiSessionState(session);
 			// A parent's rendered block can include session-only or workspace-bound evidence.
 			const primary = state?.config.contradictionMode === "active" ? state : (state?.aliasOf ?? state);
-			const parts = [
-				prompt.render(mnemopiInstructions, { toolRefs: memoryToolRefs(session?.getXdevToolEntries()) }),
-			];
+			const subagent = (taskDepth ?? 0) > 0 || state?.aliasOf !== undefined;
+			const parts = [renderMnemopiInstructions(settings, subagent, memoryToolRefs(session?.getXdevToolEntries()))];
 			if (primary?.lastRecallSnippet) parts.push(primary.lastRecallSnippet);
 			const rendered = parts.join("\n\n").trim();
 			if (!rendered) return undefined;
@@ -240,7 +237,7 @@ export const mnemopiBackend: MemoryBackend = {
 
 	async stats(agentDir, _cwd, session): Promise<string | undefined> {
 		await Promise.all([loadMnemopi(), loadMnemopiCore()]);
-		const banks = collectBankStats(agentDir, session);
+		const banks = await collectBankStats(agentDir, session);
 		if (banks.length === 0) return undefined;
 		return renderMnemopiStats(banks, session && cfgMnemopiRewardMode.get(session.settings));
 	},
@@ -274,7 +271,7 @@ export const mnemopiBackend: MemoryBackend = {
 			};
 		}
 
-		const banks = collectBankStats(agentDir, session);
+		const banks = await collectBankStats(agentDir, session);
 		if (banks.length === 0) {
 			return {
 				backend: "mnemopi",
@@ -329,7 +326,7 @@ export const mnemopiBackend: MemoryBackend = {
 		if (!content) return { backend: "mnemopi", stored: 0, message: "Memory content is empty." };
 		let id: string;
 		try {
-			id = state.rememberScoped(content, {
+			id = await state.rememberScoped(content, {
 				source: input.source || "coding-agent-memory-command",
 				importance: normalizeImportance(input.importance),
 				metadata: {
@@ -361,14 +358,14 @@ export const mnemopiBackend: MemoryBackend = {
  * Stats of the session's scoped banks: through its live state (an alias's come from the
  * parent's banks), else from stores opened for this read and closed again.
  */
-function collectBankStats(agentDir: string, session: AgentSession | undefined): MnemopiBankStats[] {
+async function collectBankStats(agentDir: string, session: AgentSession | undefined): Promise<MnemopiBankStats[]> {
 	const state = getMnemopiSessionState(session);
-	if (state) return withLoopPhase("mnemopi.open", () => state.getScopedStats());
+	if (state) return state.getScopedStats();
 	if (!session) return [];
 	const config = loadMnemopiConfig(session.settings, agentDir);
 	const mode = config.contradictionMode ?? "off";
 	const owned = withLoopPhase("mnemopi.open", () =>
-		getMnemopiScopedBanks(config).map(bank => ({ bank, memory: createStatsMemory(config, bank) })),
+		getMnemopiScopedBanks(config).map(bank => ({ bank, memory: openBank(config, bank, { reconcile: false }) })),
 	);
 	try {
 		return owned.map(({ bank, memory }) => {
@@ -382,28 +379,6 @@ function collectBankStats(agentDir: string, session: AgentSession | undefined): 
 	} finally {
 		for (const { memory } of owned) memory.close();
 	}
-}
-
-function createStatsMemory(config: MnemopiBackendConfig, bank: string): Mnemopi {
-	const providerOptions = config.providerOptions as Record<string, unknown>;
-	const { Mnemopi } = requireMnemopi();
-	return new Mnemopi({
-		dbPath: resolveBankDbPath(config, bank),
-		bank,
-		sessionId: bank,
-		authorId: "coding-agent",
-		authorType: "agent",
-		channelId: bank,
-		...providerOptions,
-		reconcile: false,
-	} as ConstructorParameters<typeof Mnemopi>[0]);
-}
-
-function resolveBankDbPath(config: MnemopiBackendConfig, bank: string): string {
-	const sharedBank = config.globalBank ?? config.baseBank ?? "default";
-	if (bank === sharedBank) return config.dbPath;
-	const { BankManager } = requireMnemopiCore();
-	return new BankManager(path.dirname(config.dbPath)).getBankDbPath(bank);
 }
 
 function renderMnemopiStats(banks: readonly MnemopiBankStats[], mode?: RewardMode): string {
@@ -540,7 +515,7 @@ async function loadMnemopiConfigWithProviders(
 	agentDir: string,
 	modelRegistry: ModelRegistry,
 	sessionId: string,
-	usageLedger: Partial<JudgmentUsageLedger>,
+	usageLedger: Partial<ModelUsageLedger>,
 	session: AgentSession,
 ): Promise<MnemopiBackendConfig> {
 	const config = loadMnemopiConfig(settings, agentDir);
@@ -579,17 +554,19 @@ async function resolveMnemopiProviderOptions(
 	settings: MemoryBackendStartOptions["settings"],
 	modelRegistry: ModelRegistry,
 	sessionId: string,
-	usageLedger: Partial<JudgmentUsageLedger>,
+	usageLedger: Partial<ModelUsageLedger>,
 	session: AgentSession,
 ): Promise<MnemopiProviderOptions> {
 	const base: MnemopiProviderOptions = {
 		noEmbeddings: config.providerOptions.noEmbeddings,
 		embeddings: {
+			...(config.providerOptions.embeddings || undefined),
+			onRequestFailed: embeddingFailureNotifier(session),
 			allowLocal: () => !cfgOffline.get(settings) || session.model?.api === "local-inference",
 			// Opening an encoder can download missing or corrupt files, even when
 			// the cache initially appears complete. Reuse only an already loaded model.
 			allowLocalLoad: () => !cfgOffline.get(settings),
-			allowRemote: baseUrl => {
+			allowRemote: (baseUrl: string) => {
 				if (!cfgOffline.get(settings)) return true;
 				const model = session.model;
 				if (!model?.provider || !model.baseUrl) return false;
@@ -667,10 +644,10 @@ async function resolveMnemopiProviderOptions(
 			opts?: MnemopiLlmCompleteOptions,
 			review?: MemoryReview,
 		): Promise<string | null> => {
-			// journalJudgmentUsage snapshots the session id. /new, fork, and session
+			// journalCompletion snapshots the session id and leaf. /new, fork, and session
 			// switch keep this function, so bind inside each call. An in-flight call
-			// keeps the callback it already created and still journals to its start.
-			const onUsage = journalJudgmentUsage(usageLedger);
+			// keeps the journal it already created and still journals to its start.
+			const journal = journalCompletion(usageLedger, { purpose: "memory", role: review?.role ?? "memory" });
 			const request = resolveMemoryCompletionInput(prompt, opts);
 			let signal = opts?.signal;
 			if (typeof opts?.timeout === "number" && Number.isFinite(opts.timeout) && opts.timeout > 0) {
@@ -692,11 +669,19 @@ async function resolveMnemopiProviderOptions(
 					if (model.api === "local-inference") {
 						// The tiny worker may download its runtime or model on first use.
 						if (cfgOffline.get(settings)) continue;
+						const started = performance.now();
 						const result = await tinyModelClient.complete(model.id, request.prompt, {
 							maxTokens: opts?.maxTokens,
 							systemPrompt: request.systemPrompt,
 							signal,
 						});
+						// A null result may never have reached the worker, so only produced output is journaled.
+						if (result) {
+							journal?.(
+								{ ...unmeteredMessage(model, result), duration: Math.round(performance.now() - started) },
+								request.prompt,
+							);
+						}
 						if (signal?.aborted) return null;
 						if (result !== null) return result;
 						logger.warn("Mnemopi: local memory completion failed; trying the next configured fallback.", {
@@ -737,24 +722,22 @@ async function resolveMnemopiProviderOptions(
 									reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
 									disableReasoning: shouldDisableReasoning(level) ? true : undefined,
 									signal,
-									onAttempt: message =>
-										onUsage?.({
-											purpose: "memory",
-											role: review?.role ?? "memory",
-											api: model.api,
-											provider: model.provider,
-											model: model.id,
-											usage: message.usage,
-											stopReason: message.stopReason,
-											errorMessage: message.errorMessage,
-										}),
 								},
 							),
 						);
 					};
-					const message = review
-						? await attempt()
-						: await retryTransientCompletion(attempt, { provider: model.provider, signal });
+					let message: Awaited<ReturnType<typeof attempt>>;
+					if (review) {
+						// A review gets one attempt inside the judgment's shared deadline.
+						message = await attempt();
+						journal?.(message, request.prompt);
+					} else {
+						message = await retryTransientCompletion(attempt, {
+							provider: model.provider,
+							signal,
+							onAttempt: attempted => journal?.(attempted, request.prompt),
+						});
+					}
 					if (message.stopReason === "aborted" || signal?.aborted) return null;
 					if (message.stopReason === "error") {
 						logger.warn("Mnemopi: memory completion model failed.", {
@@ -820,11 +803,6 @@ async function resolveMnemopiProviderOptions(
 function getMnemopiSessionStateFromParent(options: MemoryBackendStartOptions): MnemopiSessionStateApi | undefined {
 	const parent = options.parentMnemopiSessionState;
 	return parent?.aliasOf ?? parent;
-}
-
-export function getMnemopiDbDirForTests(session: AgentSession): string | undefined {
-	const state = getMnemopiSessionState(session);
-	return state ? path.dirname(state.config.dbPath) : undefined;
 }
 
 /**

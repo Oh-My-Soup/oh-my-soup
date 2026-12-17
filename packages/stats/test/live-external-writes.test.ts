@@ -5,7 +5,7 @@ import type { LiveStatus } from "@oh-my-soup/oms-stats/shared-types";
 import { getStatsDbPath } from "@oh-my-soup/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-live-external-");
+installStatsTestIsolation("pi-stats-live-external-");
 
 afterEach(() => {
 	vi.useRealTimers();

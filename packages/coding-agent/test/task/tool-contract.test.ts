@@ -7,7 +7,7 @@ import {
 	type ToolCall,
 	type TSchema,
 } from "@oh-my-soup/pi-ai";
-import type { MCPToolDetails } from "@oh-my-soup/pi-tui/tools/mcp";
+import type { MCPToolDetails } from "@oh-my-soup/pi-coding-agent/tools/details/mcp";
 import { TempDir } from "@oh-my-soup/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
@@ -84,6 +84,8 @@ async function fixture(
 		"task.workerThreads": 0,
 		"task.agentIdleTtlMs": 0,
 		"todo.reminders": false,
+		// Upstream ships eval-defined tools off; the retained-callback case needs them.
+		"eval.tools.enabled": true,
 	});
 	settings.setModelRole("default", `${provider}/${modelId}`);
 	let callIndex = 0;
@@ -171,6 +173,8 @@ async function fixture(
 		source: "bundled",
 		model: [`${provider}/${modelId}`],
 		tools: options.readOnly ? ["read"] : ["read", "write", "bash"],
+		// A child gets `yield` only with an output schema; this provider always yields.
+		output: {},
 	};
 	const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
 	const mcpManager = options.mcp ? new ContractMCPManager(cwd, evidencePath) : undefined;
@@ -260,7 +264,7 @@ async function fixture(
 				...overrides,
 			});
 			childIds.push(child.result.id);
-			expect(child.result.exitCode).toBe(0);
+			expect(child.result.exitCode, child.result.error ?? child.result.stderr).toBe(0);
 			expect(JSON.parse(child.result.output)).toEqual({ ready: true });
 			const live = AgentRegistry.global().get(child.result.id)?.session;
 			if (!live) throw new Error(`Expected a retained live child: ${child.result.error ?? child.result.stderr}`);
@@ -391,11 +395,12 @@ test("interactive parent capabilities do not prevent headless children from comp
 		const child = await f.spawn();
 		await readEvidence(child.session, f.evidencePath);
 		expect(child.session.getEnabledToolNames()).not.toContain("ask");
-		expect(child.session.getEnabledToolNames()).not.toContain("lsp");
+		// `lsp` is not interactive: subagents keep the parent's `lsp` tool (only its writethrough is gated).
+		expect(child.session.getEnabledToolNames()).toContain("lsp");
 		const revived = await f.cold(child.id);
 		await readEvidence(revived, f.evidencePath);
 		expect(revived.getEnabledToolNames()).not.toContain("ask");
-		expect(revived.getEnabledToolNames()).not.toContain("lsp");
+		expect(revived.getEnabledToolNames()).toContain("lsp");
 	} finally {
 		await f.dispose();
 	}

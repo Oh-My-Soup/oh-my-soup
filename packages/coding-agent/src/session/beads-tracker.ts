@@ -1,9 +1,9 @@
 import type { AfterToolCallContext, AfterToolCallResult, Agent, AgentMessage } from "@oh-my-soup/pi-agent-core";
 import type { AssistantMessage, Message, Model, TextContent, ToolChoice } from "@oh-my-soup/pi-ai";
 import { isRecord, logger, prompt, stringProperty } from "@oh-my-soup/pi-utils";
-import type { TodoPhase } from "@oh-my-soup/pi-tui/tools/todo";
 import type { Settings } from "../config/settings";
 import eagerBeadsPreludePrompt from "../prompts/system/eager-beads-prelude.md" with { type: "text" };
+import type { TodoPhase } from "../tools/details/todo";
 import {
 	actorForSession,
 	findBeadsWorkspaceRoot,

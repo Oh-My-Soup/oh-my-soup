@@ -20,17 +20,15 @@ function makeModel(id: string, metadata: Partial<Pick<Model, "api" | "kind" | "w
 	});
 }
 
-const chat = makeModel("chat");
-const explicitChat = makeModel("explicit-chat", { kind: "chat" });
-const groundedChat = makeModel("grounded-chat", { webSearch: "gemini" });
-const tiny = makeModel("tiny", { kind: "tiny" });
-const image = makeModel("image", { kind: "image" });
-const search = makeModel("search", { kind: "search" });
-const speech = makeModel("speech", { kind: "tts" });
-const localDictation = makeModel("local-dictation", { api: "local-inference", kind: "stt" });
-const cloudDictation = makeModel("cloud-dictation", { api: "openai-transcriptions", kind: "stt" });
-const judge = makeModel("judge", { kind: "judge" });
-const fixtures = [chat, explicitChat, groundedChat, tiny, image, search, speech, localDictation, cloudDictation, judge];
+const fixtures = [
+	makeModel("chat"),
+	makeModel("explicit-chat", { kind: "chat" }),
+	makeModel("grounded-chat", { webSearch: "gemini" }),
+	...(["tiny", "image", "search", "tts", "judge"] as const).map(kind => makeModel(kind, { kind })),
+	makeModel("local-dictation", { api: "local-inference", kind: "stt" }),
+	makeModel("cloud-dictation", { api: "openai-transcriptions", kind: "stt" }),
+];
+const chatKinds = ["chat", "explicit-chat", "grounded-chat"];
 
 function acceptedIds(role: string, settings: Settings): string[] {
 	return fixtures.filter(getRoleInfo(role, settings).accepts).map(model => model.id);
@@ -43,12 +41,11 @@ describe("getRoleInfo", () => {
 		expect(getRoleInfo("default", settings)).toMatchObject({ name: "Default", color: "success", tag: "DEFAULT" });
 		expect(getRoleInfo("smol", settings)).toMatchObject({ name: "Fast", color: "warning", tag: "SMOL" });
 		expect(getRoleInfo("slow", settings)).toMatchObject({ name: "Thinking", color: "accent", tag: "SLOW" });
-		expect(acceptedIds("default", settings)).toEqual(["chat", "explicit-chat", "grounded-chat"]);
-		expect(acceptedIds("tiny", settings)).toEqual(["chat", "explicit-chat", "grounded-chat", "tiny"]);
-		expect(acceptedIds("memory", settings)).toEqual(["chat", "explicit-chat", "grounded-chat", "tiny"]);
+		expect(acceptedIds("default", settings)).toEqual(chatKinds);
+		for (const role of ["tiny", "memory"]) expect(acceptedIds(role, settings)).toEqual([...chatKinds, "tiny"]);
 		expect(acceptedIds("image", settings)).toEqual(["image"]);
 		expect(acceptedIds("web", settings)).toEqual(["grounded-chat", "search"]);
-		expect(acceptedIds("speech", settings)).toEqual(["speech"]);
+		expect(acceptedIds("speech", settings)).toEqual(["tts"]);
 		expect(acceptedIds("dictation", settings)).toEqual(["local-dictation", "cloud-dictation"]);
 		expect(acceptedIds("judge", settings)).toEqual(["chat", "explicit-chat", "grounded-chat", "tiny", "judge"]);
 	});
@@ -70,7 +67,7 @@ describe("getRoleInfo", () => {
 		const settings = Settings.isolated({ "providers.webSearchEnginesOnly": true });
 		const accepts = getRoleInfo("web", settings).accepts;
 
-		expect([groundedChat, hostedPlaceholder, search].filter(accepts).map(m => m.id)).toEqual(["search"]);
+		expect([...fixtures, hostedPlaceholder].filter(accepts).map(model => model.id)).toEqual(["search"]);
 	});
 
 	test("custom metadata overrides presentation without widening model acceptance", () => {
@@ -84,18 +81,19 @@ describe("getRoleInfo", () => {
 
 		const smol = getRoleInfo("smol", settings);
 		expect(smol).toMatchObject({ name: "My Smol", color: "success", hidden: true, section: "chat" });
-		expect(fixtures.filter(smol.accepts)).toEqual([chat, explicitChat, groundedChat]);
+		expect(acceptedIds("smol", settings)).toEqual(chatKinds);
 
 		const custom = getRoleInfo("custom", settings);
 		expect(custom).toMatchObject({ name: "My Custom Tag", color: "error", hidden: true, section: "chat" });
-		expect(fixtures.filter(custom.accepts)).toEqual([chat, explicitChat, groundedChat]);
+		expect(acceptedIds("custom", settings)).toEqual(chatKinds);
+
 		const another = getRoleInfo("another", settings);
 		expect(another.name).toBe("Another Tag");
 		expect(another.color).toBeUndefined();
 
 		const unknown = getRoleInfo("unknown-role", settings);
 		expect(unknown).toMatchObject({ name: "unknown-role", color: "muted", section: "chat" });
-		expect(fixtures.filter(unknown.accepts)).toEqual([chat, explicitChat, groundedChat]);
+		expect(acceptedIds("unknown-role", settings)).toEqual(chatKinds);
 	});
 
 	test("kind roles remain in the kind section when their presentation is overridden", () => {
@@ -107,6 +105,6 @@ describe("getRoleInfo", () => {
 
 		const info = getRoleInfo("image", settings);
 		expect(info).toMatchObject({ name: "Pictures", color: "warning", section: "kind" });
-		expect(fixtures.filter(info.accepts)).toEqual([image]);
+		expect(acceptedIds("image", settings)).toEqual(["image"]);
 	});
 });

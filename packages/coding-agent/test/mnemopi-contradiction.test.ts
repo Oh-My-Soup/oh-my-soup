@@ -5,10 +5,9 @@ import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
 import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "@oh-my-soup/pi-coding-agent/memory-backend/recall-entry";
 import { mnemopiBackend } from "@oh-my-soup/pi-coding-agent/mnemopi/backend";
 import { loadMnemopiConfig } from "@oh-my-soup/pi-coding-agent/mnemopi/config";
+import { loadMnemopi, loadMnemopiCore } from "@oh-my-soup/pi-coding-agent/mnemopi/module";
 import {
 	getMnemopiSessionState,
-	loadMnemopi,
-	loadMnemopiCore,
 	MnemopiSessionState,
 	setMnemopiSessionState,
 } from "@oh-my-soup/pi-coding-agent/mnemopi/state";
@@ -109,9 +108,9 @@ describe("Mnemopi contradiction modes", () => {
 	for (const polyphonic of [false, true]) {
 		it(`projects current sources by default, including cached searches (polyphonic: ${polyphonic})`, async () => {
 			const state = await start({ "mnemopi.polyphonicRecall": polyphonic, "mnemopi.enhancedRecall": true });
-			const old = state.rememberScoped(original);
-			const next = state.rememberScoped(correction);
-			const other = state.rememberScoped(independent);
+			const old = await state.rememberScoped(original);
+			const next = await state.rememberScoped(correction);
+			const other = await state.rememberScoped(independent);
 			const context = { session: state.session, cwd: dir.path(), agentDir: dir.path() };
 			for (let pass = 0; pass < 2; pass++) {
 				const result = await mnemopiBackend.search?.(context, "ottercache");
@@ -122,66 +121,70 @@ describe("Mnemopi contradiction modes", () => {
 				expect(result?.items.map(item => item.content).join("\n")).not.toContain("amber");
 			}
 			expect(state.memory.beam.caches.queryCache?.stats().hits).toBe(1);
-			expect(state.getScopedStats()[0]?.beliefs).toMatchObject({ mode: "active", superseded: 1, contradictions: 1 });
-			expect(state.getScopedMemory(old)).toMatchObject({ invalidated: false, row: { content: original } });
+			expect((await state.getScopedStats())[0]?.beliefs).toMatchObject({
+				mode: "active",
+				superseded: 1,
+				contradictions: 1,
+			});
+			expect(await state.getScopedMemory(old)).toMatchObject({ invalidated: false, row: { content: original } });
 			const off = await start({ "mnemopi.contradictionMode": "off" });
 			expect((await off.recallResultsScoped("ottercache")).map(row => row.id)).toContain(old);
-			expect(off.getScopedStats()[0]?.beliefs).toBeUndefined();
+			expect((await off.getScopedStats())[0]?.beliefs).toBeUndefined();
 		});
 	}
 
 	it("leaves schema and both conflicting results untouched when off", async () => {
 		const state = await start({ "mnemopi.contradictionMode": "off" });
-		state.rememberScoped(original);
-		state.rememberScoped(correction);
+		await state.rememberScoped(original);
+		await state.rememberScoped(correction);
 		await state.consolidate({ retain: false });
 		const texts = (await state.recallResultsScoped("ottercache")).map(row => row.content);
 		expect(texts).toContain(original);
 		expect(texts).toContain(correction);
-		expect(state.getScopedStats()[0]?.beliefs).toBeUndefined();
+		expect((await state.getScopedStats())[0]?.beliefs).toBeUndefined();
 		expect(state.memory.beam.db.query("SELECT name FROM sqlite_master WHERE name GLOB 'belief_*'").all()).toEqual([]);
 	});
 
 	it("counts shadow suppressions without filtering and reconciles edits made while off", async () => {
 		const shadow = await start({ "mnemopi.contradictionMode": "shadow" });
-		const old = shadow.rememberScoped(original);
-		const next = shadow.rememberScoped(correction);
+		const old = await shadow.rememberScoped(original);
+		const next = await shadow.rememberScoped(correction);
 		const ids = (await shadow.recallResultsScoped("ottercache")).map(row => row.id);
 		expect(ids).toContain(old);
 		expect(ids).toContain(next);
-		const stats = shadow.getScopedStats()[0]?.beliefs;
+		const stats = (await shadow.getScopedStats())[0]?.beliefs;
 		expect(stats).toMatchObject({ mode: "shadow", superseded: 1, contradictions: 1 });
 		expect(stats?.suppressed).toBeGreaterThan(0);
 		const off = await start({ "mnemopi.contradictionMode": "off" });
-		expect(off.editScopedMemory("update", next, { content: independent }).status).toBe("updated");
+		expect((await off.editScopedMemory("update", next, { content: independent })).status).toBe("updated");
 		const active = await start({ "mnemopi.contradictionMode": "active" });
 		const results = await active.recallResultsScoped("ottercache");
 		expect(results.map(row => row.content)).toEqual([independent]);
-		expect(active.getScopedStats()[0]?.beliefs?.active).toBe(0);
+		expect((await active.getScopedStats())[0]?.beliefs?.active).toBe(0);
 	});
 
 	it("retires edited, invalidated and forgotten evidence but keeps importance-only updates", async () => {
 		const state = await start();
-		const id = state.rememberScoped(original);
-		expect(state.editScopedMemory("update", id, { importance: 0.9 }).status).toBe("updated");
-		expect(state.getScopedStats()[0]?.beliefs?.active).toBe(1);
-		expect(state.editScopedMemory("update", id, { content: independent }).status).toBe("updated");
-		expect(state.getScopedStats()[0]?.beliefs?.active).toBe(0);
-		const next = state.rememberScoped(correction);
-		const forgot = state.rememberScoped("othercache = turquoise");
-		expect(state.getScopedStats()[0]?.beliefs?.active).toBe(2);
-		expect(state.editScopedMemory("invalidate", next).status).toBe("invalidated");
-		expect(state.editScopedMemory("forget", forgot).status).toBe("deleted");
-		expect(state.getScopedStats()[0]?.beliefs?.active).toBe(0);
+		const id = await state.rememberScoped(original);
+		expect((await state.editScopedMemory("update", id, { importance: 0.9 })).status).toBe("updated");
+		expect((await state.getScopedStats())[0]?.beliefs?.active).toBe(1);
+		expect((await state.editScopedMemory("update", id, { content: independent })).status).toBe("updated");
+		expect((await state.getScopedStats())[0]?.beliefs?.active).toBe(0);
+		const next = await state.rememberScoped(correction);
+		const forgot = await state.rememberScoped("othercache = turquoise");
+		expect((await state.getScopedStats())[0]?.beliefs?.active).toBe(2);
+		expect((await state.editScopedMemory("invalidate", next)).status).toBe("invalidated");
+		expect((await state.editScopedMemory("forget", forgot)).status).toBe("deleted");
+		expect((await state.getScopedStats())[0]?.beliefs?.active).toBe(0);
 		expect((await state.recallResultsScoped("ottercache")).map(row => row.id)).toEqual([id]);
 	});
 
 	it("uses the OMS session and project even in a shared bank, except on explicit global writes", async () => {
 		const parent = await start();
 		const child = await start({}, dir.path(), parent);
-		const temporary = child.rememberScoped("sessioncache = silver", { scope: "session" });
-		const local = parent.rememberScoped(original);
-		const shared = parent.rememberScoped(
+		const temporary = await child.rememberScoped("sessioncache = silver", { scope: "session" });
+		const local = await parent.rememberScoped(original);
+		const shared = await parent.rememberScoped(
 			"sharedcache = blue",
 			{ source: "coding-agent-retain", scope: "bank", metadata: { beliefGlobal: true } },
 			parent.getGlobalRetainTarget(),
@@ -196,7 +199,7 @@ describe("Mnemopi contradiction modes", () => {
 
 	it("retains only user observations on a shutdown-style transcript without extraction", async () => {
 		const state = await start();
-		state.rememberScoped(original);
+		await state.rememberScoped(original);
 		await state.retainMessages(
 			[
 				{ role: "user", content: correction },
@@ -206,7 +209,7 @@ describe("Mnemopi contradiction modes", () => {
 			{ extract: false },
 		);
 		await state.consolidate({ retain: false, full: true });
-		expect(state.getScopedStats()[0]?.beliefs).toMatchObject({ active: 1, superseded: 1, contradictions: 1 });
+		expect((await state.getScopedStats())[0]?.beliefs).toMatchObject({ active: 1, superseded: 1, contradictions: 1 });
 		const results = await state.recallResultsScoped("ottercache");
 		expect(results.some(row => row.content.includes("azure"))).toBe(true);
 		expect(results.some(row => row.content === original)).toBe(false);
@@ -245,12 +248,12 @@ describe("Mnemopi contradiction modes", () => {
 	it("keeps the delivered prompt as history and reports a projected correction only once", async () => {
 		const state = await start();
 		const manager = state.session.sessionManager;
-		state.rememberScoped(original);
+		await state.rememberScoped(original);
 		const first = await mnemopiBackend.beforeAgentStartPrompt?.(state.session, "ottercache");
 		expect(first?.context).toContain(original);
 		expect(first?.commit()).toBe(true);
 		manager.appendMessage({ role: "user", content: "ottercache", timestamp: Date.now() });
-		const next = state.rememberScoped(correction);
+		const next = await state.rememberScoped(correction);
 		state.resetConversationTracking();
 		await state.maybeRecallOnAgentStart();
 		expect(state.lastRecallSnippet).toBeUndefined();
@@ -304,14 +307,14 @@ describe("Mnemopi semantic retention", () => {
 				{ "mnemopi.contradictionMode": mode },
 			);
 			const child = await start({}, dir.path(), state);
-			const old = state.rememberScoped(mooring, { scope: "bank" });
-			const next = child.rememberScoped(relocation, { scope: "bank" });
+			const old = await state.rememberScoped(mooring, { scope: "bank" });
+			const next = await child.rememberScoped(relocation, { scope: "bank" });
 			await state.memory.flushExtractions();
 			expect(prompts).toHaveLength(2);
 			expect(prompts[0]).toContain(mooring);
 			expect(prompts[1]).toContain("Alder Quay");
 			expect(batches.some(batch => batch.some(text => text.includes("Alder Quay") && text !== mooring))).toBe(true);
-			expect(state.getScopedStats()[0]?.beliefs).toMatchObject({
+			expect((await state.getScopedStats())[0]?.beliefs).toMatchObject({
 				mode,
 				active: 1,
 				superseded: 1,
@@ -327,7 +330,7 @@ describe("Mnemopi semantic retention", () => {
 			// A fresh, FTS-only reader can follow the old lexical hit without any provider.
 			const reopened = await start();
 			expect((await reopened.recallResultsScoped("Alder")).map(row => row.id)).toEqual([next]);
-			expect(reopened.getScopedMemory(old)).toMatchObject({ invalidated: false, row: { content: mooring } });
+			expect(await reopened.getScopedMemory(old)).toMatchObject({ invalidated: false, row: { content: mooring } });
 		});
 	}
 
@@ -339,15 +342,15 @@ describe("Mnemopi semantic retention", () => {
 		});
 		const elsewhere = await start({}, dir.join("another-project"), state);
 		const sibling = await start({}, dir.path(), state);
-		state.rememberScoped(mooring, { scope: "bank" });
-		state.rememberScoped(`Today: ${mooring}`, { scope: "session" });
-		elsewhere.rememberScoped(relocation, { scope: "bank" });
-		sibling.rememberScoped(`Here: ${relocation}`, { scope: "session" });
+		await state.rememberScoped(mooring, { scope: "bank" });
+		await state.rememberScoped(`Today: ${mooring}`, { scope: "session" });
+		await elsewhere.rememberScoped(relocation, { scope: "bank" });
+		await sibling.rememberScoped(`Here: ${relocation}`, { scope: "session" });
 		await sibling.consolidate({ retain: false, sleep: false });
 		expect(prompts).toHaveLength(4);
 		expect(prompts[2]).not.toContain("Alder Quay");
 		expect(prompts[3]).not.toContain("Alder Quay");
-		expect(state.getScopedStats()[0]?.beliefs).toMatchObject({ active: 2, superseded: 0 });
+		expect((await state.getScopedStats())[0]?.beliefs).toMatchObject({ active: 2, superseded: 0 });
 	});
 
 	it("judges only scrubbed user turns and skips shutdown writes and raw tool proposals", async () => {
@@ -366,8 +369,8 @@ describe("Mnemopi semantic retention", () => {
 			state.sessionId,
 		);
 		await state.retainMessages([{ role: "user", content: relocation }], state.sessionId, { extract: false });
-		state.rememberScoped({ content: "Merope docks near Sand Bay.", extract: false });
-		state.rememberScoped("Merope docks near Pine Bay.", { source: "coding-agent-retain", veracity: "tool" });
+		await state.rememberScoped({ content: "Merope docks near Sand Bay.", extract: false });
+		await state.rememberScoped("Merope docks near Pine Bay.", { source: "coding-agent-retain", veracity: "tool" });
 		await state.memory.flushExtractions();
 		expect(prompts).toHaveLength(1);
 		expect(prompts[0]).toContain(mooring);
@@ -395,7 +398,7 @@ describe("Mnemopi semantic retention", () => {
 		expect(prompts[0]).not.toContain(relocation);
 		expect(prompts[1]).toContain("Alder Quay");
 		expect(prompts.join("\n")).not.toContain("Pine Bay");
-		expect(state.getScopedStats()[0]?.beliefs).toMatchObject({ active: 1, superseded: 1, contradictions: 1 });
+		expect((await state.getScopedStats())[0]?.beliefs).toMatchObject({ active: 1, superseded: 1, contradictions: 1 });
 	});
 
 	it("disables both transcript model paths in no-LLM mode without losing offline corrections", async () => {
@@ -417,7 +420,7 @@ describe("Mnemopi semantic retention", () => {
 		);
 		await state.memory.flushExtractions();
 		expect(calls).toBe(0);
-		expect(state.getScopedStats()[0]?.beliefs).toMatchObject({ active: 1, superseded: 1 });
+		expect((await state.getScopedStats())[0]?.beliefs).toMatchObject({ active: 1, superseded: 1 });
 	});
 
 	it("bounds model fan-out while storing and correcting even the tail of a transcript backlog", async () => {
@@ -434,7 +437,7 @@ describe("Mnemopi semantic retention", () => {
 		expect(extractions).toBeGreaterThan(0);
 		expect(extractions).toBeLessThanOrEqual(16);
 		expect(state.memory.beam.db.query("SELECT id FROM working_memory").all()).toHaveLength(backlog.length);
-		expect(state.getScopedStats()[0]?.beliefs).toMatchObject({ active: 1, superseded: 1 });
+		expect((await state.getScopedStats())[0]?.beliefs).toMatchObject({ active: 1, superseded: 1 });
 	});
 
 	for (const disabled of [{ "mnemopi.llmMode": "none" }, { "mnemopi.contradictionMode": "off" }]) {
@@ -444,10 +447,10 @@ describe("Mnemopi semantic retention", () => {
 				calls++;
 				return JSON.stringify([berth]);
 			}, disabled);
-			state.rememberScoped(mooring, { scope: "bank" });
+			await state.rememberScoped(mooring, { scope: "bank" });
 			await state.consolidate({ retain: false, sleep: false });
 			expect(calls).toBe(0);
-			expect(state.getScopedStats()[0]?.beliefs?.active ?? 0).toBe(0);
+			expect((await state.getScopedStats())[0]?.beliefs?.active ?? 0).toBe(0);
 		});
 	}
 
@@ -460,8 +463,8 @@ describe("Mnemopi semantic retention", () => {
 			entered.resolve();
 			return release.promise;
 		});
-		const old = state.rememberScoped(mooring);
-		state.rememberScoped(relocation);
+		const old = await state.rememberScoped(mooring);
+		await state.rememberScoped(relocation);
 		const flushing = state.consolidate({ retain: false });
 		try {
 			await entered.promise;
@@ -471,8 +474,9 @@ describe("Mnemopi semantic retention", () => {
 			release.resolve(JSON.stringify([berth]));
 		}
 		const fresh = getMnemopiSessionState(state.session);
-		expect(fresh?.getScopedMemory(old)).toBeNull();
-		expect(fresh?.getScopedStats()[0]?.beliefs?.active).toBe(0);
+		if (!fresh) throw new Error("expected a fresh Mnemopi session state");
+		expect(await fresh.getScopedMemory(old)).toBeNull();
+		expect((await fresh.getScopedStats())[0]?.beliefs?.active).toBe(0);
 		expect(calls).toBe(1);
 	});
 
@@ -482,12 +486,14 @@ describe("Mnemopi semantic retention", () => {
 			prompts.push(prompt);
 			return "[]";
 		});
-		const ids = Array.from({ length: 20 }, (_, i) => state.rememberScoped(`Merope visits wharf number ${i}.`));
+		const ids = await Promise.all(
+			Array.from({ length: 20 }, (_, i) => state.rememberScoped(`Merope visits wharf number ${i}.`)),
+		);
 		await state.memory.flushExtractions();
 		expect(prompts).toHaveLength(16);
 		for (const [index, prompt] of prompts.entries()) {
 			expect(prompt).toContain(`Merope visits wharf number ${index}.`);
 		}
-		for (const id of ids) expect(state.getScopedMemory(id)).not.toBeNull();
+		for (const id of ids) expect(await state.getScopedMemory(id)).not.toBeNull();
 	});
 });

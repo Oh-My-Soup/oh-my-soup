@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { type AgentMessage, AppendOnlyContextManager, Tokenizer } from "@oh-my-soup/pi-agent-core";
+import { type AgentMessage, Tokenizer } from "@oh-my-soup/pi-agent-core";
 import { type CompactionSettings, resolveThresholdTokens } from "@oh-my-soup/pi-agent-core/compaction";
 import type { MessageAttribution } from "@oh-my-soup/pi-ai";
 import { inferCopilotInitiator } from "@oh-my-soup/pi-ai/providers/github-copilot-headers";
@@ -319,19 +319,16 @@ describe("important notes request projection", () => {
 		expect(referenceNotes(first)).toEqual(latest);
 		expect(reminders(first)).toHaveLength(0);
 		expect(JSON.stringify(first)).not.toContain("<system-directive>");
-		const appendOnly = new AppendOnlyContextManager();
-		appendOnly.syncMessages(convertToLlm(first));
-		appendOnly.syncMessages(
-			convertToLlm(
-				deliver(context, [...messages, { role: "user", content: "next", timestamp: 3 }], {
-					...options(manager),
-					forceInject: true,
-				}),
-			),
+		const next = convertToLlm(
+			deliver(context, [...messages, { role: "user", content: "next", timestamp: 3 }], {
+				...options(manager),
+				forceInject: true,
+			}),
 		);
-		// The request-only reference (developer role) never enters durable history.
-		expect(appendOnly.log.toMessages().filter(message => message.role === "user")).toHaveLength(2);
-		expect(appendOnly.log.toMessages().filter(message => message.role === "developer")).toHaveLength(1);
+		// The request-only reference (developer role) is projected once, after history; it never enters durable history.
+		expect(next.filter(message => message.role === "user")).toHaveLength(2);
+		expect(next.filter(message => message.role === "developer")).toHaveLength(1);
+		expect(next.at(-1)?.role).toBe("developer");
 		expect(manager.getBranch()).toEqual(branchBefore);
 		expect(messages).toHaveLength(1);
 		manager.branch(beforeUpdate);

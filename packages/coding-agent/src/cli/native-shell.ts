@@ -1,5 +1,5 @@
 /**
- * `oms zsh|bash|sh [args...]`: the pi-shell engine as a process shell, run
+ * `oms zsh|bash|sh [args...]`: the shell engine as a process shell, run
  * in this process through the native `runShellMain`.
  *
  * The argv after `oms` reaches the shell untouched (`oms zsh --help`, `-c`,

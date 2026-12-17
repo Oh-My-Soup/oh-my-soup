@@ -1,6 +1,6 @@
 import type { AgentSession } from "../session/agent-session";
-import type { FileEntry } from "../session/session-entries";
-import { extractSessionInit, type PersistedSessionInit } from "../session/session-manager";
+import type { FileEntry, PersistedSessionInit, SessionInitEntry } from "../session/session-entries";
+import { extractSessionInit } from "../session/session-manager";
 import { getEvalToolSource } from "./eval-tool-provenance";
 
 /** Latest enabled slate; the immutable authority ceiling remains in session_init. */
@@ -33,6 +33,20 @@ export function captureSubagentToolSources(
 	);
 }
 
+function sameNames(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+	if (a === undefined || b === undefined) return a === b;
+	return a.length === b.length && a.every((name, index) => name === b[index]);
+}
+
+function sameToolContract(a: SessionInitEntry, b: SessionInitEntry): boolean {
+	return (
+		sameNames(a.tools, b.tools) &&
+		sameNames(a.toolAllowlist, b.toolAllowlist) &&
+		sameNames(a.mountedTools, b.mountedTools) &&
+		a.deviceOnlyWrite === b.deviceOnlyWrite
+	);
+}
+
 export function readSubagentToolState(
 	entries: readonly FileEntry[],
 	init: PersistedSessionInit | null = extractSessionInit(entries),
@@ -50,6 +64,14 @@ export function readSubagentToolState(
 	};
 	let contractIndex = entries.length - 1;
 	while (contractIndex >= 0 && entries[contractIndex].type !== "session_init") contractIndex--;
+	// A session re-appends its init when its prompt base changes (a tool it loaded mid-run, say);
+	// the same tool contract continues across that copy, so its earlier tool states still apply.
+	for (let index = contractIndex - 1; index >= 0; index--) {
+		const earlier = entries[index];
+		if (earlier.type !== "session_init") continue;
+		if (!sameToolContract(earlier, entries[contractIndex] as SessionInitEntry)) break;
+		contractIndex = index;
+	}
 	for (let index = contractIndex + 1; index < entries.length; index++) {
 		const entry = entries[index];
 		if (entry.type !== "custom" || entry.customType !== SUBAGENT_TOOL_STATE_TYPE) continue;

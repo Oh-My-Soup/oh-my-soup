@@ -12,6 +12,8 @@
  */
 
 import type { CollabStreamPatch } from "./collab-stream";
+import type { RichTextPart } from "./rich-text";
+import type { TspTapeCommand } from "./tsp";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Content blocks
@@ -68,6 +70,8 @@ export interface WireUsage {
 export interface UserMessage {
 	role: "user";
 	content: string | (TextContent | ImageContent)[];
+	/** Structured prompt parts for display and replay. */
+	richText?: readonly RichTextPart[];
 	/** True if the message was injected by the system (e.g. auto-continue). */
 	synthetic?: boolean;
 	/** Unix timestamp in milliseconds. */
@@ -134,12 +138,22 @@ export interface CustomMessageEntry extends EntryBase {
 	display: boolean;
 }
 
+/** Bookkeeping in raw subagent transcripts; not broadcast as live collab entries. */
+export interface CustomEntry extends EntryBase {
+	type: "custom";
+	customType: string;
+	data?: unknown;
+}
+
 export interface CompactionEntry extends EntryBase {
 	type: "compaction";
 	summary: string;
 	shortSummary?: string;
 	firstKeptEntryId: string;
 	tokensBefore: number;
+	tokensAfter?: number;
+	method?: string;
+	warning?: string;
 }
 
 export interface BranchSummaryEntry extends EntryBase {
@@ -163,6 +177,7 @@ export interface ThinkingLevelChangeEntry extends EntryBase {
 export type SessionEntry =
 	| MessageEntry
 	| CustomMessageEntry
+	| CustomEntry
 	| CompactionEntry
 	| BranchSummaryEntry
 	| ModelChangeEntry
@@ -194,7 +209,15 @@ export type AgentEvent =
 	| { type: "tool_execution_end"; toolCallId: string; toolName: string; result: unknown; isError?: boolean }
 	| { type: "notice"; level: "info" | "warning" | "error"; message: string; source?: string }
 	| { type: "auto_compaction_start"; reason: string; action: string }
-	| { type: "auto_compaction_end"; aborted: boolean; willRetry: boolean; errorMessage?: string; skipped?: boolean }
+	| {
+			type: "auto_compaction_end";
+			action?: string;
+			result?: Pick<CompactionEntry, "summary" | "firstKeptEntryId" | "tokensBefore"> & { details?: unknown };
+			aborted: boolean;
+			willRetry: boolean;
+			errorMessage?: string;
+			skipped?: boolean;
+	  }
 	| { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
 	| { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
 	| { type: "thinking_level_changed"; thinkingLevel?: string };
@@ -235,6 +258,12 @@ export interface SessionState {
 	contextUsage?: ContextUsage;
 	participants: Participant[];
 	isAborting?: boolean;
+	/** Texts that, submitted alone, resume the agent instead of prompting; absent from hosts that predate it (`.` and `c`). */
+	continueShortcuts?: string[];
+	/** Whether the host is currently running compaction; absent from hosts that predate it. */
+	isCompacting?: boolean;
+	/** Whether the host currently has an auto-retry in progress (backoff or retried request); absent from hosts that predate it. */
+	isRetrying?: boolean;
 }
 
 export interface AgentSnapshot {
@@ -268,15 +297,43 @@ export interface AgentProgress {
 	/** Intent the model attached to the current call; undefined when that call carried none. */
 	currentToolIntent?: string;
 	currentToolStartMs?: number;
-	recentTools: { tool: string; args: string; argsKey?: string; intent?: string; isError?: boolean; endMs: number }[];
+	/** Slowest finished and oldest running bash invocations, for the Work Tape's highlight. */
+	currentToolCommands?: TspTapeCommand[];
+	recentTools: {
+		tool: string;
+		args: string;
+		argsKey?: string;
+		intent?: string;
+		isError?: boolean;
+		/** Lines an edit call added and removed, by its diff; absent for other calls and failed ones. */
+		added?: number;
+		removed?: number;
+		/** Long-running bash invocation selected from the finished call's trace. */
+		commands?: TspTapeCommand[];
+		endMs: number;
+	}[];
 	recentOutput: string[];
 	toolCount: number;
+	/** Count of assistant requests (assistant message_end events) across the run. Drives the soft request budget guard. */
 	requests: number;
+	/** Cumulative input + output + cacheWrite tokens across all turns. Excludes cacheRead (re-reads cached context every turn, making cumulative sum misleading). */
 	tokens: number;
+	/**
+	 * Current per-turn occupied context: the latest assistant message's
+	 * provider-reported `usage.contextTokens` when present, else its billable
+	 * `totalTokens` minus orchestration tokens (the same accounting session
+	 * compaction uses). This is the number to compare against `contextWindow` —
+	 * what compaction decides on, what the user typically reads as "how full
+	 * is the context". Distinct from `tokens`, which is a lifetime
+	 * billing-volume counter.
+	 */
 	contextTokens?: number;
+	/** Model's context window in tokens, when known. Lets the UI render `<curr>/<window>` gauges. */
 	contextWindow?: number;
+	/** Cumulative billing cost in USD, accumulated incrementally from message_end events. */
 	cost: number;
 	durationMs: number;
+	/** Resolved model display string in the form `<provider>/<id>`, optionally suffixed with `:<thinkingLevel>` when the level was set explicitly. Undefined when the model could not be resolved. */
 	resolvedModel?: string;
 }
 
@@ -318,6 +375,8 @@ export type CollabUiRequestDraft =
 			checkedIndices?: number[];
 			markableCount?: number;
 			helpText?: string;
+			/** The select asks for a permission (a tool approval, a settings change), not an answer. */
+			approval?: boolean;
 	  }
 	| {
 			kind: "editor";
@@ -389,6 +448,18 @@ export interface CollabCompletion {
  */
 export type CollabCommandStatus = "done" | "prompt" | "cancelled" | "error";
 
+/**
+ * The file a host read a transcript from, as decimal strings of its exact `stat` values. A full
+ * rewrite renames a new file over the transcript's path, so the identity changes; an append keeps it.
+ * A value the host's file system does not report is left out.
+ */
+export interface TranscriptFileIdentity {
+	dev?: string;
+	ino?: string;
+	/** Birth time in nanoseconds since the epoch. */
+	birthtimeNs?: string;
+}
+
 export type GuestFrame =
 	| {
 			t: "hello";
@@ -403,12 +474,30 @@ export type GuestFrame =
 			 */
 			writeToken?: string;
 	  }
-	| { t: "prompt"; text: string; images?: ImageContent[] }
+	/** `followUp`: wait for the running turn to finish instead of steering it (the TUI's Ctrl+Enter). */
+	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true }
 	| { t: "ui-response"; reqId: number; value?: CollabUiResponseValue }
 	| { t: "abort" }
+	/** The `.`/`c` continue shortcut: resume the agent, interrupting a running turn first. */
+	| { t: "resume" }
+	/** Empty Enter: interrupt a run that has queued input and continue it with that input. */
+	| { t: "deliver-queue" }
 	| { t: "agent-cmd"; cmd: "chat" | "kill" | "revive"; agentId: string; text?: string }
-	/** Native guests only (Agent Hub). Answered by `transcript`. */
-	| { t: "fetch-transcript"; reqId: number; agentId: string; fromByte: number }
+	/**
+	 * Native guests only (Agent Hub). Answered by `transcript`.
+	 * `file`: the identity an earlier `transcript` reply named, sent with each read that continues from
+	 * it. When the transcript is now another file, the host answers `text: ""`, `newSize: 0`.
+	 * `atRecordStart`: a whole record the guest read ends right before `fromByte`. The host answers the
+	 * same way when none ends there any more (the transcript was rewritten).
+	 */
+	| {
+			t: "fetch-transcript";
+			reqId: number;
+			agentId: string;
+			fromByte: number;
+			atRecordStart?: true;
+			file?: TranscriptFileIdentity;
+	  }
 	| { t: "fetch-transcript-page"; reqId: number; agentId: string; cursor: TranscriptCursor }
 	| { t: "fetch-history"; reqId: number; cursor: HistoryCursor }
 	/**
@@ -477,9 +566,10 @@ export type HostFrame =
 	 * first line start at or after `fromByte`, bounded like a `transcript-page`
 	 * (a line too large to send becomes a placeholder entry), and `newSize` is the
 	 * next offset base. A `fromByte` at or past the end returns no text and the
-	 * file size.
+	 * file size. `file`: the identity of the file read, absent on an error or a
+	 * start-over (`text: ""`, `newSize: 0` for a `file`/`atRecordStart` mismatch).
 	 */
-	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string }
+	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string; file?: TranscriptFileIdentity }
 	/**
 	 * Targeted reply to fetch-transcript-page. `text` is the complete JSONL lines
 	 * in `[startByte, endByte)`, except that a line too large to send is replaced
@@ -538,6 +628,12 @@ export const COLLAB_PROTO = 5;
 /** Parameter key used for intent tracing (e.g. prompt explanation/reasoning) */
 export const INTENT_FIELD = "i";
 
+/** Activity label before the first colon-space in a tool intent; preserves bare labels and embedded URL or file:line references. */
+export function toolIntentLabel(intent: string): string {
+	const separator = intent.search(/:(?=\s|$)/);
+	return separator > 0 ? intent.slice(0, separator).trim() || intent : intent;
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Envelope & link constants
 // ═══════════════════════════════════════════════════════════════════════════
@@ -587,6 +683,152 @@ export interface ParsedCollabLink {
 	writeToken?: Uint8Array;
 }
 
+// Link format: ws(s)://<host[:port]>/<relay-prefix>/r/<roomId>.<base64url-32-byte-key>
+const ROOM_PATH_RE = /^(.*)\/r\/([A-Za-z0-9_-]{10,64})(?:\.([A-Za-z0-9_-]+))?$/;
+const BARE_LINK_RE = /^([A-Za-z0-9_-]{10,64})[#.]([A-Za-z0-9_-]+)$/;
+const B64URL_RE = /^[A-Za-z0-9_-]+$/;
+
+/** Unpadded base64url through btoa, so browsers and Bun share one codec. */
+export function encodeBase64Url(bytes: Uint8Array): string {
+	let binary = "";
+	for (const byte of bytes) binary += String.fromCharCode(byte);
+	return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+
+/** Bytes of unpadded base64url text, or `null` when it is not base64url. */
+export function decodeBase64Url(text: string): Uint8Array | null {
+	if (!B64URL_RE.test(text)) return null;
+	const base64 = text.replaceAll("-", "+").replaceAll("_", "/");
+	const padded = base64.length % 4 === 0 ? base64 : base64 + "=".repeat(4 - (base64.length % 4));
+	let binary: string;
+	try {
+		binary = atob(padded);
+	} catch {
+		return null;
+	}
+	const out = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+	return out;
+}
+
+/** A fresh room id: `ROOM_ID_BYTES` random bytes as unpadded base64url. */
+export function generateRoomId(): string {
+	const bytes = new Uint8Array(ROOM_ID_BYTES);
+	crypto.getRandomValues(bytes);
+	return encodeBase64Url(bytes);
+}
+
+/** Normalize a relay base URL (ws/wss/http/https) into a ws/wss URL, preserving its path, or return an error. */
+export function normalizeRelayBaseUrl(relayUrl: string): { baseUrl: string } | { error: string } {
+	let url: URL;
+	try {
+		url = new URL(relayUrl);
+	} catch {
+		return { error: `Invalid relay URL: ${relayUrl}` };
+	}
+	let scheme: string;
+	switch (url.protocol) {
+		case "wss:":
+		case "https:":
+			scheme = "wss:";
+			break;
+		case "ws:":
+		case "http:":
+			scheme = "ws:";
+			break;
+		default:
+			return { error: `Unsupported relay URL scheme: ${url.protocol}` };
+	}
+	const port = url.port ? `:${url.port}` : "";
+	const path = url.pathname.replace(/\/+$/, "");
+	return { baseUrl: `${scheme}//${url.hostname}${port}${path}` };
+}
+
+/**
+ * Render the shareable link. Compact forms: the default relay collapses to
+ * `<roomId>.<key>`, other wss relays drop the scheme (`host[:port]/prefix/r/…`);
+ * ws:// links keep their full URL so parsing cannot mis-infer wss.
+ *
+ * The room secret is dot-joined (`<roomId>.<key>`) rather than `#`-joined:
+ * RFC 3986 forbids a raw `#` inside a fragment, so strict URL stacks (macOS
+ * Foundation behind terminal click-to-open) percent-encode a second `#` to
+ * `%23` and break the link. Parsers still accept the legacy `#` form and the
+ * mangled `%23` form.
+ *
+ * Full links append the write token to the key
+ * (`base64url(key ∥ writeToken)`); read-only (view) links carry the bare
+ * 32-byte key, which is also the pre-token link format.
+ */
+export function formatCollabLink(relayUrl: string, roomId: string, key: Uint8Array, writeToken?: Uint8Array): string {
+	const normalized = normalizeRelayBaseUrl(relayUrl);
+	if ("error" in normalized) throw new Error(normalized.error);
+	let secret = key;
+	if (writeToken) {
+		secret = new Uint8Array(key.byteLength + writeToken.byteLength);
+		secret.set(key, 0);
+		secret.set(writeToken, key.byteLength);
+	}
+	const keyText = encodeBase64Url(secret);
+	if (normalized.baseUrl === DEFAULT_RELAY_URL) return `${roomId}.${keyText}`;
+	const compact = normalized.baseUrl.startsWith("wss://")
+		? normalized.baseUrl.slice("wss://".length)
+		: normalized.baseUrl;
+	return `${compact}/r/${roomId}.${keyText}`;
+}
+
+/**
+ * Parse any link form {@link formatCollabLink} produces, plus the legacy `#`-joined
+ * and `%23`-mangled forms and http(s) deep links carrying a collab link in the
+ * fragment. Returns the relay URL, room id, key and optional write token, or
+ * `{ error }` describing why the link is not usable.
+ */
+export function parseCollabLink(link: string): ParsedCollabLink | { error: string } {
+	// Lenient input: terminals that open OSC 8 links through strict URL stacks
+	// (macOS Foundation) percent-encode the legacy second `#` to `%23`.
+	let text = link.trim().replace(/%23/gi, "#");
+	// Bare `<roomId>.<key>` (legacy `<roomId>#<key>`) → default relay.
+	const bare = BARE_LINK_RE.exec(text);
+	if (bare) text = `${DEFAULT_RELAY_URL}/r/${bare[1]}.${bare[2]}`;
+	// Infer wss only when the outer URL has no scheme (fragments may contain ws://).
+	else if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(text)) text = `wss://${text}`;
+	let url: URL;
+	try {
+		url = new URL(text);
+	} catch {
+		return { error: `Invalid collab link: ${link}` };
+	}
+	if ((url.protocol === "http:" || url.protocol === "https:") && url.hash) {
+		const inner = url.hash.startsWith("#") ? url.hash.slice(1) : url.hash;
+		const parsed = parseCollabLink(inner);
+		if (!("error" in parsed)) return parsed;
+	}
+	const match = ROOM_PATH_RE.exec(url.pathname);
+	const normalized = normalizeRelayBaseUrl(`${url.origin}${match?.[1] ?? ""}`);
+	if ("error" in normalized) return normalized;
+	if (!match) {
+		// Non-http(s) deep links may also carry a complete collab link in the
+		// fragment. http(s) links are handled once above so invalid fragments
+		// fall through to direct relay validation instead of double-recursing.
+		const inner = url.hash.startsWith("#") ? url.hash.slice(1) : url.hash;
+		if (inner && url.protocol !== "http:" && url.protocol !== "https:") return parseCollabLink(inner);
+		return { error: "Collab link must contain a /r/<roomId> path" };
+	}
+	const roomId = match[2]!;
+	// Key rides dot-joined in the path (`/r/<roomId>.<key>`); legacy links
+	// carry it in the fragment (`/r/<roomId>#<key>`).
+	const fragment = match[3] ?? (url.hash.startsWith("#") ? url.hash.slice(1) : url.hash);
+	if (!fragment) {
+		return { error: "Collab link is missing the <key> part" };
+	}
+	const secret = decodeBase64Url(fragment);
+	if (!secret || (secret.byteLength !== ROOM_KEY_BYTES && secret.byteLength !== ROOM_KEY_BYTES + WRITE_TOKEN_BYTES)) {
+		return { error: "Collab link key must be 32 (view) or 48 (full) base64url bytes" };
+	}
+	const key = secret.subarray(0, ROOM_KEY_BYTES);
+	const writeToken = secret.byteLength > ROOM_KEY_BYTES ? secret.subarray(ROOM_KEY_BYTES) : undefined;
+	return { wsUrl: `${normalized.baseUrl}/r/${roomId}`, roomId, key, writeToken };
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Relay control messages (TEXT JSON, unencrypted, no session data)
 // ═══════════════════════════════════════════════════════════════════════════
@@ -610,7 +852,9 @@ export const COLLAB_RELAY_CLOSE_REASONS: Record<number, string> = {
 	4029: "room is full",
 };
 
+export * from "./rich-text";
 export * from "./shell-trace";
 export * from "./shell-viz";
+export * from "./spotlight";
 export * from "./stream";
 export * from "./tsp";

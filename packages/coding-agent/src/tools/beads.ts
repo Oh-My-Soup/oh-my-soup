@@ -10,7 +10,6 @@ import type {
 	AgentToolUpdateCallback,
 	ToolApprovalDecision,
 } from "@oh-my-soup/pi-agent-core";
-import { Text } from "@oh-my-soup/pi-tui";
 import { prompt, untilAborted } from "@oh-my-soup/pi-utils";
 import { NativeBeadsGraphIndexer, type GraphIndexProgress, type GraphIndexResult } from "../beads/graph/indexer";
 import { NativeBeadsGraphStore } from "../beads/graph/store";
@@ -22,10 +21,7 @@ import {
 } from "../beads/repository";
 import { syncNativeBeads } from "../beads/sync";
 import type { BeadsIssue, BeadsStats } from "../beads/types";
-import type { RenderResultOptions } from "../extensibility/custom-tools/types";
-import type { Theme } from "@oh-my-soup/pi-tui/theme";
 import beadsDescription from "../prompts/tools/beads.md" with { type: "text" };
-import { formatMoreItems, framedToolCard, renderStatusLine } from "@oh-my-soup/pi-tui/render";
 import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
 import { ToolError } from "./tool-errors";
@@ -667,53 +663,3 @@ export class BeadsTool implements AgentTool<typeof beadsSchema, BeadsToolDetails
 		}
 	}
 }
-
-const RENDER_LINE_CAP = 12;
-
-export const beadsToolRenderer = {
-	renderCall(args: unknown, options: RenderResultOptions, uiTheme: Theme) {
-		const meta: string[] = [];
-		const op = readStringField(args, "op");
-		const id = readStringField(args, "id");
-		const title = readStringField(args, "title");
-		if (op) meta.push(op);
-		if (id) meta.push(id);
-		if (title) meta.push(title);
-		const header = renderStatusLine(
-			{ icon: "pending", spinnerFrame: options?.spinnerFrame, title: "Beads", meta },
-			uiTheme,
-		);
-		return new Text(header, 0, 0);
-	},
-
-	renderResult(
-		result: { content: Array<{ type: string; text?: string }>; details?: BeadsToolDetails; isError?: boolean },
-		_options: RenderResultOptions,
-		uiTheme: Theme,
-		args?: unknown,
-	) {
-		const op = result.details?.op ?? readStringField(args, "op");
-		const meta = op ? [op] : [];
-		if (result.isError) {
-			const errorText = result.content?.find(entry => entry.type === "text")?.text ?? "beads operation failed";
-			const header = renderStatusLine({ icon: "error", title: "Beads", meta }, uiTheme);
-			return framedToolCard(uiTheme, () => ({
-				header,
-				phase: "error",
-				sections: [{ content: errorText.split("\n") }],
-				applyBg: false,
-			}));
-		}
-		const text = result.content?.find(entry => entry.type === "text")?.text ?? "";
-		const lines = result.details?.graph ? formatGraphDetails(result.details.graph).split("\n") : text.split("\n");
-		const visible = lines.slice(0, RENDER_LINE_CAP);
-		if (lines.length > visible.length) visible.push(formatMoreItems(lines.length - visible.length, "line"));
-		const header = renderStatusLine({ icon: "done", title: "Beads", meta }, uiTheme);
-		return framedToolCard(uiTheme, () => ({
-			header,
-			phase: "success",
-			sections: [{ content: visible }],
-			applyBg: false,
-		}));
-	},
-};

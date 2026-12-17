@@ -16,6 +16,10 @@ import {
 	getUpdateStateDir,
 	isCompiledBinary,
 	isEnoent,
+	isRecord,
+	logger,
+	pathIsWithinLexical,
+	ptree,
 	VERSION,
 	WhichCachePolicy,
 } from "@oh-my-soup/pi-utils";
@@ -23,7 +27,6 @@ import chalk from "@oh-my-soup/pi-utils/chalk";
 import { type FileLockHandle, tryAcquireFileLock, withFileLock } from "@oh-my-soup/pi-utils/file-lock";
 import { $ } from "bun";
 import { Settings, settings } from "../config/settings";
-import { theme } from "@oh-my-soup/pi-tui/theme";
 import {
 	isTimeoutError,
 	isUnsupportedProxyError,
@@ -31,10 +34,13 @@ import {
 	withTimeoutSignal,
 } from "../utils/fetch-timeout";
 import { BUILD_DOWNLOAD_TIMEOUT_MS, downloadBuildFile } from "./build-service";
-import { managedInstallName } from "./managed-install";
+import { isSourceCheckout, managedInstallName } from "./managed-install";
 import { DEFAULT_NPM_REGISTRY, loadNpmRegistryResolver } from "./npm-registry";
 
 import { cfgUpdateChannel } from "../modes/settings";
+import { currentTheme } from "@oh-my-soup/pi-tui/theme/runtime";
+
+export { isSourceCheckout };
 
 const REPO = "Oh-My-Soup/oh-my-soup";
 const PACKAGE = "@oh-my-soup/pi-coding-agent";
@@ -43,6 +49,7 @@ const MISE_TOOL = "github:pickpocket/oh-my-soup";
 const NIX_STORE_DIR = "/nix/store";
 const GITHUB_API = "https://api.github.com";
 const RELEASE_METADATA_TIMEOUT_MS = 30_000;
+const UPDATE_PROBE_TIMEOUT_MS = 10_000;
 
 /**
  * Core native addon package. Bumped in lock-step with {@link PACKAGE} so the
@@ -166,9 +173,6 @@ export async function resolveGitHubTokenForTest(
 	} = {},
 ): Promise<string | undefined> {
 	return resolveGitHubToken(options);
-}
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null;
 }
 
 /**
@@ -468,29 +472,6 @@ export interface BinaryReplacementOptions {
 	verifyInstalledVersion: (expectedVersion: string) => Promise<InstalledVersionVerification>;
 }
 
-/**
- * Parse update subcommand arguments.
- * Returns undefined if not an update command.
- */
-export function parseUpdateArgs(
-	args: string[],
-): { force: boolean; check: boolean; plugins: boolean; channel?: UpdateChannel } | undefined {
-	if (args.length === 0 || args[0] !== "update") {
-		return undefined;
-	}
-
-	const canary = args.includes("--canary");
-	const stable = args.includes("--stable");
-	if (canary && stable) throw new Error("--canary and --stable are mutually exclusive");
-
-	return {
-		force: args.includes("--force") || args.includes("-f"),
-		check: args.includes("--check") || args.includes("-c"),
-		plugins: args.includes("--plugins") || args.includes("-l"),
-		channel: canary ? "canary" : stable ? "stable" : undefined,
-	};
-}
-
 async function getBunGlobalBinDir(): Promise<string | undefined> {
 	if (!$which("bun")) return undefined;
 	try {
@@ -571,16 +552,6 @@ function tryRealpath(p: string): string | undefined {
 }
 
 /**
- * Whether this oms runs from a source checkout (the dev launcher or a `bun link` of
- * `src/cli.ts`) rather than a compiled binary or a package-manager install, which
- * always lives under `node_modules`. Checkouts update through git, so update
- * prompts are noise there.
- */
-export function isSourceCheckout(): boolean {
-	return !isCompiledBinary() && !import.meta.dir.split(path.sep).includes("node_modules");
-}
-
-/**
  * Whether the running oms may install its own updates: not a source checkout
  * (git updates it), not kept by a managing app (Tern updates its oms itself),
  * and not in the Nix store. Judged from the running build alone, without the
@@ -623,8 +594,7 @@ function bunShimMarkerPath(launcherPath: string): string {
 function isPathInDirectoryLexical(filePath: string, directoryPath: string): boolean {
 	const normalizedPath = normalizePathForComparison(path.resolve(filePath));
 	const normalizedDirectory = normalizePathForComparison(path.resolve(directoryPath));
-	const relativePath = path.relative(normalizedDirectory, normalizedPath);
-	return relativePath === "" || (!relativePath.startsWith("..") && !path.isAbsolute(relativePath));
+	return pathIsWithinLexical(normalizedDirectory, normalizedPath);
 }
 
 function isPathInDirectory(filePath: string, directoryPath: string): boolean {
@@ -669,7 +639,7 @@ function isManagerOwnedBinEntry(linkTarget: string | undefined, nodeModulesDir: 
 
 type UpdateMethod = "brew" | "mise" | "nix" | "bun" | "npm" | "binary";
 
-interface UpdateMethodResolutionOptions {
+export interface UpdateMethodResolutionOptions {
 	homebrewPrefix?: string;
 	miseBinDirs?: readonly string[];
 	miseDataDir?: string;
@@ -1351,7 +1321,7 @@ export async function verifyInstalledVersion(expectedVersion: string): Promise<I
 }
 
 function printVerifiedVersion(expectedVersion: string, binaryPath?: string): void {
-	const icon = theme?.status?.success ?? "✔";
+	const icon = currentTheme().symbols.symbol("status.success");
 	const location = binaryPath ? ` at ${binaryPath}` : "";
 	console.log(chalk.green(`\n${icon} Updated to ${expectedVersion}${location}`));
 }
@@ -1363,21 +1333,32 @@ function formatVerificationFailure(result: InstalledVersionVerification, expecte
 	return `could not verify updated version${result.path ? ` at ${result.path}` : ""}`;
 }
 
-/**
- * Print post-update verification result.
- */
-function printVerificationResult(result: InstalledVersionVerification, expectedVersion: string): void {
+/** Publish extension assets from a verified launcher, not from the process that updated it. */
+export async function syncRelayAfterVerifiedUpdate(launcher: string | undefined): Promise<void> {
+	if (!launcher) return;
+	try {
+		const result = await $`${launcher} browser-relay sync`.quiet().nothrow();
+		if (result.exitCode !== 0) {
+			logger.warn("browser relay sync after update failed", {
+				launcher,
+				exitCode: result.exitCode,
+				error: result.stderr.toString().trim(),
+			});
+		}
+	} catch (error) {
+		logger.warn("browser relay sync after update failed", { launcher, error: String(error) });
+	}
+}
+
+/** Report verification and publish assets only when the requested installed version was confirmed. */
+async function finishVerifiedUpdate(result: InstalledVersionVerification, expectedVersion: string): Promise<void> {
 	if (result.ok) {
 		printVerifiedVersion(expectedVersion, result.path);
+		await syncRelayAfterVerifiedUpdate(result.path);
 		return;
 	}
 	console.log(chalk.yellow(`\nWarning: ${formatVerificationFailure(result, expectedVersion)}`));
 	console.log(chalk.yellow(`You may need to reinstall: ${installerHint()}`));
-}
-
-/** Verify the PATH-resolved launcher and print the outcome. */
-async function printVerification(expectedVersion: string): Promise<void> {
-	printVerificationResult(await verifyInstalledVersion(expectedVersion), expectedVersion);
 }
 
 async function unlinkIfExists(filePath: string): Promise<void> {
@@ -1385,6 +1366,42 @@ async function unlinkIfExists(filePath: string): Promise<void> {
 		await fs.promises.unlink(filePath);
 	} catch (err) {
 		if (!isEnoent(err)) throw err;
+	}
+}
+
+/**
+ * lsof's mount-table warning for a filesystem it cannot stat, e.g. an unreachable
+ * Time Machine SMB share: `lsof: WARNING: can't stat() smbfs file system /Volumes/x`,
+ * followed by indented detail lines. lsof prints it for every query on that host.
+ */
+const LSOF_UNSTATTABLE_MOUNT = /^lsof: WARNING: can't stat\(\) \S+ file system (.+)$/;
+
+/**
+ * Best-effort image-use probe on macOS. Errors and warnings retain the file, except
+ * stat warnings for mounts that do not hold it: those say nothing about its users.
+ */
+async function executableAppearsUnused(filePath: string): Promise<boolean> {
+	try {
+		// Unlike -t, +w keeps lsof's diagnostics enabled.
+		const result = await ptree.exec(["/usr/sbin/lsof", "+w", "--", filePath], {
+			timeout: UPDATE_PROBE_TIMEOUT_MS,
+			allowNonZero: true,
+			stderr: "full",
+		});
+		if (result.exitCode !== 1 || result.stdout.length > 0) return false;
+		if (result.stderr.length === 0) return true;
+		// Never realpath the mounts: stat on an unreachable share can block.
+		const target = await fs.promises.realpath(filePath);
+		let warned = false;
+		for (const line of result.stderr.trimEnd().split("\n")) {
+			if (warned && /^\s/.test(line)) continue;
+			const mount = LSOF_UNSTATTABLE_MOUNT.exec(line)?.[1];
+			if (mount === undefined || pathIsWithinLexical(mount, target)) return false;
+			warned = true;
+		}
+		return true;
+	} catch {
+		return false;
 	}
 }
 
@@ -1406,19 +1423,8 @@ async function removeBackupBestEffort(filePath: string): Promise<boolean> {
 	// macOS only, `.bak` only: a `.new` temp file is a download in progress,
 	// never an installed image, and Windows/Linux locking is already handled by
 	// the swallow below — so both stay ungated.
-	if (process.platform === "darwin" && filePath.endsWith(".bak")) {
-		// `/usr/sbin/lsof -t` prints the PIDs holding the file; exit 1 with
-		// empty stdout and stderr is the only result that proves the file is
-		// unused. Live users, a missing lsof, or diagnostics on stderr all
-		// retain the file for a later sweep.
-		let provenUnused = false;
-		try {
-			const result = await $`/usr/sbin/lsof -t -- ${filePath}`.quiet().nothrow();
-			provenUnused = result.exitCode === 1 && result.stdout.length === 0 && result.stderr.length === 0;
-		} catch {
-			// lsof missing or failed to spawn — retain conservatively.
-		}
-		if (!provenUnused) return false;
+	if (process.platform === "darwin" && filePath.endsWith(".bak") && !(await executableAppearsUnused(filePath))) {
+		return false;
 	}
 	try {
 		await fs.promises.unlink(filePath);
@@ -1649,6 +1655,121 @@ export function buildHomebrewUpdateArgs(force: boolean): string[] {
 }
 
 /**
+ * On macOS, running sessions still need their original executable path for TCC.
+ * Suppress Homebrew's automatic cleanup for this install only; user-run cleanup
+ * and forced same-version reinstalls can still remove a running executable.
+ */
+export function buildHomebrewUpdateEnv(
+	base: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+	return process.platform === "darwin" ? { ...base, HOMEBREW_NO_INSTALL_CLEANUP: "1" } : base;
+}
+
+interface HomebrewInventory {
+	linked: string;
+	versions: Set<string>;
+}
+
+async function probeHomebrew(brew: string, ...args: string[]): Promise<ptree.ExecResult> {
+	return ptree.exec([brew, ...args], {
+		timeout: UPDATE_PROBE_TIMEOUT_MS,
+		allowNonZero: true,
+		stderr: "full",
+	});
+}
+
+async function readHomebrewInventory(brew: string): Promise<HomebrewInventory | undefined> {
+	const result = await probeHomebrew(brew, "info", "--json=v2", HOMEBREW_FORMULA);
+	if (!result.ok) return undefined;
+	const data: unknown = JSON.parse(result.stdout);
+	if (!isRecord(data) || !Array.isArray(data.formulae) || data.formulae.length !== 1) return undefined;
+	const formula: unknown = data.formulae[0];
+	if (!isRecord(formula) || formula.full_name !== HOMEBREW_FORMULA || !Array.isArray(formula.installed)) {
+		return undefined;
+	}
+	const versions = new Set<string>();
+	for (const entry of formula.installed as unknown[]) {
+		if (!isRecord(entry) || typeof entry.version !== "string") return undefined;
+		const version = entry.version;
+		if (
+			!version ||
+			version === "." ||
+			version === ".." ||
+			path.basename(version) !== version ||
+			versions.has(version)
+		) {
+			return undefined;
+		}
+		versions.add(version);
+	}
+	const linked = formula.linked_keg;
+	return typeof linked === "string" && versions.has(linked) ? { linked, versions } : undefined;
+}
+
+async function homebrewRackMatches(rack: string, versions: Set<string>): Promise<boolean> {
+	let count = 0;
+	for (const entry of await fs.promises.readdir(rack, { withFileTypes: true })) {
+		if (entry.isSymbolicLink()) return false;
+		if (!entry.isDirectory()) continue;
+		if (!versions.has(entry.name)) return false;
+		count++;
+	}
+	return count === versions.size;
+}
+
+/**
+ * Reclaim earlier Homebrew kegs before a new upgrade. The public cleanup command
+ * works on the entire formula, so every non-linked keg must appear unused.
+ * Homebrew owns eligibility and deletion; uncertainty leaves all kegs intact.
+ * The probes cannot make external brew commands or explicit old-path launches atomic.
+ */
+export async function cleanupUnusedHomebrewKegs(brewPath?: string): Promise<void> {
+	if (process.platform !== "darwin") return;
+	const brew = brewPath ?? $which("brew");
+	if (!brew) return;
+	try {
+		const inventory = await readHomebrewInventory(brew);
+		if (!inventory || inventory.versions.size < 2) return;
+
+		// brew config reports effective non-default env settings after loading
+		// brew.env. It is diagnostic output, not JSON; unknown formats fail closed.
+		const config = await probeHomebrew(brew, "config");
+		if (
+			!config.ok ||
+			!/^HOMEBREW_VERSION: \S+/m.test(config.stdout) ||
+			!/^HOMEBREW_PREFIX: \S+/m.test(config.stdout) ||
+			/^HOMEBREW_NO_INSTALL_CLEANUP:/m.test(config.stdout)
+		) {
+			return;
+		}
+		// Explicit formula exclusions are enforced by brew cleanup itself.
+		const cellar = await probeHomebrew(brew, "--cellar", HOMEBREW_FORMULA);
+		if (!cellar.ok) return;
+		const rack = cellar.stdout.trim();
+		if (!path.isAbsolute(rack) || !(await homebrewRackMatches(rack, inventory.versions))) return;
+		for (const version of inventory.versions) {
+			const image = path.join(rack, version, "bin", APP_NAME);
+			if (!(await Bun.file(image).exists())) return;
+			if (version !== inventory.linked && !(await executableAppearsUnused(image))) return;
+		}
+
+		// A manager operation may have changed the linked keg during the probes.
+		const latest = await readHomebrewInventory(brew);
+		if (!latest || latest.linked !== inventory.linked || latest.versions.size !== inventory.versions.size) return;
+		for (const version of latest.versions) {
+			if (!inventory.versions.has(version)) return;
+		}
+		if (!(await homebrewRackMatches(rack, latest.versions))) return;
+		console.log(chalk.dim("Cleaning unused Homebrew versions..."));
+		const exitCode = await runInstaller([brew, "cleanup", HOMEBREW_FORMULA]);
+		if (exitCode !== 0) logger.debug("Homebrew cleanup did not complete", { exitCode });
+	} catch {
+		// Cleanup is best-effort housekeeping, not an upgrade prerequisite.
+		logger.debug("Homebrew cleanup skipped after a failed probe or command");
+	}
+}
+
+/**
  * Build the attended mise update command.
  *
  * `--before 0s` overrides global and per-tool release-age settings for this
@@ -1800,7 +1921,7 @@ export async function migrateRenamedInstall(release: ReleaseInfo, steps: RenameM
 			`${formatVerificationFailure(verification, release.version)}; reinstall with: ${installerHint()}`,
 		);
 	}
-	printVerifiedVersion(release.version);
+	await finishVerifiedUpdate(verification, release.version);
 }
 
 /** Older bun releases predate `--minimum-release-age` and reject unknown flags, so probe the installed help output before passing it. */
@@ -1950,7 +2071,7 @@ export async function updateViaManager(
 	const launcherNeedsRepair = !result.ok && (launcherIsBroken || launcherIsOlder);
 	if (!launcherNeedsRepair) {
 		if (installError) throw installError;
-		printVerificationResult(result, release.version);
+		await finishVerifiedUpdate(result, release.version);
 		return result.actual ?? release.version;
 	}
 	if (!launcherPath) {
@@ -1983,15 +2104,16 @@ async function updateViaHomebrew(expectedVersion: string, force: boolean): Promi
 	if (updateExitCode !== 0) {
 		throw new Error(`brew update failed with exit code ${updateExitCode}`);
 	}
+	if (!force) await cleanupUnusedHomebrewKegs();
 
 	console.log(chalk.dim("Updating via Homebrew..."));
 	const args = buildHomebrewUpdateArgs(force);
-	const exitCode = await runInstaller(["brew", ...args]);
+	const exitCode = await runInstaller(["brew", ...args], buildHomebrewUpdateEnv());
 	if (exitCode !== 0) {
 		throw new Error(`brew ${args[0]} failed with exit code ${exitCode}`);
 	}
 
-	await printVerification(expectedVersion);
+	await finishVerifiedUpdate(await verifyInstalledVersion(expectedVersion), expectedVersion);
 }
 
 async function updateViaMise(expectedVersion: string, force: boolean): Promise<void> {
@@ -2013,7 +2135,7 @@ async function updateViaMise(expectedVersion: string, force: boolean): Promise<v
 		}
 	}
 
-	await printVerification(expectedVersion);
+	await finishVerifiedUpdate(await verifyInstalledVersion(expectedVersion), expectedVersion);
 }
 
 // Monotonic within this process so two updates started in the same millisecond
@@ -2103,7 +2225,7 @@ export async function updateViaBinaryAt(
 		await sweepStaleUpdateArtifacts(targetPath);
 		return result;
 	});
-	printVerifiedVersion(asset.version, verification.path ?? targetPath);
+	await finishVerifiedUpdate({ ...verification, path: verification.path ?? targetPath }, asset.version);
 	console.log(chalk.dim(`Restart ${APP_NAME} to use the new version`));
 	return asset.version;
 }
@@ -2179,11 +2301,12 @@ export async function updateViaShimTakeover(
 	// Serialize the launcher swap and artifact sweep so two overlapping updates
 	// never retire the same shims or reclaim a live run's backup before its
 	// verification can roll it back.
-	await withFileLock(exePath, async () => {
+	const verification = await withFileLock(exePath, async () => {
 		console.log(chalk.dim(`Installing ${APP_NAME}.exe beside the script launcher...`));
 		const retired: Array<{ launcher: string; backup: string }> = [];
+		let installed: InstalledVersionVerification;
 		try {
-			await replaceBinaryForUpdate({
+			installed = await replaceBinaryForUpdate({
 				targetPath: exePath,
 				tempPath,
 				backupPath,
@@ -2245,6 +2368,7 @@ export async function updateViaShimTakeover(
 		for (const ext of [".exe", "", ".cmd", ".ps1", ".bat"]) {
 			await sweepStaleUpdateArtifacts(path.join(launcherDir, `${APP_NAME}${ext}`));
 		}
+		return installed;
 	});
 	for (const { launcher } of forwarded) {
 		console.log(chalk.dim(`Converted ${launcher} to a forwarder (it could not be removed).`));
@@ -2256,7 +2380,7 @@ export async function updateViaShimTakeover(
 			),
 		);
 	}
-	printVerifiedVersion(asset.version);
+	await finishVerifiedUpdate({ ...verification, path: verification.path ?? exePath }, asset.version);
 	console.log(chalk.dim(`Restart ${APP_NAME} to use the new version`));
 	return asset.version;
 }
@@ -2347,12 +2471,18 @@ function acquireInstallLock(): FileLockHandle {
 /**
  * Print how the offered `version` relates to the running build. Returns false
  * when there is nothing to install: not newer, and neither `--force` nor a
- * channel switch asks for it.
+ * channel switch asks for it. `--force` reinstalls the running version but never
+ * moves to an older one: an update server offering one is either stale or
+ * replaying an old (validly signed) release; only a channel switch downgrades.
  */
 function announceOffer(version: string, request: UpdateRequest): boolean {
 	const comparison = compareVersions(version, VERSION);
+	if (comparison < 0 && request.force && !request.isChannelSwitch) {
+		console.log(chalk.yellow(`Not downgrading to ${version}: the running ${VERSION} is newer`));
+		return false;
+	}
 	if (comparison <= 0 && !request.force && !request.isChannelSwitch) {
-		const icon = theme?.status?.success ?? "✔";
+		const icon = currentTheme().symbols.symbol("status.success");
 		console.log(chalk.green(`${icon} Already up to date`));
 		return false;
 	}
@@ -2551,29 +2681,4 @@ export async function runUpdateCommand(opts: UpdateOptions): Promise<UpdateOutco
 	} finally {
 		lock?.release();
 	}
-}
-
-/**
- * Print update command help.
- */
-export function printUpdateHelp(): void {
-	console.log(`${chalk.bold(`${APP_NAME} update`)} - Check for and install updates
-
-${chalk.bold("Usage:")}
-  ${APP_NAME} update [options]
-
-${chalk.bold("Options:")}
-  -c, --check     Check for updates without installing
-  -f, --force     Force reinstall even if up to date
-  -l, --plugins   Update installed plugins
-  --canary        Switch to the canary channel and update
-  --stable        Switch back to the stable channel
-
-${chalk.bold("Examples:")}
-  ${APP_NAME} update              Update to latest version
-  ${APP_NAME} update --check      Check if updates are available
-  ${APP_NAME} update --force      Force reinstall
-  ${APP_NAME} update -l           Update installed plugins
-  ${APP_NAME} update --canary    Switch to the canary channel and update
-`);
 }

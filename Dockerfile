@@ -22,7 +22,7 @@
 #     FROM ${PI_BASE} AS pi-base
 ###############################################################################
 
-ARG BUN_VERSION=1.4.4
+ARG BUN_VERSION=1.4.5
 
 ############################
 # 1) natives-builder — Rust + Bun → pi_natives.linux-<arch>.node (local cargo)
@@ -95,7 +95,7 @@ RUN set -eux; \
       | git cat-file --batch-check > /out/natives-seed/trees.txt; \
     rm -rf /tmp/native-key.git
 
-# Layer 4 — compile pi-natives to a Linux N-API addon. Persistent caches keep
+# Layer 4 — compile oms-natives to a Linux N-API addon. Persistent caches keep
 # repeat builds incremental: cargo's package index + git-deps (CARGO_HOME is
 # /usr/local/cargo in the rust image, not ~/.cargo) + the workspace target dir.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -173,7 +173,7 @@ RUN curl -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh \
     && rm -rf /usr/local/rustup-bootstrap \
     && /usr/local/cargo/bin/rustup --version
 
-# pi-natives addon: pi's loader probes /opt/bun/bin as a fallback path.
+# oms-natives addon: pi's loader probes /opt/bun/bin as a fallback path.
 COPY --from=natives-builder /out/pi_natives.linux-*.node /opt/bun/bin/
 COPY --from=natives-builder /out/natives-seed/ /opt/pi-natives-seed/
 
@@ -226,6 +226,11 @@ RUN bun install --frozen-lockfile --ignore-scripts
 # so stale isolated-linker symlinks from a host install can't shadow the
 # hoisted node_modules that `bun install` just produced.
 COPY . /pi/
+
+# Generate the embedded relay extension that `--ignore-scripts` skipped above.
+# The root prepare script normally handles it on a vanilla install. The export
+# viewer manifest is committed, so it needs no generation here.
+RUN bun --cwd=packages/browser-relay run gen:embedded
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/oms"]
 CMD ["--help"]

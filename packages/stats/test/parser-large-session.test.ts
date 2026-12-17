@@ -5,7 +5,7 @@ import { parseSessionFile } from "@oh-my-soup/oms-stats/parser";
 import { getSessionsDir } from "@oh-my-soup/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-large-session-");
+installStatsTestIsolation("pi-stats-large-session-");
 
 afterEach(() => {
 	vi.restoreAllMocks();

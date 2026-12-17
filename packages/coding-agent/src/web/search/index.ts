@@ -7,56 +7,64 @@
 
 import { type } from "@oh-my-soup/omstype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-soup/pi-agent-core";
-import type { Api, AuthStorage, Model } from "@oh-my-soup/pi-ai";
+import { type Api, type AssistantMessage, type AuthStorage, type Model, tokenUsage } from "@oh-my-soup/pi-ai";
+import type { FileTouchingTool } from "../../tools/earlier-calls";
+import { calculateCost } from "@oh-my-soup/pi-catalog/models";
 import { modelKind } from "@oh-my-soup/pi-catalog/types";
 import { formatAge, formatCount, prompt, truncate } from "@oh-my-soup/pi-utils";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
 import { ModelRegistry } from "../../config/model-registry";
 import { type RoleChainCandidate, resolveModelRoleValue, resolveRoleChain } from "../../config/model-resolver";
-import { roleCandidatePool } from "../../config/model-roles";
+import { MODEL_ROLES, roleCandidatePool } from "../../config/model-roles";
 import { settings, type Settings } from "../../config/settings";
-import type { CustomTool, CustomToolContext, RenderResultOptions } from "../../extensibility/custom-tools/types";
-import type { Theme } from "@oh-my-soup/pi-tui/theme";
+import type { CustomTool, CustomToolContext } from "../../extensibility/custom-tools/types";
 import webSearchSystemPrompt from "../../prompts/system/web-search.md" with { type: "text" };
 import webSearchDescription from "../../prompts/tools/web-search.md" with { type: "text" };
+import { journalCompletion, type ModelUsageLedger } from "../../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../../session/role-models";
-import { discoverAuthStorage } from "../../sdk";
+import { discoverSessionAuthStorage as discoverAuthStorage } from "../../session/auth-broker-config";
 import type { ToolSession } from "../../tools";
-
 import { throwIfAborted } from "../../tools/tool-errors";
+import { truncateForPrompt } from "../../tools/approval";
 import {
 	formatSearchProviderFailure,
 	formatSearchProviderFailures,
 	getGroundedSearchProvider,
 	getSearchProvider,
 	isRegisteredSearchEngine,
+	type SearchParams,
 	type SearchProvider,
 	type SearchProviderFailure,
 } from "./provider";
 import { rankXAIProviders, targetsX, xaiModelChain, xSearchAvailable } from "./providers/xai";
-import { applyQueryConstraints, parseSearchQuery } from "./query";
-import { renderSearchCall, renderSearchResult } from "@oh-my-soup/pi-tui/tools/web-search";
+import { applyQueryConstraints, parseSearchQuery, scopeConstraints } from "./query";
 import {
 	DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS,
-	getSearchProviderLabel,
-	isSearchProviderId,
 	MAX_WEB_SEARCH_TIMEOUT_SECONDS,
+	getSearchProviderLabel,
 	SearchProviderError,
-	type SearchProviderId,
 	type SearchFailureDetail,
 	type SearchResponse,
 	type SearchResultDetails,
 } from "./types";
-import { cfgProvidersAntigravityEndpoint, cfgProvidersWebSearchTimeoutSeconds } from "../../session/settings";
-import { cfgProvidersWebSearchEnginesOnly } from "../settings";
-import { MODEL_ROLES } from "../../config/model-roles";
 
+import {
+	cfgProvidersAntigravityEndpoint,
+	cfgProvidersWebKeyless,
+	cfgProvidersWebSearchProviderChoice,
+	cfgProvidersWebSearchTimeoutSeconds,
+} from "../../session/settings";
+import { cfgProvidersWebSearchEnginesOnly } from "../settings";
+
+/** Tries per candidate before a transient provider failure falls through to the next one. */
 const MAX_WEB_SEARCH_ATTEMPTS = 3;
+
+const ENGINES_ONLY_MESSAGE =
+	"Model-backed web search is disabled by providers.webSearchEnginesOnly; only dedicated web search engines are allowed.";
 
 /** Web search tool parameters schema */
 export const webSearchSchema = type({
 	query: "string",
-	provider: "string?",
 	recency: "'day' | 'week' | 'month' | 'year'?",
 	limit: "number?",
 	max_tokens: "number?",
@@ -64,10 +72,99 @@ export const webSearchSchema = type({
 	num_search_results: "number?",
 });
 
-export type SearchToolParams = typeof webSearchSchema.infer;
+/**
+ * Tool arguments. `provider` is advertised only while `providers.webSearchProviderChoice`
+ * is on (see {@link WebSearchTool.parameters}), and honored only then: it names one
+ * search family of the configured `web` chain.
+ */
+export type SearchToolParams = typeof webSearchSchema.infer & { provider?: string };
 
+/**
+ * `webSearchSchema` plus the `provider` enum, one instance per family list: sessions over the same
+ * `web` chain (a parent and its /tan clone, subagents) advertise the identical schema object.
+ */
+const providerChoiceSchemas = new Map<string, typeof webSearchSchema>();
+
+function providerChoiceSchema(families: readonly string[]): typeof webSearchSchema {
+	const key = families.join("\n");
+	let schema = providerChoiceSchemas.get(key);
+	if (!schema) {
+		// Same inferred shape at the call sites: `SearchToolParams` already carries `provider?: string`.
+		schema = webSearchSchema.merge({
+			"provider?": type
+				.enumerated("auto", ...families)
+				.describe(
+					"search engine for this request, from the user's configured web chain; omit or auto walks the whole chain with fallback. A named engine never falls back to another: report its failure, and retry without provider only when another engine is acceptable",
+				),
+		}) as unknown as typeof webSearchSchema;
+		providerChoiceSchemas.set(key, schema);
+	}
+	return schema;
+}
+
+/** One-shot CLI search parameters. */
 export interface SearchQueryParams extends SearchToolParams {
+	/** Catalog selector for one-shot CLI searches; wins over `provider`. */
 	model?: string;
+}
+
+/**
+ * The search family a `web` chain entry belongs to, as the `provider` argument names it:
+ * the engine id for `web/<engine>` (`hosted` for the session-model placeholder), else the
+ * chat model's grounding (`xai`, `anthropic`, …), which groups its credential transports.
+ */
+function searchFamilyOf(model: Model<Api>): string | undefined {
+	return modelKind(model) === "search" ? model.id : model.webSearch;
+}
+
+/**
+ * `providers.webSearchEnginesOnly`: only dedicated `web/<engine>` entries may search, never a chat
+ * model's grounding or the `web/hosted` session model. Off for one-shot callers without Settings.
+ */
+function webSearchEnginesOnly(activeSettings: Settings): boolean {
+	try {
+		return cfgProvidersWebSearchEnginesOnly.get(activeSettings);
+	} catch {
+		return false;
+	}
+}
+
+/** Whether `providers.webSearchEnginesOnly` keeps `model` out of the search chain. */
+function blockedByEnginesOnly(model: Model<Api>): boolean {
+	return modelKind(model) !== "search" || isHostedPlaceholder(model);
+}
+
+/** Distinct search families of the `web` chain `auto` walks, in chain order. */
+function webChainFamilies(activeSettings: Settings, modelRegistry: ModelRegistry): string[] {
+	const chain = resolveRoleChain("web", activeSettings, roleCandidatePool("web", activeSettings, modelRegistry));
+	const enginesOnly = webSearchEnginesOnly(activeSettings);
+	const families = new Set<string>();
+	for (const candidate of chain) {
+		if (enginesOnly && blockedByEnginesOnly(candidate.model)) continue;
+		const family = searchFamilyOf(candidate.model);
+		if (family) families.add(family);
+	}
+	return [...families];
+}
+
+/**
+ * Whether `--offline` lets a web-role model run: only hosted search on the
+ * session model's own provider. Search-only catalog entries use the synthetic
+ * "web" provider; their backend is not the session's model endpoint.
+ */
+function offlineEligible(model: Model<Api>, sessionModel: Model<Api> | undefined): boolean {
+	return !!sessionModel && model.provider === sessionModel.provider && modelKind(model) !== "search";
+}
+
+/** Error result for a search that never reached a provider. */
+function searchError(message: string): {
+	content: Array<{ type: "text"; text: string }>;
+	details: SearchResultDetails;
+} {
+	return {
+		content: [{ type: "text" as const, text: `Error: ${message}` }],
+		details: { response: { provider: "none", sources: [] }, error: message },
+	};
 }
 
 /** Format response for LLM consumption. `notes` lead the output (e.g. relaxed-constraint warnings). */
@@ -150,6 +247,15 @@ function fallbackNotes(failed: readonly SearchFailureDetail[], served: { label: 
 	return [`answered by ${served.label} after ${failed.map(f => `${f.label} failed (${f.reason})`).join(" and ")}`];
 }
 
+/** How long an engine that answered HTTP 429 is skipped by the automatic chain. */
+const RATE_LIMIT_COOLDOWN_MS = 5 * 60 * 1000;
+/**
+ * Engines (`provider/id`) that answered HTTP 429, with when the automatic chain may
+ * try them again. A keyless engine's free tier (Parallel, Exa) rate-limits for minutes,
+ * so retrying it on every call only adds the 429's latency before the fallback answers.
+ */
+const rateLimitedUntil = new Map<string, number>();
+
 function hasRenderableSearchContent(response: SearchResponse): boolean {
 	if (response.answer?.trim()) return true;
 	if (response.sources.length > 0) return true;
@@ -163,11 +269,54 @@ interface ExecuteSearchOptions {
 	authStorage: AuthStorage;
 	modelRegistry?: ModelRegistry;
 	sessionId?: string;
+	/**
+	 * Logical browser owner shared by a parent session and its subagents; browser-backed
+	 * engines (Google, Yandex, … through Camoufox) serialize onto that session's page.
+	 */
 	searchBrowserSessionId?: string;
 	/** The session's active model; `web/hosted` searches through it. */
 	sessionModel?: Model<Api>;
 	settings?: Settings;
 	signal?: AbortSignal;
+	/**
+	 * One-shot CLI catalog selector (`oms q --model`); wins over `params.provider`. Kept out of the
+	 * tool arguments so a model-issued call cannot smuggle it in through an undeclared field.
+	 */
+	model?: string;
+	/** Session journal each provider response's usage is billed to; unjournaled when omitted. */
+	usageLedger?: Partial<ModelUsageLedger>;
+}
+
+/**
+ * A provider response's token usage as an assistant message for the session's usage journal, or
+ * `undefined` when the provider reported neither input nor output tokens. Search usage carries no
+ * cache breakdown and no billed amount, so the cost is the catalog price of the reported tokens:
+ * per-search fees are not in it, and a search-only engine without token rates prices at zero.
+ */
+function searchUsageMessage(
+	model: Model<Api>,
+	response: SearchResponse,
+	duration: number,
+): AssistantMessage | undefined {
+	const reported = response.usage;
+	if (!reported || (reported.inputTokens === undefined && reported.outputTokens === undefined)) return undefined;
+	const usage = tokenUsage(reported.inputTokens, reported.outputTokens);
+	// A provider's total can count token classes (reasoning, cached input) the split leaves out.
+	if (reported.totalTokens !== undefined && reported.totalTokens > usage.totalTokens) {
+		usage.totalTokens = reported.totalTokens;
+	}
+	calculateCost(model, usage);
+	return {
+		role: "assistant",
+		content: [],
+		api: model.api,
+		provider: response.provider,
+		model: response.model ?? model.id,
+		usage,
+		stopReason: "stop",
+		timestamp: Date.now(),
+		duration,
+	};
 }
 
 function isHostedPlaceholder(model: Model<Api>): boolean {
@@ -199,10 +348,14 @@ function expandHostedCandidate(
  * or prepend {@link xaiModelChain} when the chain has none. Unchanged without
  * xAI credentials.
  */
-function preferXAI(chain: RoleChainCandidate[], modelRegistry: ModelRegistry): RoleChainCandidate[] {
+function preferXAI(
+	chain: RoleChainCandidate[],
+	modelRegistry: ModelRegistry,
+	activeSettings: Settings,
+): RoleChainCandidate[] {
 	const xai = chain.filter(candidate => candidate.model.webSearch === "xai");
 	if (xai.length > 0) return [...xai, ...chain.filter(candidate => candidate.model.webSearch !== "xai")];
-	return [...xaiModelChain(modelRegistry, settings).map(model => ({ model, explicit: false })), ...chain];
+	return [...xaiModelChain(modelRegistry, activeSettings).map(model => ({ model, explicit: false })), ...chain];
 }
 
 function isHackerNewsEngine(model: Model<Api>): boolean {
@@ -223,94 +376,84 @@ function preferHackerNews(chain: RoleChainCandidate[], pool: Model<Api>[]): Role
 /** Execute web search */
 async function executeSearch(
 	_toolCallId: string,
-	params: SearchQueryParams,
+	params: SearchToolParams,
 	options: ExecuteSearchOptions,
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
 	const { authStorage, sessionId, signal } = options;
-	const modelRegistry = options.modelRegistry ?? new ModelRegistry(authStorage, undefined, { settings });
-	let enginesOnly = false;
-	try {
-		enginesOnly = cfgProvidersWebSearchEnginesOnly.get(settings);
-	} catch {
-		enginesOnly = false;
-	}
-	const pool = roleCandidatePool("web", settings, modelRegistry);
-	const invalidProvider =
-		params.provider !== undefined && params.provider !== "auto" && !isSearchProviderId(params.provider);
-	const explicitProvider =
-		params.provider && params.provider !== "auto" && isSearchProviderId(params.provider)
+	// The session's own settings (an ACP session's project, a subagent overlay) win over the process global.
+	const activeSettings = options.settings ?? settings;
+	const modelRegistry =
+		options.modelRegistry ?? new ModelRegistry(authStorage, undefined, { settings: activeSettings });
+	const pool = roleCandidatePool("web", activeSettings, modelRegistry);
+	const selector = options.model || undefined;
+	// A CLI `model` selector wins over `provider`. The argument is honored only while the user opted
+	// in; otherwise (or for `auto`) the whole configured chain runs.
+	const family =
+		!selector &&
+		params.provider !== undefined &&
+		params.provider !== "auto" &&
+		cfgProvidersWebSearchProviderChoice.get(activeSettings)
 			? params.provider
 			: undefined;
-	const blockedGroundedProvider =
-		enginesOnly && explicitProvider !== undefined && !isRegisteredSearchEngine(explicitProvider);
-	const blockedGroundedModel =
-		enginesOnly &&
-		params.model !== undefined &&
-		resolveModelRoleValue(params.model, pool, { settings }).model === undefined &&
-		resolveModelRoleValue(params.model, modelRegistry.getAvailable("all").filter(MODEL_ROLES.web.accepts), {
-			settings,
-		}).model !== undefined;
-	if (blockedGroundedProvider || blockedGroundedModel) {
-		const message =
-			"Model-backed web search is disabled by providers.webSearchEnginesOnly; only dedicated web search engines are allowed.";
-		return {
-			content: [{ type: "text", text: `Error: ${message}` }],
-			details: { response: { provider: "none", sources: [] }, error: message },
-		};
+	// A pinned request names its backend; the X/HN chain reorders do not apply.
+	const pinned = selector !== undefined || family !== undefined;
+	const offline = cfgOffline.get(activeSettings);
+	const enginesOnly = webSearchEnginesOnly(activeSettings);
+	if (enginesOnly) {
+		// A pin on a model-backed search (a grounding family, or a CLI selector that only a chat
+		// model satisfies) is refused outright instead of reading as "not configured".
+		const blockedFamily = family !== undefined && !isRegisteredSearchEngine(family);
+		const blockedSelector =
+			selector !== undefined &&
+			resolveModelRoleValue(selector, pool, { settings: activeSettings }).model === undefined &&
+			resolveModelRoleValue(selector, modelRegistry.getAvailable("all").filter(MODEL_ROLES.web.accepts), {
+				settings: activeSettings,
+			}).model !== undefined;
+		if (blockedFamily || blockedSelector) return searchError(ENGINES_ONLY_MESSAGE);
 	}
-	const roleCandidates = params.model
-		? (() => {
-				const resolved = resolveModelRoleValue(params.model, pool, { settings });
-				return resolved.model
-					? [{ model: resolved.model, explicit: true, thinkingLevel: resolved.thinkingLevel }]
-					: [];
-			})()
-		: resolveRoleChain("web", settings, pool);
-	let expanded = roleCandidates
-		.flatMap(candidate =>
-			(enginesOnly && isHostedPlaceholder(candidate.model)
-				? []
-				: expandHostedCandidate(candidate, options.sessionModel, pool)
-			).map(expandedCandidate => {
-				const model = expandedCandidate.model;
-				const providerId = (modelKind(model) === "search" ? model.id : model.webSearch) as
-					| SearchProviderId
-					| undefined;
-				return { candidate: expandedCandidate, providerId };
-			}),
-		)
-		.filter(
-			({ candidate, providerId }) =>
-				!invalidProvider &&
-				(!enginesOnly || modelKind(candidate.model) === "search") &&
-				(!explicitProvider || providerId === explicitProvider),
-		)
-		.map(({ candidate, providerId }) => ({
-			...candidate,
-			explicit: candidate.explicit || (explicitProvider !== undefined && providerId === explicitProvider),
-		}));
+	let candidates: RoleChainCandidate[];
+	if (selector) {
+		const resolved = resolveModelRoleValue(selector, pool, { settings: activeSettings });
+		candidates = resolved.model
+			? [{ model: resolved.model, explicit: true, thinkingLevel: resolved.thinkingLevel }]
+			: [];
+	} else {
+		candidates = resolveRoleChain("web", activeSettings, pool);
+		if (family !== undefined) {
+			// The chain is the allowlist: a family pin narrows it, falling back only within the family.
+			candidates = candidates.filter(candidate => searchFamilyOf(candidate.model) === family);
+			if (candidates.length === 0) {
+				return searchError(
+					`${getSearchProviderLabel(family)} is not in the configured web search chain (modelRoles.web / retry.fallbackChains.web). Omit the provider argument to use the configured chain.`,
+				);
+			}
+		}
+	}
 	const parsedQuery = parseSearchQuery(params.query);
-	expanded = rankXAIProviders(expanded, candidate => candidate.model, settings);
+	let expanded = rankXAIProviders(
+		candidates
+			.flatMap(candidate =>
+				enginesOnly && isHostedPlaceholder(candidate.model)
+					? []
+					: expandHostedCandidate(candidate, options.sessionModel, pool),
+			)
+			.filter(candidate => !enginesOnly || !blockedByEnginesOnly(candidate.model)),
+		candidate => candidate.model,
+		activeSettings,
+	);
 	// Only xAI reaches X posts; X-only queries try it first even when the role prefers another engine.
-	if (!enginesOnly && !params.model && !invalidProvider && !explicitProvider && targetsX(parsedQuery)) {
-		expanded = preferXAI(expanded, modelRegistry);
+	if (!enginesOnly && !pinned && targetsX(parsedQuery)) {
+		expanded = preferXAI(expanded, modelRegistry, activeSettings);
 	}
 	// General engines index HN threads sparsely and late; a query whose every
 	// `site:` is Hacker News (with or without a path) tries the HN Search API first.
 	const hnOnly =
 		parsedQuery.sites.length > 0 && parsedQuery.sites.every(site => site.split("/", 1)[0] === "news.ycombinator.com");
-	if (!params.model && !invalidProvider && !explicitProvider && hnOnly) expanded = preferHackerNews(expanded, pool);
-
-	let antigravityEndpointMode: "auto" | "production" | "sandbox" | undefined;
-	try {
-		antigravityEndpointMode = cfgProvidersAntigravityEndpoint.get(settings);
-	} catch {
-		antigravityEndpointMode = undefined;
-	}
+	if (!pinned && hnOnly) expanded = preferHackerNews(expanded, pool);
 
 	let timeoutMs = DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS * 1_000;
 	try {
-		const configuredSeconds = cfgProvidersWebSearchTimeoutSeconds.get(settings);
+		const configuredSeconds = cfgProvidersWebSearchTimeoutSeconds.get(activeSettings);
 		if (Number.isFinite(configuredSeconds) && configuredSeconds > 0) {
 			timeoutMs = Math.ceil(Math.min(configuredSeconds, MAX_WEB_SEARCH_TIMEOUT_SECONDS) * 1_000);
 		}
@@ -318,31 +461,52 @@ async function executeSearch(
 		// Preserve the default for one-shot callers that do not initialize Settings.
 	}
 
+	// Invariant across candidates; resolve once before walking the role chain.
+	let antigravityEndpointMode: "auto" | "production" | "sandbox" | undefined;
+	try {
+		antigravityEndpointMode = cfgProvidersAntigravityEndpoint.get(activeSettings);
+	} catch {
+		antigravityEndpointMode = undefined;
+	}
+
+	// Only a one-shot CLI selector reaches a keyless service once the user turned them off; a
+	// model-chosen `provider` stays behind the gate.
+	const keylessAllowed = selector !== undefined || cfgProvidersWebKeyless.get(activeSettings);
+	let keylessSkipped = false;
 	const failures: SearchProviderFailure[] = [];
 	let availableProviderCount = 0;
 	let lastProvider: { id: string; label: string } | undefined;
 	let failedResponseProvider: SearchResponse["provider"] = "none";
+	const scope = parsedQuery.hasConstraints ? scopeConstraints(parsedQuery) : undefined;
+	/**
+	 * Engines that answered, but with nothing inside the query's scope directives. Also in
+	 * `failures`, so an engine that answers later names them in its fallback note.
+	 */
+	const scopeMisses: { provider: SearchProvider; error: SearchProviderError }[] = [];
+	// The tool result holds the text; this is the only place a search's tokens reach session totals.
+	const journal = journalCompletion(options.usageLedger, { purpose: "web-search", usageOnly: true });
 	for (const candidate of expanded) {
-		if (cfgOffline.get(options.settings ?? settings)) {
-			const activeProvider = options.sessionModel?.provider;
-			// Search-only catalog entries use the synthetic "web" provider; their
-			// backend is not the session's model endpoint, so do not infer a match.
-			if (
-				!activeProvider ||
-				candidate.model.provider !== activeProvider ||
-				modelKind(candidate.model) === "search"
-			) {
-				continue;
-			}
-		}
+		if (offline && !offlineEligible(candidate.model, options.sessionModel)) continue;
 		let provider: SearchProvider | undefined;
-		const providerId =
-			modelKind(candidate.model) === "search" ? (candidate.model.id as SearchProviderId) : candidate.model.webSearch;
 		const candidateMeta = {
 			id: candidate.model.id,
-			label: candidate.model.name || getSearchProviderLabel(providerId ?? "public"),
+			label: candidate.model.name || getSearchProviderLabel(searchFamilyOf(candidate.model) ?? "public"),
 		};
 		lastProvider = candidateMeta;
+		const engineKey = `${candidate.model.provider}/${candidate.model.id}`;
+		const cooldownEnds = rateLimitedUntil.get(engineKey);
+		// Only a one-shot CLI selector retries an engine inside its rate-limit cooldown.
+		if (cooldownEnds !== undefined && selector === undefined) {
+			if (cooldownEnds > Date.now()) {
+				const minutes = RATE_LIMIT_COOLDOWN_MS / 60_000;
+				failures.push({
+					provider: candidateMeta,
+					error: new Error(`skipped: rate-limited (429) within the last ${minutes} minutes`),
+				});
+				continue;
+			}
+			rateLimitedUntil.delete(engineKey);
+		}
 		try {
 			const model = candidate.model;
 			if (isHostedPlaceholder(model)) {
@@ -356,6 +520,10 @@ async function executeSearch(
 			} else {
 				throw new Error(`Model ${model.provider}/${model.id} does not support web search`);
 			}
+			if (!keylessAllowed && (await provider.isKeyless(authStorage, model))) {
+				keylessSkipped = true;
+				continue;
+			}
 			lastProvider = provider;
 			const available = candidate.explicit
 				? await provider.isExplicitlyAvailable(authStorage, model)
@@ -368,8 +536,9 @@ async function executeSearch(
 				);
 			}
 			availableProviderCount++;
+			lastProvider = provider;
 
-			const providerParams = {
+			const searchParams: SearchParams = {
 				query: params.query,
 				parsedQuery,
 				limit: params.limit,
@@ -389,84 +558,139 @@ async function executeSearch(
 				searchBrowserSessionId: options.searchBrowserSessionId,
 				antigravityEndpointMode,
 			};
-
-			for (let attempt = 1; attempt <= MAX_WEB_SEARCH_ATTEMPTS; attempt++) {
+			// An extension may own the request for its provider's models; availability stays the backend's.
+			const extensionSearch = modelRegistry.getProviderWebSearch(model.provider);
+			let response: SearchResponse | undefined;
+			// A failed request (network, 5xx, a challenged browser page) is retried on the same
+			// candidate. An empty answer (204) is final, and so is a 429: an immediate retry only
+			// pays the rate limit again, so it starts the engine's cooldown below at once.
+			for (let attempt = 1; response === undefined; attempt++) {
+				const sentAt = Date.now();
 				try {
-					const response = await provider.search(providerParams);
-					if (modelKind(model) !== "search" && response.sources.length === 0 && !response.citations?.length) {
-						throw new SearchProviderError(
-							provider.id,
-							`${provider.label} returned no sources; ${model.provider}/${model.id} may not support hosted web search.`,
-							204,
-						);
-					}
-
-					let finalResponse = response;
-					const constraintNotes: string[] = [];
-					if (parsedQuery.hasConstraints && response.sources.length > 0) {
-						const filtered = applyQueryConstraints(response.sources, parsedQuery);
-						if (
-							!candidate.explicit &&
-							modelKind(model) !== "search" &&
-							parsedQuery.sites.length > 0 &&
-							filtered.dropped.some(label => label.startsWith("site:"))
-						) {
-							throw new SearchProviderError(
-								provider.id,
-								`${provider.label} returned no sources matching site constraint.`,
-								204,
-							);
-						}
-						if (filtered.sources.length !== response.sources.length) {
-							finalResponse = { ...response, sources: filtered.sources };
-						}
-						for (const label of filtered.dropped) {
-							constraintNotes.push(`no results matched \`${label}\`; the constraint was relaxed`);
-						}
-					}
-
-					if (!hasRenderableSearchContent(finalResponse)) {
-						throw new SearchProviderError(
-							provider.id,
-							`${provider.label} returned no renderable search content.`,
-							204,
-						);
-					}
-
-					const failed = failureDetails(failures);
-					const text = formatForLLM(finalResponse, [...fallbackNotes(failed, provider), ...constraintNotes]);
-					return {
-						content: [{ type: "text" as const, text }],
-						details:
-							failed.length > 0 ? { response: finalResponse, failures: failed } : { response: finalResponse },
-					};
+					response = await (extensionSearch ? extensionSearch(searchParams) : provider.search(searchParams));
 				} catch (error) {
 					throwIfAborted(signal);
-					if (error instanceof SearchProviderError && error.status === 204) throw error;
-					if (attempt === MAX_WEB_SEARCH_ATTEMPTS) throw error;
+					const final = error instanceof SearchProviderError && (error.status === 204 || error.status === 429);
+					if (final || attempt >= MAX_WEB_SEARCH_ATTEMPTS) throw error;
+					continue;
+				}
+				// Before any rejection below: a response a later check discards was still billed.
+				const billed = searchUsageMessage(model, response, Date.now() - sentAt);
+				if (billed) journal?.(billed);
+			}
+
+			// A host that silently drops the hosted search tool still answers from the
+			// model's weights; without sources that answer is not a search result.
+			if (modelKind(model) !== "search" && response.sources.length === 0 && !response.citations?.length) {
+				throw new SearchProviderError(
+					provider.id,
+					`${provider.label} returned no sources; ${model.provider}/${model.id} may not support hosted web search.`,
+					204,
+				);
+			}
+
+			// Constraint pass over whatever the provider returned: enforce the
+			// directives the provider could not (or only partially) honor natively.
+			// Scope directives (site:/inurl:/exclusions) hold even when nothing is
+			// left, and also filter citations; intitle:/filetype:/date relax when they
+			// would wipe out every result. Answer text cannot be filtered, so it is
+			// flagged when sources it may draw on were removed.
+			let finalResponse = response;
+			const constraintNotes: string[] = [];
+			if (parsedQuery.hasConstraints && (response.sources.length > 0 || response.citations?.length)) {
+				const filtered = applyQueryConstraints(response.sources, parsedQuery);
+				const citations = scope ? response.citations?.filter(scope.matches) : response.citations;
+				if (filtered.sources.length !== response.sources.length || citations !== response.citations) {
+					finalResponse = {
+						...response,
+						sources: filtered.sources,
+						...(citations === undefined ? {} : { citations }),
+					};
+				}
+				for (const label of filtered.dropped) {
+					constraintNotes.push(`no results matched \`${label}\`; the constraint was relaxed`);
+				}
+				if (scope) {
+					if (filtered.sources.length === 0 && !citations?.length) {
+						const miss = {
+							provider,
+							error: new SearchProviderError(provider.id, `no results inside \`${scope.label}\``, 204),
+						};
+						failures.push(miss);
+						scopeMisses.push(miss);
+						continue;
+					}
+					const offScope =
+						response.sources.filter(source => !scope.matches(source)).length +
+						(response.citations?.length ?? 0) -
+						(citations?.length ?? 0);
+					if (response.answer?.trim() && offScope > 0) {
+						constraintNotes.push(
+							`removed ${formatCount("source", offScope)} outside \`${scope.label}\`; the answer text is unfiltered and may draw on them`,
+						);
+					}
 				}
 			}
+			if (modelKind(model) !== "search" && finalResponse.answer?.trim()) {
+				constraintNotes.unshift(
+					`synthesized answer by ${model.provider}/${model.id} hosted search, not a result list; check claims against the cited sources`,
+				);
+			}
+
+			if (!hasRenderableSearchContent(finalResponse)) {
+				throw new SearchProviderError(provider.id, `${provider.label} returned no renderable search content.`, 204);
+			}
+
+			const failed = failureDetails(failures);
+			const text = formatForLLM(finalResponse, [...fallbackNotes(failed, provider), ...constraintNotes]);
+
+			return {
+				content: [{ type: "text" as const, text }],
+				details: failed.length > 0 ? { response: finalResponse, failures: failed } : { response: finalResponse },
+			};
 		} catch (error) {
+			// Surface user-initiated cancellation immediately so the session sees
+			// a clean abort instead of a generic "all providers failed" message.
+			// Without this, an AbortError from `fetch()` is treated as a provider
+			// failure and the loop falls through to the next provider (or to the
+			// summary error), masking the cancellation.
 			throwIfAborted(signal);
 			failedResponseProvider = provider?.id ?? "none";
 			failures.push({ provider: provider ?? candidateMeta, error });
+			if (error instanceof SearchProviderError && error.status === 429) {
+				rateLimitedUntil.set(engineKey, Date.now() + RATE_LIMIT_COOLDOWN_MS);
+			}
 		}
 	}
 
-	if (availableProviderCount === 0 && failures.length === 0) {
-		const message = invalidProvider
-			? `Unknown web search provider "${params.provider}".`
-			: cfgOffline.get(options.settings ?? settings)
-				? "No web search backend is available on the active model's provider under --offline."
-				: params.provider && params.provider !== "auto"
-					? `No web search model matches provider "${params.provider}".`
-					: params.model
-						? `No web search model matches selector "${params.model}".`
-						: "No web search model configured.";
+	if (scope && scopeMisses.length > 0) {
+		// Engines answered, just not inside the requested scope: an empty result, not an error.
+		const searched = scopeMisses.map(miss => miss.provider.label).join(", ");
+		const failed = failureDetails(failures.filter(failure => !scopeMisses.some(miss => miss === failure)));
+		const text = [
+			...fallbackNotes(failed, { label: searched }).map(note => `Note: ${note}`),
+			`No results from ${searched} matched \`${scope.label}\`.`,
+		].join("\n");
+		const response: SearchResponse = { provider: scopeMisses[0]!.provider.id, sources: [] };
 		return {
-			content: [{ type: "text" as const, text: `Error: ${message}` }],
-			details: { response: { provider: "none", sources: [] }, error: message },
+			content: [{ type: "text" as const, text }],
+			details: failed.length > 0 ? { response, failures: failed } : { response },
 		};
+	}
+
+	if (availableProviderCount === 0 && failures.length === 0) {
+		const message = offline
+			? "No web search backend is available on the active model's provider under --offline."
+			: selector
+				? `No web search model matches selector "${selector}".`
+				: keylessSkipped
+					? family !== undefined
+						? `${getSearchProviderLabel(family)} web search would reach a third-party service you hold no credential for, and providers.webKeyless is off. Configure its credential, turn providers.webKeyless on, or omit the provider argument to use the configured chain.`
+						: "No configured web search service is available, and providers.webKeyless is off. Configure a search credential or turn providers.webKeyless on."
+					: family !== undefined
+						? `${getSearchProviderLabel(family)} web search is unavailable. Configure its credentials or omit the provider argument to use the configured chain.`
+						: "No web search model configured.";
+		return searchError(message);
 	}
 
 	const lastFailure = failures[failures.length - 1];
@@ -486,6 +710,16 @@ async function executeSearch(
 	};
 }
 
+export interface RunSearchQueryOptions {
+	authStorage?: AuthStorage;
+	modelRegistry?: ModelRegistry;
+	sessionId?: string;
+	searchBrowserSessionId?: string;
+	sessionModel?: Model<Api>;
+	settings?: Settings;
+	signal?: AbortSignal;
+}
+
 /**
  * Execute a web search query for CLI/testing workflows.
  *
@@ -495,15 +729,7 @@ async function executeSearch(
  */
 export async function runSearchQuery(
 	params: SearchQueryParams,
-	options: {
-		authStorage?: AuthStorage;
-		modelRegistry?: ModelRegistry;
-		sessionId?: string;
-		searchBrowserSessionId?: string;
-		sessionModel?: Model<Api>;
-		settings?: Settings;
-		signal?: AbortSignal;
-	} = {},
+	options: RunSearchQueryOptions = {},
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
 	const createdAuthStorage = options.authStorage || options.modelRegistry ? undefined : await discoverAuthStorage();
 	const authStorage = options.authStorage ?? options.modelRegistry?.authStorage ?? createdAuthStorage;
@@ -511,9 +737,11 @@ export async function runSearchQuery(
 		throw new Error("Failed to initialize authentication storage");
 	}
 	try {
-		return await executeSearch("cli-web-search", params, {
+		const { model, ...toolParams } = params;
+		return await executeSearch("cli-web-search", toolParams, {
 			authStorage,
 			modelRegistry: options.modelRegistry,
+			model,
 			sessionId: options.sessionId,
 			searchBrowserSessionId: options.searchBrowserSessionId,
 			sessionModel: options.sessionModel,
@@ -535,24 +763,54 @@ const plainDescription = prompt.render(webSearchDescription);
  */
 let registryDescription: string | undefined;
 
+/** Approval prompt rows for a search: the query it would send to a provider. */
+function formatSearchApprovalDetails(args: unknown): string[] {
+	const query = (args as Partial<SearchToolParams> | null | undefined)?.query;
+	return [`Query: ${typeof query === "string" ? truncateForPrompt(query) : "(missing)"}`];
+}
+
 /**
  * Web search tool implementation.
  *
  * Supports the configured web model role chain with automatic fallback.
  */
-export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchResultDetails> {
+export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchResultDetails>, FileTouchingTool {
 	readonly name = "web_search";
 	readonly approval = "read" as const;
+	readonly formatApprovalDetails = formatSearchApprovalDetails;
+	/** Touches no file: later edits need not wait for the search. */
+	touchedFiles(): readonly string[] {
+		return [];
+	}
 	readonly label = "Web Search";
-	readonly parameters = webSearchSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";
 	readonly summary = "Search the web for up-to-date information";
 
 	#session: ToolSession;
+	/** Schema with the `provider` enum, built at the first read with the opt-in on, then kept stable for the prompt cache. */
+	#providerChoiceSchema: typeof webSearchSchema | undefined;
 
 	constructor(session: ToolSession) {
 		this.#session = session;
+	}
+
+	/**
+	 * Adds `provider` while `providers.webSearchProviderChoice` is on: `auto` plus the search
+	 * families of the `web` chain `auto` walks, so the model only chooses among engines the
+	 * user configured.
+	 */
+	get parameters(): typeof webSearchSchema {
+		const activeSettings = this.#session.settings ?? settings;
+		const modelRegistry = this.#session.modelRegistry;
+		if (!modelRegistry || !cfgProvidersWebSearchProviderChoice.get(activeSettings)) return webSearchSchema;
+		if (!this.#providerChoiceSchema) {
+			const families = webChainFamilies(activeSettings, modelRegistry);
+			// No usable chain yet (models still loading): offer nothing, and look again next read.
+			if (families.length === 0) return webSearchSchema;
+			this.#providerChoiceSchema = providerChoiceSchema(families);
+		}
+		return this.#providerChoiceSchema;
 	}
 
 	/** Advertises X search operators when xAI credentials existed at the process's first read. */
@@ -572,27 +830,39 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 	): Promise<AgentToolResult<SearchResultDetails>> {
 		const authStorage = this.#session.authStorage ?? (await discoverAuthStorage());
 		const sessionId = this.#session.getSessionId?.() ?? undefined;
-		const searchBrowserSessionId = this.#session.getSearchBrowserSessionId?.() ?? sessionId;
 		return executeSearch(_toolCallId, params, {
 			authStorage,
 			modelRegistry: this.#session.modelRegistry,
 			sessionId,
-			searchBrowserSessionId,
+			searchBrowserSessionId: this.#session.getSearchBrowserSessionId?.() ?? sessionId,
 			sessionModel: this.#session.getActiveModel?.(),
 			settings: this.#session.settings,
 			signal,
+			usageLedger: this.#session.sessionManager,
 		});
 	}
 }
+
+/**
+ * Custom-tool schema: without a model registry the chain's families are unknown, so `provider` is a
+ * free string, checked against the configured `web` chain at call time (while
+ * `providers.webSearchProviderChoice` is on).
+ */
+const webSearchCustomSchema = webSearchSchema.merge({
+	"provider?": type("string").describe(
+		"search engine family from the configured web chain (e.g. google, yandex, brave); omit or auto walks the whole chain with fallback",
+	),
+}) as unknown as typeof webSearchSchema;
 
 /** Web search tool as CustomTool for consumers embedding the custom-tool API. */
 export const webSearchCustomTool: CustomTool<typeof webSearchSchema, SearchResultDetails> = {
 	name: "web_search",
 	label: "Web Search",
 	description: plainDescription,
-	parameters: webSearchSchema,
+	parameters: webSearchCustomSchema,
 
 	approval: "read",
+	formatApprovalDetails: formatSearchApprovalDetails,
 	async execute(
 		toolCallId: string,
 		params: SearchToolParams,
@@ -610,14 +880,6 @@ export const webSearchCustomTool: CustomTool<typeof webSearchSchema, SearchResul
 			sessionModel: ctx.model,
 			signal,
 		});
-	},
-
-	renderCall(args: SearchToolParams, options: RenderResultOptions, theme: Theme) {
-		return renderSearchCall(args, options, theme);
-	},
-
-	renderResult(result, options: RenderResultOptions, theme: Theme, args?: SearchToolParams) {
-		return renderSearchResult(result, options, theme, args);
 	},
 };
 

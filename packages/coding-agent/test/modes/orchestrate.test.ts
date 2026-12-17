@@ -1,20 +1,13 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import { renderOrchestrateNotice } from "@oh-my-soup/pi-coding-agent/modes/magic-keywords";
-import {
-	containsMagicKeyword,
-	highlightMagicKeywords,
-	setMagicKeywords,
-} from "@oh-my-soup/pi-tui/prompt/magic-keywords";
-import { initTheme } from "@oh-my-soup/pi-tui/theme";
-import { clearBundledCommandsCache, loadBundledCommands } from "@oh-my-soup/pi-coding-agent/task/commands";
+import { containsMagicKeyword } from "@oh-my-soup/pi-coding-agent/session/magic-keywords";
+import { loadBundledCommands } from "@oh-my-soup/pi-coding-agent/task/commands";
+import { magicKeywordDecorator } from "@oh-my-soup/pi-coding-agent/ui/composer/magic-keywords";
 
 const containsOrchestrate = (text: string) => containsMagicKeyword(text, "orchestrate");
-const highlightOrchestrate = (text: string) => highlightMagicKeywords(text);
-
-beforeAll(() => {
-	initTheme();
-	setMagicKeywords([{ word: "orchestrate", hue: [150, 280] }]);
-});
+const decorateOrchestrate = magicKeywordDecorator(() => [{ word: "orchestrate", hue: [150, 280] }]);
+/** The substrings the composer glows in `text`. */
+const highlightOrchestrate = (text: string) => decorateOrchestrate(text).map(({ from, to }) => text.slice(from, to));
 
 describe("orchestrate keyword detection", () => {
 	it("matches the lowercase word delimited by whitespace or a string edge", () => {
@@ -54,32 +47,28 @@ describe("orchestrate keyword detection", () => {
 });
 
 describe("orchestrate keyword highlighting", () => {
-	it("decorates the keyword with zero-width escapes, preserving visible text", () => {
-		const decorated = highlightOrchestrate("please orchestrate this");
-		expect(decorated).not.toBe("please orchestrate this");
-		expect(decorated).toContain("\x1b");
-		expect(Bun.stripANSI(decorated)).toBe("please orchestrate this");
+	it("decorates exactly the keyword span", () => {
+		const [decoration, ...rest] = decorateOrchestrate("please orchestrate this");
+		expect(rest).toEqual([]);
+		expect(decoration).toMatchObject({ from: 7, to: 18 });
+		expect(decoration?.gradient?.stops.length).toBeGreaterThan(0);
 	});
 
-	it("decorates punctuation-adjacent prose while preserving visible text", () => {
-		const input = 'please "orchestrate," then continue';
-		const decorated = highlightOrchestrate(input);
-		expect(decorated).not.toBe(input);
-		expect(Bun.stripANSI(decorated)).toBe(input);
+	it("decorates punctuation-adjacent prose", () => {
+		expect(highlightOrchestrate('please "orchestrate," then continue')).toEqual(["orchestrate"]);
 	});
 
-	it("leaves text without the standalone keyword untouched", () => {
-		expect(highlightOrchestrate("nothing here")).toBe("nothing here");
+	it("leaves text without the standalone keyword undecorated", () => {
+		expect(highlightOrchestrate("nothing here")).toEqual([]);
 		// Probe hits the substring but token/path boundaries fail — no decoration.
-		expect(highlightOrchestrate("orchestrated builds")).toBe("orchestrated builds");
-		expect(highlightOrchestrate("Orchestrate this")).toBe("Orchestrate this");
+		expect(highlightOrchestrate("orchestrated builds")).toEqual([]);
+		expect(highlightOrchestrate("Orchestrate this")).toEqual([]);
 		// The reported bug: a filename must not be painted.
-		const filePath = "packages/coding-agent/src/modes/orchestrate.ts";
-		expect(highlightOrchestrate(filePath)).toBe(filePath);
+		expect(highlightOrchestrate("packages/coding-agent/src/modes/orchestrate.ts")).toEqual([]);
 	});
 
-	it("leaves text for unregistered keywords untouched", () => {
-		expect(highlightOrchestrate("ultrathink")).toBe("ultrathink");
+	it("leaves text for unregistered keywords undecorated", () => {
+		expect(highlightOrchestrate("ultrathink")).toEqual([]);
 		expect(containsMagicKeyword("orchestrate", "ultrathink")).toBe(false);
 	});
 });
@@ -122,7 +111,6 @@ describe("orchestrate notice", () => {
 
 describe("orchestrate slash command removal", () => {
 	it("is no longer bundled as a slash command", () => {
-		clearBundledCommandsCache();
 		const names = loadBundledCommands().map(command => command.name);
 		expect(names).not.toContain("orchestrate");
 		expect(names).toContain("init");

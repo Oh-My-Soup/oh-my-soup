@@ -1,17 +1,55 @@
 {
 	"manifest_version": 3,
-	"name": "OMS Browser Relay",
-	"version": "0.1.0",
-	"description": "Lets the oms coding agent drive your existing tabs through a local CDP relay.",
+	"name": "oms",
+	"version": "0.2.0",
+	"description": "oms in Chrome: a side panel for oms sessions that drive your real tabs through the local oms relay.",
 	"author": "Can Boluk",
 	"homepage_url": "https://github.com/pickpocket/oh-my-soup",
-	"permissions": ["debugger", "tabs", "tabGroups", "storage", "alarms", "scripting", "downloads"],
+	"minimum_chrome_version": "120",
+	"permissions": [
+		"debugger",
+		"tabs",
+		"tabGroups",
+		"storage",
+		"unlimitedStorage",
+		"alarms",
+		"scripting",
+		"downloads",
+		"contentSettings",
+		"sidePanel",
+		"nativeMessaging",
+		"notifications",
+		"offscreen"
+	],
 	"host_permissions": ["<all_urls>"],
 	"background": {
 		"service_worker": "background.js"
 	},
-	"options_page": "options.html",
+	"side_panel": {
+		"default_path": "panel.html"
+	},
 	"action": {
-		"default_title": "OMS Browser Relay (click for settings)"
+		"default_title": "oms",
+		"default_icon": {
+			"16": "icons/oms-16.png",
+			"32": "icons/oms-32.png",
+			"48": "icons/oms-48.png",
+			"128": "icons/oms-128.png"
+		}
+	},
+	"icons": {
+		"16": "icons/oms-16.png",
+		"32": "icons/oms-32.png",
+		"48": "icons/oms-48.png",
+		"128": "icons/oms-128.png"
+	},
+	"commands": {
+		"toggle-side-panel": {
+			"description": "Open oms",
+			"suggested_key": {
+				"default": "Ctrl+E",
+				"mac": "Command+E"
+			}
+		}
 	}
 }

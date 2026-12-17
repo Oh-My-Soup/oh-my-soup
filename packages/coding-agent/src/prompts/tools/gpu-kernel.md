@@ -9,7 +9,7 @@ Map a custom float32 expression over `a` when `gpu` lacks the operation. Per-cal
 {"expression":"clamp(x * 2 + y, 0, 1)","a":[0.25,0.75],"b":[0.1,0.5]}
 ```
 
-JSON text: `{device,values}` or, above 64 values, `{device,count,preview,artifact}`. The `artifact://` file contains the complete `{device,values}`.
+JSON text: `{device,values}` or, above 64 values, `{device,count,preview,artifact}`. The `local://<N>.log` spill it names contains the complete `{device,values}`.
 
 ```js
 const r = JSON.parse(await tool.gpu_kernel({expression:"x > 0 ? sqrt(x) : 0", a:[-1,4]}));

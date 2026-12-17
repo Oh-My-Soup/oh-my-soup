@@ -12,14 +12,61 @@ import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-soup/pi-coding-agent/session/agent-storage";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains } from "@oh-my-soup/pi-coding-agent/session/settings";
 import { SelectorController } from "@oh-my-soup/pi-coding-agent/modes/controllers/selector-controller";
-import { getThemeByName, setThemeInstance } from "@oh-my-soup/pi-tui/theme";
-import type { InteractiveModeContext } from "@oh-my-soup/pi-coding-agent/modes/types";
+import { setCurrentTheme } from "@oh-my-soup/pi-tui/theme/runtime";
+import { getThemeByName } from "@oh-my-soup/pi-coding-agent/ui/theme/service";
+import { feedback } from "@oh-my-soup/pi-coding-agent/modes/view-model/chrome/status-notice";
+import { decodeKey } from "@oh-my-soup/pi-tui/driver/input/keys";
 import type { ResolvedRoleModel } from "@oh-my-soup/pi-coding-agent/session/agent-session";
-import { AUTO_THINKING } from "@oh-my-soup/pi-tui/thinking";
+import { AUTO_THINKING } from "@oh-my-soup/pi-coding-agent/thinking/levels";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-soup/pi-utils";
+import {
+	attachTerminal,
+	type ContextOverrides,
+	createInteractiveModeContext,
+} from "./helpers/interactive-mode-context";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
 let settingsState: SettingsTestState | undefined;
+
+/** A model selector the controller opened on an in-memory terminal, driven by raw key bytes. */
+interface SelectorTerminal {
+	handleInput(data: string): void;
+	render(width: number): string[];
+	dispose(): void;
+}
+
+const ROWS = 40;
+
+/**
+ * Open the model selector (the hub, or the session-only picker with `temporaryOnly`) through a
+ * real `SelectorController` over a context whose shell runs on an in-memory terminal.
+ */
+function openSelector(overrides: Record<string, unknown>, options?: { temporaryOnly?: boolean }): SelectorTerminal {
+	const ctx = createInteractiveModeContext(overrides as ContextOverrides);
+	const term = attachTerminal(ctx, { columns: 220, rows: ROWS });
+	new SelectorController(ctx).showModelSelector(options);
+	if (!ctx.shell.overlays.open()) throw new Error("Expected the model selector overlay to be shown");
+	return {
+		handleInput(raw) {
+			if (!raw.startsWith("\x1b") && [...raw].length > 1) {
+				term.type(raw);
+				return;
+			}
+			const key = decodeKey(raw, { kitty: true, backspaceIsCtrl: false });
+			if (!key) throw new Error(`undecodable key ${JSON.stringify(raw)}`);
+			term.press(key.id, { text: key.text, kind: key.kind });
+		},
+		render(width) {
+			term.resize(width, ROWS);
+			term.render();
+			return [...(term.fullscreen() ?? term.rows())];
+		},
+		dispose() {
+			ctx.shell.overlays.closeAll();
+			term.dispose();
+		},
+	};
+}
 
 beforeEach(async () => {
 	settingsState = beginSettingsTest();
@@ -35,7 +82,7 @@ describe("selector setting side effects", () => {
 	it("clears stale default role thinking when auto is selected", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for model selector test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const previousModel = getBundledModel("openai", "gpt-5.5");
 		const nextModel = getBundledModel("openai", "gpt-5.6");
@@ -54,19 +101,7 @@ describe("selector setting side effects", () => {
 				autoApplied.resolve();
 			}
 		});
-		let captured: unknown;
-		const controller = new SelectorController({
-			ui: {
-				requestRender: vi.fn(),
-				setFocus: vi.fn(),
-				showOverlay: vi.fn((component: unknown) => {
-					captured = component;
-					return { hide: vi.fn() };
-				}),
-				terminal: { rows: 40 },
-			},
-			editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-			editor: {},
+		const hub = openSelector({
 			settings,
 			session: {
 				model: nextModel,
@@ -87,18 +122,11 @@ describe("selector setting side effects", () => {
 				setModel,
 				setThinkingLevel,
 			},
-			statusLine: { invalidate: vi.fn() },
+			statusLine: { refresh: vi.fn() },
 			updateEditorBorderColor: vi.fn(),
-			keybindings: { getKeys: () => [], getDisplayString: () => "" },
 			showStatus: vi.fn(() => assignmentApplied.resolve()),
 			showError: vi.fn(),
-		} as unknown as InteractiveModeContext);
-
-		controller.showModelSelector();
-		const hub = captured as
-			| { handleInput(data: string): void; render(width: number): string[]; dispose(): void }
-			| undefined;
-		if (!hub) throw new Error("Expected model hub overlay to be shown");
+		});
 		try {
 			hub.handleInput("\x1b[A"); // All models → Roles.
 			hub.handleInput("\n"); // Enter the role rows.
@@ -137,7 +165,7 @@ describe("selector setting side effects", () => {
 	it("keeps non-default auto thinking on the role without changing the active session", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for model selector test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const activeModel = getBundledModel("openai", "gpt-5.5");
 		const taskModel = getBundledModel("openai-codex", "gpt-5.6-sol");
@@ -157,19 +185,7 @@ describe("selector setting side effects", () => {
 		const showStatus = vi.fn((message: string) => {
 			if (message.startsWith("TASK model:")) assignmentApplied.resolve();
 		});
-		let captured: unknown;
-		const controller = new SelectorController({
-			ui: {
-				requestRender: vi.fn(),
-				setFocus: vi.fn(),
-				showOverlay: vi.fn((component: unknown) => {
-					captured = component;
-					return { hide: vi.fn() };
-				}),
-				terminal: { rows: 40 },
-			},
-			editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-			editor: {},
+		const hub = openSelector({
 			settings,
 			session: {
 				model: activeModel,
@@ -187,18 +203,11 @@ describe("selector setting side effects", () => {
 				getContextUsage: () => undefined,
 				setThinkingLevel,
 			},
-			statusLine: { invalidate: vi.fn() },
+			statusLine: { refresh: vi.fn() },
 			updateEditorBorderColor: vi.fn(),
-			keybindings: { getKeys: () => [], getDisplayString: () => "" },
 			showStatus,
 			showError: vi.fn(),
-		} as unknown as InteractiveModeContext);
-
-		controller.showModelSelector();
-		const hub = captured as
-			| { handleInput(data: string): void; render(width: number): string[]; dispose(): void }
-			| undefined;
-		if (!hub) throw new Error("Expected model hub overlay to be shown");
+		});
 		try {
 			hub.handleInput("\x1b[A"); // All models → Roles.
 			hub.handleInput("\n"); // Enter the role rows.
@@ -231,7 +240,7 @@ describe("selector setting side effects", () => {
 	it("routes project default assignments without persisting the global role", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for model selector test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const model = getBundledModel("openai", "gpt-5.6");
 		if (!model) throw new Error("Expected bundled OpenAI model for selector test");
@@ -241,19 +250,7 @@ describe("selector setting side effects", () => {
 		const showStatus = vi.fn((message: string) => {
 			if (message.startsWith("Project default model:")) assignmentApplied.resolve();
 		});
-		let captured: unknown;
-		const controller = new SelectorController({
-			ui: {
-				requestRender: vi.fn(),
-				setFocus: vi.fn(),
-				showOverlay: vi.fn((component: unknown) => {
-					captured = component;
-					return { hide: vi.fn() };
-				}),
-				terminal: { rows: 40 },
-			},
-			editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-			editor: {},
+		const hub = openSelector({
 			settings,
 			session: {
 				model,
@@ -272,16 +269,11 @@ describe("selector setting side effects", () => {
 				setModel,
 				setThinkingLevel: vi.fn(),
 			},
-			statusLine: { invalidate: vi.fn() },
+			statusLine: { refresh: vi.fn() },
 			updateEditorBorderColor: vi.fn(),
-			keybindings: { getKeys: () => [], getDisplayString: () => "" },
 			showStatus,
 			showError: vi.fn(),
-		} as unknown as InteractiveModeContext);
-
-		controller.showModelSelector();
-		const hub = captured as { handleInput(data: string): void; dispose(): void } | undefined;
-		if (!hub) throw new Error("Expected model hub overlay to be shown");
+		});
 		try {
 			hub.handleInput("\x1b[A"); // All models → Roles.
 			hub.handleInput("\n"); // Enter the role rows.
@@ -301,7 +293,10 @@ describe("selector setting side effects", () => {
 			);
 			expect(settings.getProjectModelRole("default")).toBe(`${model.provider}/${model.id}`);
 			expect(settings.getGlobalModelRole("default")).toBeUndefined();
-			expect(showStatus).toHaveBeenCalledWith(`Project default model: ${model.provider}/${model.id}`);
+			expect(showStatus).toHaveBeenCalledWith(
+				`Project default model: ${model.provider}/${model.id}`,
+				feedback.state,
+			);
 		} finally {
 			hub.dispose();
 		}
@@ -310,7 +305,7 @@ describe("selector setting side effects", () => {
 	it("edits a shadowed global default without switching the live project session", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for model selector test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const projectModel = getBundledModel("openai", "gpt-5.5");
 		const globalModel = getBundledModel("openai", "gpt-5.6");
@@ -330,19 +325,7 @@ describe("selector setting side effects", () => {
 			if (globalStatusCount === 1) assignmentApplied.resolve();
 			if (globalStatusCount === 2) capturedRuntimeAssignmentApplied.resolve();
 		});
-		let captured: unknown;
-		const controller = new SelectorController({
-			ui: {
-				requestRender: vi.fn(),
-				setFocus: vi.fn(),
-				showOverlay: vi.fn((component: unknown) => {
-					captured = component;
-					return { hide: vi.fn() };
-				}),
-				terminal: { rows: 40 },
-			},
-			editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-			editor: {},
+		const hub = openSelector({
 			settings,
 			session: {
 				model: projectModel,
@@ -361,16 +344,11 @@ describe("selector setting side effects", () => {
 				setModel,
 				setThinkingLevel: vi.fn(),
 			},
-			statusLine: { invalidate: vi.fn() },
+			statusLine: { refresh: vi.fn() },
 			updateEditorBorderColor: vi.fn(),
-			keybindings: { getKeys: () => [], getDisplayString: () => "" },
 			showStatus,
 			showError: vi.fn(),
-		} as unknown as InteractiveModeContext);
-
-		controller.showModelSelector();
-		const hub = captured as { handleInput(data: string): void; dispose(): void } | undefined;
-		if (!hub) throw new Error("Expected model hub overlay to be shown");
+		});
 		try {
 			hub.handleInput("\x1b[A"); // All models → Roles.
 			hub.handleInput("\n"); // Enter the role rows.
@@ -411,7 +389,7 @@ describe("selector setting side effects", () => {
 	it("switches the live session when a global edit replaces a runtime override in project mode", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for model selector test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const projectModel = getBundledModel("openai", "gpt-5.5");
 		const globalModel = getBundledModel("openai", "gpt-5.6");
@@ -427,19 +405,7 @@ describe("selector setting side effects", () => {
 		const showStatus = vi.fn((message: string) => {
 			if (message.startsWith("Global default model:")) assignmentApplied.resolve();
 		});
-		let captured: unknown;
-		const controller = new SelectorController({
-			ui: {
-				requestRender: vi.fn(),
-				setFocus: vi.fn(),
-				showOverlay: vi.fn((component: unknown) => {
-					captured = component;
-					return { hide: vi.fn() };
-				}),
-				terminal: { rows: 40 },
-			},
-			editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-			editor: {},
+		const hub = openSelector({
 			settings,
 			session: {
 				model: projectModel,
@@ -458,21 +424,16 @@ describe("selector setting side effects", () => {
 				setModel,
 				setThinkingLevel: vi.fn(),
 			},
-			statusLine: { invalidate: vi.fn() },
+			statusLine: { refresh: vi.fn() },
 			updateEditorBorderColor: vi.fn(),
-			keybindings: { getKeys: () => [], getDisplayString: () => "" },
 			showStatus,
 			showError: vi.fn(),
-		} as unknown as InteractiveModeContext);
-
-		controller.showModelSelector();
-		const hub = captured as { handleInput(data: string): void; dispose(): void } | undefined;
-		if (!hub) throw new Error("Expected model hub overlay to be shown");
+		});
 		try {
 			hub.handleInput("\x1b[A"); // All models → Roles.
 			hub.handleInput("\n"); // Enter the role rows.
 			hub.handleInput("\n"); // Assign DEFAULT.
-			hub.handleInput("\x1b[B"); // Effective project model → new global fallback.
+			hub.handleInput(globalModel.id); // Search the new global fallback (the unlisted runtime model leaves the cursor on the first row).
 			hub.handleInput("\n"); // Pick the global fallback model.
 			hub.handleInput("\x1b[B"); // Project scope → global scope.
 			hub.handleInput("\n");
@@ -490,7 +451,7 @@ describe("selector setting side effects", () => {
 	it("switches a global edit when a byte-identical startup runtime override shadows the project default", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for model selector test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const projectModel = getBundledModel("openai", "gpt-5.5");
 		const globalModel = getBundledModel("openai", "gpt-5.6");
@@ -527,19 +488,7 @@ describe("selector setting side effects", () => {
 			const showStatus = vi.fn((message: string) => {
 				if (message.startsWith("Global default model:")) assignmentApplied.resolve();
 			});
-			let captured: unknown;
-			const controller = new SelectorController({
-				ui: {
-					requestRender: vi.fn(),
-					setFocus: vi.fn(),
-					showOverlay: vi.fn((component: unknown) => {
-						captured = component;
-						return { hide: vi.fn() };
-					}),
-					terminal: { rows: 40 },
-				},
-				editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-				editor: {},
+			const hub = openSelector({
 				settings,
 				session: {
 					model: liveModel,
@@ -558,16 +507,11 @@ describe("selector setting side effects", () => {
 					setModel,
 					setThinkingLevel: vi.fn(),
 				},
-				statusLine: { invalidate: vi.fn() },
+				statusLine: { refresh: vi.fn() },
 				updateEditorBorderColor: vi.fn(),
-				keybindings: { getKeys: () => [], getDisplayString: () => "" },
 				showStatus,
 				showError: vi.fn(),
-			} as unknown as InteractiveModeContext);
-
-			controller.showModelSelector();
-			const hub = captured as { handleInput(data: string): void; dispose(): void } | undefined;
-			if (!hub) throw new Error("Expected model hub overlay to be shown");
+			});
 			try {
 				hub.handleInput("\x1b[A"); // All models → Roles.
 				hub.handleInput("\n"); // Enter the role rows.
@@ -595,7 +539,7 @@ describe("selector setting side effects", () => {
 	it("persists project and global defaults shadowed by a config overlay without switching", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for model selector test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const overlayModel = getBundledModel("openai", "gpt-5.5");
 		const projectModel = getBundledModel("openai", "gpt-5.6");
@@ -635,19 +579,7 @@ describe("selector setting side effects", () => {
 				}
 				if (message.startsWith("Global default model:")) globalAssignmentApplied.resolve();
 			});
-			let captured: unknown;
-			const controller = new SelectorController({
-				ui: {
-					requestRender: vi.fn(),
-					setFocus: vi.fn(),
-					showOverlay: vi.fn((component: unknown) => {
-						captured = component;
-						return { hide: vi.fn() };
-					}),
-					terminal: { rows: 40 },
-				},
-				editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-				editor: {},
+			const hub = openSelector({
 				settings,
 				session: {
 					model: overlayModel,
@@ -666,16 +598,11 @@ describe("selector setting side effects", () => {
 					setModel,
 					setThinkingLevel: vi.fn(),
 				},
-				statusLine: { invalidate: vi.fn() },
+				statusLine: { refresh: vi.fn() },
 				updateEditorBorderColor: vi.fn(),
-				keybindings: { getKeys: () => [], getDisplayString: () => "" },
 				showStatus,
 				showError: vi.fn(),
-			} as unknown as InteractiveModeContext);
-
-			controller.showModelSelector();
-			const hub = captured as { handleInput(data: string): void; dispose(): void } | undefined;
-			if (!hub) throw new Error("Expected model hub overlay to be shown");
+			});
 			try {
 				hub.handleInput("\x1b[A"); // All models → Roles.
 				hub.handleInput("\n"); // Enter the role rows.
@@ -701,7 +628,7 @@ describe("selector setting side effects", () => {
 				);
 				expect(setModel).not.toHaveBeenCalled();
 
-				hub.handleInput("\x1b"); // Thinking strip → Roles.
+				// Picking a thinking level closes the strip, so the role rows already hold the keys.
 				hub.handleInput("\n"); // Assign DEFAULT again.
 				hub.handleInput("\x1b[B"); // Overlay model → hidden project fallback.
 				hub.handleInput("\n"); // Pick the current project fallback.
@@ -727,7 +654,7 @@ describe("selector setting side effects", () => {
 	it("switches the live default in global mode even when project settings retain an override", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for model selector test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const projectModel = getBundledModel("openai", "gpt-5.5");
 		const globalModel = getBundledModel("openai", "gpt-5.6");
@@ -740,19 +667,7 @@ describe("selector setting side effects", () => {
 		const showStatus = vi.fn((message: string) => {
 			if (message.startsWith("Default model:")) assignmentApplied.resolve();
 		});
-		let captured: unknown;
-		const controller = new SelectorController({
-			ui: {
-				requestRender: vi.fn(),
-				setFocus: vi.fn(),
-				showOverlay: vi.fn((component: unknown) => {
-					captured = component;
-					return { hide: vi.fn() };
-				}),
-				terminal: { rows: 40 },
-			},
-			editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-			editor: {},
+		const hub = openSelector({
 			settings,
 			session: {
 				model: projectModel,
@@ -771,16 +686,11 @@ describe("selector setting side effects", () => {
 				setModel,
 				setThinkingLevel: vi.fn(),
 			},
-			statusLine: { invalidate: vi.fn() },
+			statusLine: { refresh: vi.fn() },
 			updateEditorBorderColor: vi.fn(),
-			keybindings: { getKeys: () => [], getDisplayString: () => "" },
 			showStatus,
 			showError: vi.fn(),
-		} as unknown as InteractiveModeContext);
-
-		controller.showModelSelector();
-		const hub = captured as { handleInput(data: string): void; dispose(): void } | undefined;
-		if (!hub) throw new Error("Expected model hub overlay to be shown");
+		});
 		try {
 			hub.handleInput("\t"); // Sidebar → model list.
 			hub.handleInput("\x1b[B"); // Effective project model → new global default.
@@ -789,7 +699,10 @@ describe("selector setting side effects", () => {
 			await assignmentApplied.promise;
 
 			expect(setModel).toHaveBeenCalledWith(globalModel, "default", expect.objectContaining({ persist: true }));
-			expect(showStatus).toHaveBeenCalledWith(`Default model: ${globalModel.provider}/${globalModel.id}`);
+			expect(showStatus).toHaveBeenCalledWith(
+				`Default model: ${globalModel.provider}/${globalModel.id}`,
+				feedback.state,
+			);
 		} finally {
 			hub.dispose();
 		}
@@ -798,7 +711,7 @@ describe("selector setting side effects", () => {
 	it("replaces malformed default retry fallback chains from the model selector action", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for model selector test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const settings = Settings.isolated({});
 		cfgRetryFallbackChains.set(settings, { default: "not-an-array" } as unknown as Record<string, string[]>);
@@ -816,19 +729,7 @@ describe("selector setting side effects", () => {
 		});
 		const showStatus = vi.fn();
 		const showError = vi.fn();
-		let captured: unknown;
-		const controller = new SelectorController({
-			ui: {
-				requestRender: vi.fn(),
-				setFocus: vi.fn(),
-				showOverlay: vi.fn((component: unknown) => {
-					captured = component;
-					return { hide: vi.fn() };
-				}),
-				terminal: { rows: 40 },
-			},
-			editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-			editor: {},
+		const hub = openSelector({
 			settings,
 			session: {
 				model: undefined,
@@ -845,18 +746,11 @@ describe("selector setting side effects", () => {
 				scopedModels: [{ model: fallback }],
 				getContextUsage: () => undefined,
 			},
-			statusLine: { invalidate: vi.fn() },
+			statusLine: { refresh: vi.fn() },
 			updateEditorBorderColor: vi.fn(),
-			keybindings: { getKeys: () => [], getDisplayString: () => "" },
 			showStatus,
 			showError,
-		} as unknown as InteractiveModeContext);
-
-		controller.showModelSelector();
-		const hub = captured as
-			| { handleInput(data: string): void; render(width: number): string[]; dispose(): void }
-			| undefined;
-		if (!hub) throw new Error("Expected model hub overlay to be shown");
+		});
 		try {
 			hub.handleInput("\n"); // Sidebar → model list.
 			hub.handleInput("\n"); // Open the selected model's actions.
@@ -868,7 +762,7 @@ describe("selector setting side effects", () => {
 
 			expect(showError).not.toHaveBeenCalled();
 			expect(cfgRetryFallbackChains.get(settings)).toEqual({ default: ["test/retry-fallback-model"] });
-			expect(showStatus).toHaveBeenCalledWith("DEFAULT fallbacks: test/retry-fallback-model");
+			expect(showStatus).toHaveBeenCalledWith("DEFAULT fallbacks: test/retry-fallback-model", feedback.state);
 		} finally {
 			hub.dispose();
 		}
@@ -877,7 +771,7 @@ describe("selector setting side effects", () => {
 	it("applies an @ quick role through the role-switch session API", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for quick-role picker test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const smol = buildModel({
 			id: "smol-model",
@@ -909,9 +803,9 @@ describe("selector setting side effects", () => {
 		];
 		const applyRoleModel = vi.fn(async () => {});
 		const setModelTemporary = vi.fn(async () => {});
-		const showModelCycleTrack = vi.fn();
+		const cycleTrackShown = Promise.withResolvers<void>();
+		const showModelCycleTrack = vi.fn(() => cycleTrackShown.resolve());
 		const showError = vi.fn();
-		let picker: { handleInput(data: string): void } | undefined;
 		const settings = Settings.isolated({ cycleOrder: ["smol", "slow"] });
 		const session = {
 			model: slow,
@@ -920,6 +814,7 @@ describe("selector setting side effects", () => {
 				getAvailable: () => [smol, slow],
 				getError: () => undefined,
 				refresh: async () => {},
+				refreshIfStale: async () => false,
 			},
 			scopedModels: [{ model: smol }, { model: slow }],
 			getContextUsage: () => undefined,
@@ -927,33 +822,26 @@ describe("selector setting side effects", () => {
 			applyRoleModel,
 			setModelTemporary,
 		};
-		const controller = new SelectorController({
-			ui: {
-				requestRender: vi.fn(),
-				setFocus: vi.fn(),
-				showOverlay: vi.fn((component: unknown) => {
-					picker = component as { handleInput(data: string): void };
-					return { hide: vi.fn() };
-				}),
-				terminal: { rows: 40 },
+		const picker = openSelector(
+			{
+				settings,
+				session,
+				viewSession: session,
+				statusLine: { refresh: vi.fn() },
+				updateEditorBorderColor: vi.fn(),
+				showModelCycleTrack,
+				showError,
 			},
-			editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-			editor: {},
-			settings,
-			session,
-			viewSession: session,
-			statusLine: { invalidate: vi.fn() },
-			updateEditorBorderColor: vi.fn(),
-			keybindings: { getKeys: () => [], getDisplayString: () => "" },
-			showModelCycleTrack,
-			showError,
-		} as unknown as InteractiveModeContext);
-
-		controller.showModelSelector({ temporaryOnly: true });
-		if (!picker) throw new Error("Expected temporary model picker overlay");
-		picker.handleInput("@");
-		picker.handleInput("\n");
-		await Promise.resolve();
+			{ temporaryOnly: true },
+		);
+		try {
+			picker.handleInput("@");
+			picker.handleInput("\n");
+			// Quick-role picks are queued behind any pick still applying.
+			await cycleTrackShown.promise;
+		} finally {
+			picker.dispose();
+		}
 
 		expect(applyRoleModel).toHaveBeenCalledWith(quickRoles[1]);
 		expect(setModelTemporary).not.toHaveBeenCalled();
@@ -964,7 +852,7 @@ describe("selector setting side effects", () => {
 	it("switches the live session to the global default when the project default is unassigned", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for model selector test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const projectModel = getBundledModel("openai", "gpt-5.5");
 		const globalModel = getBundledModel("openai", "gpt-5.6");
@@ -985,19 +873,7 @@ describe("selector setting side effects", () => {
 		const showStatus = vi.fn((message: string) => {
 			if (message.includes("role cleared")) roleCleared.resolve();
 		});
-		let captured: unknown;
-		const controller = new SelectorController({
-			ui: {
-				requestRender: vi.fn(),
-				setFocus: vi.fn(),
-				showOverlay: vi.fn((component: unknown) => {
-					captured = component;
-					return { hide: vi.fn() };
-				}),
-				terminal: { rows: 40 },
-			},
-			editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-			editor: {},
+		const hub = openSelector({
 			settings,
 			session: {
 				model: projectModel,
@@ -1016,16 +892,11 @@ describe("selector setting side effects", () => {
 				setModel,
 				setThinkingLevel,
 			},
-			statusLine: { invalidate: statusInvalidate },
+			statusLine: { refresh: statusInvalidate },
 			updateEditorBorderColor,
-			keybindings: { getKeys: () => [], getDisplayString: () => "" },
 			showStatus,
 			showError,
-		} as unknown as InteractiveModeContext);
-
-		controller.showModelSelector();
-		const hub = captured as { handleInput(data: string): void; dispose(): void } | undefined;
-		if (!hub) throw new Error("Expected model hub overlay to be shown");
+		});
 		try {
 			hub.handleInput("\x1b[A"); // All models → Roles.
 			hub.handleInput("\n"); // Enter the role rows (scope → list focus).
@@ -1048,7 +919,7 @@ describe("selector setting side effects", () => {
 	it("switches to the project default when clearing a runtime-backed global default", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for model selector test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const projectModel = getBundledModel("openai", "gpt-5.5");
 		const globalModel = getBundledModel("openai", "gpt-5.6");
@@ -1070,19 +941,7 @@ describe("selector setting side effects", () => {
 			switchCompleted.resolve();
 			return { switched: true };
 		});
-		let captured: unknown;
-		const controller = new SelectorController({
-			ui: {
-				requestRender: vi.fn(),
-				setFocus: vi.fn(),
-				showOverlay: vi.fn((component: unknown) => {
-					captured = component;
-					return { hide: vi.fn() };
-				}),
-				terminal: { rows: 40 },
-			},
-			editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-			editor: {},
+		const hub = openSelector({
 			settings,
 			session: {
 				model: runtimeModel,
@@ -1101,19 +960,14 @@ describe("selector setting side effects", () => {
 				setModel,
 				setThinkingLevel: vi.fn(),
 			},
-			statusLine: { invalidate: vi.fn() },
+			statusLine: { refresh: vi.fn() },
 			updateEditorBorderColor: vi.fn(),
-			keybindings: { getKeys: () => [], getDisplayString: () => "" },
 			showStatus: vi.fn(),
 			showError: vi.fn(),
-		} as unknown as InteractiveModeContext);
-
-		controller.showModelSelector();
-		const hub = captured as { handleInput(data: string): void; dispose(): void } | undefined;
-		if (!hub) throw new Error("Expected model hub overlay to be shown");
+		});
 		try {
 			hub.handleInput("\t"); // Sidebar → model list.
-			hub.handleInput("\x1b[A"); // Runtime model → global fallback.
+			hub.handleInput(globalModel.id); // Search the global fallback below the runtime model.
 			hub.handleInput("\n"); // Open scoped role chips.
 			hub.handleInput("\x1b[C"); // Project default → global default.
 			hub.handleInput("\n"); // Clear the global default.
@@ -1131,7 +985,7 @@ describe("selector setting side effects", () => {
 	it("serializes a later default edit behind a pending cleared-project fallback", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for model selector test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const projectModel = getBundledModel("openai", "gpt-5.5");
 		const globalModel = getBundledModel("openai", "gpt-5.6");
@@ -1157,19 +1011,7 @@ describe("selector setting side effects", () => {
 		const showStatus = vi.fn((message: string) => {
 			if (message.includes("role cleared")) roleCleared.resolve();
 		});
-		let captured: unknown;
-		const controller = new SelectorController({
-			ui: {
-				requestRender: vi.fn(),
-				setFocus: vi.fn(),
-				showOverlay: vi.fn((component: unknown) => {
-					captured = component;
-					return { hide: vi.fn() };
-				}),
-				terminal: { rows: 40 },
-			},
-			editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-			editor: {},
+		const hub = openSelector({
 			settings,
 			session: {
 				model: projectModel,
@@ -1188,16 +1030,11 @@ describe("selector setting side effects", () => {
 				setModel,
 				setThinkingLevel: vi.fn(),
 			},
-			statusLine: { invalidate: vi.fn() },
+			statusLine: { refresh: vi.fn() },
 			updateEditorBorderColor: vi.fn(),
-			keybindings: { getKeys: () => [], getDisplayString: () => "" },
 			showStatus,
 			showError: vi.fn(),
-		} as unknown as InteractiveModeContext);
-
-		controller.showModelSelector();
-		const hub = captured as { handleInput(data: string): void; dispose(): void } | undefined;
-		if (!hub) throw new Error("Expected model hub overlay to be shown");
+		});
 		try {
 			hub.handleInput("\x1b[A"); // All models → Roles.
 			hub.handleInput("\n"); // Enter the role rows.
@@ -1226,7 +1063,7 @@ describe("selector setting side effects", () => {
 	it("does not switch the live session when unassigning a project default with no global fallback", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for model selector test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const projectModel = getBundledModel("openai", "gpt-5.5");
 		if (!projectModel) throw new Error("Expected bundled OpenAI model for selector test");
@@ -1241,19 +1078,7 @@ describe("selector setting side effects", () => {
 		const showStatus = vi.fn((message: string) => {
 			if (message.includes("role cleared")) roleCleared.resolve();
 		});
-		let captured: unknown;
-		const controller = new SelectorController({
-			ui: {
-				requestRender: vi.fn(),
-				setFocus: vi.fn(),
-				showOverlay: vi.fn((component: unknown) => {
-					captured = component;
-					return { hide: vi.fn() };
-				}),
-				terminal: { rows: 40 },
-			},
-			editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-			editor: {},
+		const hub = openSelector({
 			settings,
 			session: {
 				model: projectModel,
@@ -1272,16 +1097,11 @@ describe("selector setting side effects", () => {
 				setModel,
 				setThinkingLevel: vi.fn(),
 			},
-			statusLine: { invalidate: vi.fn() },
+			statusLine: { refresh: vi.fn() },
 			updateEditorBorderColor: vi.fn(),
-			keybindings: { getKeys: () => [], getDisplayString: () => "" },
 			showStatus,
 			showError,
-		} as unknown as InteractiveModeContext);
-
-		controller.showModelSelector();
-		const hub = captured as { handleInput(data: string): void; dispose(): void } | undefined;
-		if (!hub) throw new Error("Expected model hub overlay to be shown");
+		});
 		try {
 			hub.handleInput("\x1b[A"); // All models → Roles.
 			hub.handleInput("\n"); // Enter the role rows (scope → list focus).
@@ -1301,7 +1121,7 @@ describe("selector setting side effects", () => {
 	it("does not switch the live model when a --config overlay remains effective over the global default after the project default is unassigned", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for model selector test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const projectModel = getBundledModel("openai", "gpt-5.5");
 		const globalModel = getBundledModel("openai", "gpt-5.6");
@@ -1344,19 +1164,7 @@ describe("selector setting side effects", () => {
 			const showStatus = vi.fn((message: string) => {
 				if (message.includes("role cleared")) roleCleared.resolve();
 			});
-			let captured: unknown;
-			const controller = new SelectorController({
-				ui: {
-					requestRender: vi.fn(),
-					setFocus: vi.fn(),
-					showOverlay: vi.fn((component: unknown) => {
-						captured = component;
-						return { hide: vi.fn() };
-					}),
-					terminal: { rows: 40 },
-				},
-				editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-				editor: {},
+			const hub = openSelector({
 				settings,
 				session: {
 					model: projectModel,
@@ -1375,16 +1183,11 @@ describe("selector setting side effects", () => {
 					setModel,
 					setThinkingLevel: vi.fn(),
 				},
-				statusLine: { invalidate: statusInvalidate },
+				statusLine: { refresh: statusInvalidate },
 				updateEditorBorderColor,
-				keybindings: { getKeys: () => [], getDisplayString: () => "" },
 				showStatus,
 				showError,
-			} as unknown as InteractiveModeContext);
-
-			controller.showModelSelector();
-			const hub = captured as { handleInput(data: string): void; dispose(): void } | undefined;
-			if (!hub) throw new Error("Expected model hub overlay to be shown");
+			});
 			try {
 				hub.handleInput("\x1b[A"); // All models → Roles.
 				hub.handleInput("\n"); // Enter the role rows (scope → list focus).
@@ -1412,7 +1215,7 @@ describe("selector setting side effects", () => {
 	it("does not switch the live model when a --config overlay byte-identical to the global default remains effective after the project default is unassigned", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for model selector test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const projectModel = getBundledModel("openai", "gpt-5.5");
 		const sharedModel = getBundledModel("openai", "gpt-5.6");
@@ -1451,19 +1254,7 @@ describe("selector setting side effects", () => {
 			const showStatus = vi.fn((message: string) => {
 				if (message.includes("role cleared")) roleCleared.resolve();
 			});
-			let captured: unknown;
-			const controller = new SelectorController({
-				ui: {
-					requestRender: vi.fn(),
-					setFocus: vi.fn(),
-					showOverlay: vi.fn((component: unknown) => {
-						captured = component;
-						return { hide: vi.fn() };
-					}),
-					terminal: { rows: 40 },
-				},
-				editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-				editor: {},
+			const hub = openSelector({
 				settings,
 				session: {
 					model: projectModel,
@@ -1482,16 +1273,11 @@ describe("selector setting side effects", () => {
 					setModel,
 					setThinkingLevel: vi.fn(),
 				},
-				statusLine: { invalidate: vi.fn() },
+				statusLine: { refresh: vi.fn() },
 				updateEditorBorderColor: vi.fn(),
-				keybindings: { getKeys: () => [], getDisplayString: () => "" },
 				showStatus,
 				showError,
-			} as unknown as InteractiveModeContext);
-
-			controller.showModelSelector();
-			const hub = captured as { handleInput(data: string): void; dispose(): void } | undefined;
-			if (!hub) throw new Error("Expected model hub overlay to be shown");
+			});
 			try {
 				hub.handleInput("\x1b[A"); // All models → Roles.
 				hub.handleInput("\n"); // Enter the role rows (scope → list focus).
@@ -1519,7 +1305,7 @@ describe("selector setting side effects", () => {
 	it("re-enables auto thinking from defaultThinkingLevel when the global default has no explicit thinking", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for model selector test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const projectModel = getBundledModel("openai", "gpt-5.5");
 		const globalModel = getBundledModel("openai", "gpt-5.6");
@@ -1541,19 +1327,7 @@ describe("selector setting side effects", () => {
 		const showStatus = vi.fn((message: string) => {
 			if (message.includes("role cleared")) roleCleared.resolve();
 		});
-		let captured: unknown;
-		const controller = new SelectorController({
-			ui: {
-				requestRender: vi.fn(),
-				setFocus: vi.fn(),
-				showOverlay: vi.fn((component: unknown) => {
-					captured = component;
-					return { hide: vi.fn() };
-				}),
-				terminal: { rows: 40 },
-			},
-			editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-			editor: {},
+		const hub = openSelector({
 			settings,
 			session: {
 				model: projectModel,
@@ -1572,16 +1346,11 @@ describe("selector setting side effects", () => {
 				setModel,
 				setThinkingLevel,
 			},
-			statusLine: { invalidate: vi.fn() },
+			statusLine: { refresh: vi.fn() },
 			updateEditorBorderColor: vi.fn(),
-			keybindings: { getKeys: () => [], getDisplayString: () => "" },
 			showStatus,
 			showError: vi.fn(),
-		} as unknown as InteractiveModeContext);
-
-		controller.showModelSelector();
-		const hub = captured as { handleInput(data: string): void; dispose(): void } | undefined;
-		if (!hub) throw new Error("Expected model hub overlay to be shown");
+		});
 		try {
 			hub.handleInput("\x1b[A");
 			hub.handleInput("\n");
@@ -1603,7 +1372,7 @@ describe("selector setting side effects", () => {
 	it("resolves the global fallback from scoped models when nonempty", async () => {
 		const testTheme = await getThemeByName("dark");
 		if (!testTheme) throw new Error("Failed to load dark theme for model selector test");
-		setThemeInstance(testTheme);
+		setCurrentTheme(testTheme);
 
 		const projectModel = getBundledModel("openai", "gpt-5.5");
 		const globalModel = getBundledModel("openai", "gpt-5.6");
@@ -1622,19 +1391,7 @@ describe("selector setting side effects", () => {
 		});
 		// scopedModels contains ONLY projectModel; the global model is NOT in scopedModels.
 		const scopedModels = [{ model: projectModel }];
-		let captured: unknown;
-		const controller = new SelectorController({
-			ui: {
-				requestRender: vi.fn(),
-				setFocus: vi.fn(),
-				showOverlay: vi.fn((component: unknown) => {
-					captured = component;
-					return { hide: vi.fn() };
-				}),
-				terminal: { rows: 40 },
-			},
-			editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-			editor: {},
+		const hub = openSelector({
 			settings,
 			session: {
 				model: projectModel,
@@ -1653,16 +1410,11 @@ describe("selector setting side effects", () => {
 				setModel,
 				setThinkingLevel: vi.fn(),
 			},
-			statusLine: { invalidate: vi.fn() },
+			statusLine: { refresh: vi.fn() },
 			updateEditorBorderColor: vi.fn(),
-			keybindings: { getKeys: () => [], getDisplayString: () => "" },
 			showStatus,
 			showError: vi.fn(),
-		} as unknown as InteractiveModeContext);
-
-		controller.showModelSelector();
-		const hub = captured as { handleInput(data: string): void; dispose(): void } | undefined;
-		if (!hub) throw new Error("Expected model hub overlay to be shown");
+		});
 		try {
 			hub.handleInput("\x1b[A");
 			hub.handleInput("\n");

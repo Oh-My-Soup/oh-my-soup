@@ -1,13 +1,15 @@
 import type { ToolApprovalDecision } from "@oh-my-soup/pi-agent-core";
 import { isRecord } from "@oh-my-soup/pi-utils";
-import { REPORT_ISSUE_DEVICE_NAME } from "@oh-my-soup/pi-tui/tools/report-tool-issue";
-import { isResolutionDeviceName } from "@oh-my-soup/pi-tui/tools/resolve";
-import { ToolError } from "@oh-my-soup/pi-tui/tools/tool-errors";
-import { parseXdTopicUrl, parseXdUrl } from "@oh-my-soup/pi-tui/tools/xd-url";
+import { getEnabledEvalPreludes } from "../eval/preludes";
 import type { ToolSession } from "../tools";
 import { resolveToolTier } from "../tools/approval";
+import { REPORT_ISSUE_DEVICE_NAME } from "../tools/details/report-tool-issue";
+import { isResolutionDeviceName } from "../tools/details/resolve";
+import { getEvalDocTopics } from "../tools/eval-doc-topics";
 import { dispatchReportIssueDevice, reportIssueDeviceUsage } from "../tools/report-tool-issue";
 import { dispatchResolutionDevice, resolutionDeviceUsage } from "../tools/resolve";
+import { ToolError } from "../tools/tool-errors";
+import { parseXdTopicUrl, parseXdUrl } from "../tools/xd-url";
 import { dispatchXdevTool, resolveXdevTool, xdevDocs, xdevListing } from "../tools/xdev";
 import type {
 	InternalResource,
@@ -54,7 +56,12 @@ function deviceWriteTier(
 	}
 }
 
-/** Routes session-bound virtual tool devices through `xd://` URLs. */
+/**
+ * Routes session-bound virtual tool devices through `xd://` URLs: `read xd://` lists
+ * the mounted devices, `read xd://<tool>` returns a device's schema and docs, and
+ * `write xd://<tool>` with a JSON body calls it. `xd://<tool>/<topic>` reads the same
+ * doc topics as `help://<tool>/<topic>`.
+ */
 export class XdProtocolHandler implements ProtocolHandler {
 	readonly scheme = "xd";
 	readonly spec: SchemeSpec = {
@@ -127,10 +134,19 @@ export class XdProtocolHandler implements ProtocolHandler {
 		return name === null ? xdevListing(xdev) : xdevDocs(xdev, name);
 	}
 
-	/** `read xd://<tool>/<topic>`: one named doc topic of a tool. */
+	/**
+	 * `read xd://<tool>/<topic>`: one named doc topic of a tool, the same text as
+	 * `help://<tool>/<topic>` (a session without eval still serves the eval docs).
+	 */
 	#topic(session: ToolSession, name: string, topic: string): string {
-		const topics = session.getToolByName?.(name)?.docTopics?.();
-		if (!topics) throw new ToolError(`Tool '${name}' has no doc topics.`);
+		const tool = session.getToolByName?.(name);
+		const topics =
+			tool?.docTopics?.() ??
+			(name === "eval" && !tool
+				? getEvalDocTopics({ preludes: getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []) })
+				: undefined);
+		if (!topics)
+			throw new ToolError(tool ? `Tool '${name}' has no doc topics.` : `No tool '${name}' in this session.`);
 		const doc = topics[topic];
 		if (doc === undefined) {
 			throw new ToolError(`Unknown topic '${topic}' for ${name}. Available: ${Object.keys(topics).join(", ")}.`);

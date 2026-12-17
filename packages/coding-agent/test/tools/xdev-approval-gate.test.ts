@@ -19,6 +19,7 @@ import type { Tool, ToolSession } from "@oh-my-soup/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-soup/pi-coding-agent/tools/write";
 import { resolveXdevTool, type XdevState } from "@oh-my-soup/pi-coding-agent/tools/xdev";
 import { TempDir } from "@oh-my-soup/pi-utils";
+import { noopContextActions, noopExtensionActions } from "../helpers/sdk-bare-session";
 
 const DEVICE = "mcp__jira_addcomment";
 
@@ -27,7 +28,7 @@ let authStorage: AuthStorage;
 let modelRegistry: ModelRegistry;
 
 beforeAll(async () => {
-	root = TempDir.createSync("@pi-xdev-approval-");
+	root = TempDir.createSync("pi-xdev-approval-");
 	authStorage = await AuthStorage.create(path.join(root.path(), "testauth.db"));
 	modelRegistry = new ModelRegistry(authStorage);
 });
@@ -38,66 +39,7 @@ afterAll(() => {
 
 function runnerWith(sessionManager: SessionManager, select: ExtensionUIContext["select"]): ExtensionRunner {
 	const runner = new ExtensionRunner([], new ExtensionRuntime(), root.path(), sessionManager, modelRegistry);
-	runner.initialize(
-		{
-			sendMessage: () => {},
-			sendUserMessage: async () => {},
-			appendEntry: () => {},
-			setLabel: () => {},
-			getActiveTools: () => [],
-			getAllTools: () => [],
-			setActiveTools: async () => {},
-			getCommands: () => [],
-			setModel: async () => false,
-			getThinkingLevel: () => undefined,
-			setThinkingLevel: () => {},
-			getSessionName: () => undefined,
-			setSessionName: async () => {},
-		},
-		{
-			getModel: () => undefined,
-			isIdle: () => true,
-			abort: () => {},
-			hasPendingMessages: () => false,
-			shutdown: () => {},
-			getContextUsage: () => undefined,
-			compact: async () => {},
-			getSystemPrompt: () => [],
-		},
-		undefined,
-		{
-			select,
-			confirm: async () => false,
-			input: async () => undefined,
-			notify: () => {},
-			onTerminalInput: () => () => {},
-			rerenderMessage: () => {},
-			refreshTranscript: () => {},
-			getLinkClicksAvailable: () => false,
-			setStatus: () => {},
-			setWorkingMessage: () => {},
-			setWidget: () => {},
-			setFooter: () => {},
-			setHeader: () => {},
-			setTitle: () => {},
-			custom: async <T>() => undefined as T,
-			pasteToEditor: () => {},
-			setEditorText: () => {},
-			getEditorText: () => "",
-			editor: async () => undefined,
-			addAutocompleteProvider: () => {},
-			setEditorComponent: () => {},
-			getEditorComponent: () => undefined,
-			get theme() {
-				return {} as never;
-			},
-			getAllThemes: async () => [],
-			getTheme: async () => undefined,
-			setTheme: async () => ({ success: false, error: "not implemented" }),
-			getToolsExpanded: () => false,
-			setToolsExpanded: () => {},
-		} satisfies ExtensionUIContext,
-	);
+	runner.initialize(noopExtensionActions(), noopContextActions(), undefined, { ...runner.getUIContext(), select });
 	return runner;
 }
 
@@ -172,7 +114,7 @@ function context(sessionManager: SessionManager, settings: Record<string, unknow
 		hasQueuedMessages: () => false,
 		abort: () => {},
 		settings: Settings.isolated(settings),
-	} as AgentToolContext;
+	};
 }
 
 /**

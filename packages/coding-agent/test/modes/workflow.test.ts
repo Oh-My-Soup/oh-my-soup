@@ -1,19 +1,12 @@
-import { beforeAll, describe, expect, it } from "bun:test";
-import { initTheme } from "@oh-my-soup/pi-tui/theme";
+import { describe, expect, it } from "bun:test";
 import { renderWorkflowNotice } from "@oh-my-soup/pi-coding-agent/modes/magic-keywords";
-import {
-	containsMagicKeyword,
-	highlightMagicKeywords,
-	setMagicKeywords,
-} from "@oh-my-soup/pi-tui/prompt/magic-keywords";
+import { containsMagicKeyword } from "@oh-my-soup/pi-coding-agent/session/magic-keywords";
+import { magicKeywordDecorator } from "@oh-my-soup/pi-coding-agent/ui/composer/magic-keywords";
 
 const containsWorkflow = (text: string) => containsMagicKeyword(text, "workflowz");
-const highlightWorkflow = (text: string) => highlightMagicKeywords(text);
-
-beforeAll(() => {
-	initTheme();
-	setMagicKeywords([{ word: "workflowz", hue: [30, 150] }]);
-});
+const decorateWorkflow = magicKeywordDecorator(() => [{ word: "workflowz", hue: [30, 150] }]);
+/** The substrings the composer glows in `text`. */
+const highlightWorkflow = (text: string) => decorateWorkflow(text).map(({ from, to }) => text.slice(from, to));
 
 describe("workflow keyword detection", () => {
 	it("matches the lowercase trigger word delimited by whitespace or a string edge", () => {
@@ -44,7 +37,7 @@ describe("workflow keyword detection", () => {
 describe("workflow notice", () => {
 	it("defaults to workpools and hides eval-defined tools when disabled", () => {
 		const context = {
-			taskBatch: true,
+			tools: ["task", "eval"],
 			scoutAvailable: true,
 			py: true,
 			js: false,
@@ -62,26 +55,20 @@ describe("workflow notice", () => {
 });
 
 describe("workflow keyword highlighting", () => {
-	it("decorates the keyword with zero-width escapes, preserving visible text", () => {
-		const input = "please workflowz this";
-		const decorated = highlightWorkflow(input);
-		expect(decorated).not.toBe(input);
-		expect(decorated).toContain("\x1b");
-		expect(Bun.stripANSI(decorated)).toBe(input);
+	it("decorates exactly the keyword span", () => {
+		const [decoration, ...rest] = decorateWorkflow("please workflowz this");
+		expect(rest).toEqual([]);
+		expect(decoration).toMatchObject({ from: 7, to: 16 });
 	});
 
-	it("decorates punctuation-adjacent prose while preserving visible text", () => {
-		const input = 'please "workflowz," then continue';
-		const decorated = highlightWorkflow(input);
-		expect(decorated).not.toBe(input);
-		expect(Bun.stripANSI(decorated)).toBe(input);
+	it("decorates punctuation-adjacent prose", () => {
+		expect(highlightWorkflow('please "workflowz," then continue')).toEqual(["workflowz"]);
 	});
 
-	it("leaves text without the standalone keyword untouched", () => {
+	it("leaves text without the standalone keyword undecorated", () => {
 		// Probe hits the substring but token/path boundaries fail — no decoration.
-		expect(highlightWorkflow("workflowzed builds")).toBe("workflowzed builds");
-		expect(highlightWorkflow("Workflowz this")).toBe("Workflowz this");
-		const filePath = "packages/coding-agent/test/modes/workflowz.test.ts";
-		expect(highlightWorkflow(filePath)).toBe(filePath);
+		expect(highlightWorkflow("workflowzed builds")).toEqual([]);
+		expect(highlightWorkflow("Workflowz this")).toEqual([]);
+		expect(highlightWorkflow("packages/coding-agent/test/modes/workflowz.test.ts")).toEqual([]);
 	});
 });

@@ -1,6 +1,6 @@
 /**
- * Local IDA Pro install detection. IDA features (`read` views, the `ida` tool) are only
- * exposed when {@link cfgIdaAvailable} finds an install shipping idalib.
+ * Local IDA Pro install detection used by disassembler backend selection and by the `ida`
+ * tool, which is only exposed when {@link cfgIdaAvailable} finds an install shipping idalib.
  *
  * Detection is synchronous because tool gating and prompt rendering are synchronous; it runs
  * once per settings input change (memoized by the registry), never per call.
@@ -86,11 +86,11 @@ export function locateIdaInstall(configured: string | undefined): string | undef
 	return candidates.find((dir): dir is string => !!dir && hasIdalib(dir));
 }
 
-/** IDA install directory when `ida.enabled` is on and an install is found; undefined otherwise. */
-export const cfgIdaInstall = combine(
-	{ enabled: cfgIdaEnabled, installDir: cfgIdaInstallDir },
-	({ enabled, installDir }) => (enabled ? locateIdaInstall(installDir?.trim() || undefined) : undefined),
-);
+/** Installed IDA directory with idalib, independent of backend selection. */
+export const cfgIdaInstall = cfgIdaInstallDir.map(dir => locateIdaInstall(dir?.trim() || undefined));
 
-/** Whether IDA features (`read` views, the `ida` tool) are exposed. */
-export const cfgIdaAvailable = cfgIdaInstall.map(dir => dir !== undefined);
+/** Whether the `ida` tool is exposed: `ida.enabled` is on and an install is found, whichever backend is active. */
+export const cfgIdaAvailable = combine(
+	{ enabled: cfgIdaEnabled, install: cfgIdaInstall },
+	({ enabled, install }) => enabled && install !== undefined,
+);

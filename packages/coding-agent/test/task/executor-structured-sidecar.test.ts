@@ -9,15 +9,9 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ModelRegistry } from "@oh-my-soup/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
-import type { CreateAgentSessionResult } from "@oh-my-soup/pi-coding-agent/sdk";
-import type { LoadExtensionsResult } from "@oh-my-soup/pi-coding-agent/extensibility/extensions/types";
-import * as sdkModule from "@oh-my-soup/pi-coding-agent/sdk";
-import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-soup/pi-coding-agent/session/agent-session";
+import type { AgentSession } from "@oh-my-soup/pi-coding-agent/session/agent-session";
 import { runSubprocess } from "@oh-my-soup/pi-coding-agent/task/executor";
-import type { AgentDefinition } from "@oh-my-soup/pi-coding-agent/task/types";
-import { EventBus } from "@oh-my-soup/pi-coding-agent/utils/event-bus";
 import { AgentProtocolHandler } from "@oh-my-soup/pi-coding-agent/internal-urls/agent-protocol";
 import { parseInternalUrl } from "@oh-my-soup/pi-coding-agent/internal-urls/parse";
 import {
@@ -25,74 +19,33 @@ import {
 	resetRegisteredArtifactDirsForTests,
 } from "@oh-my-soup/pi-coding-agent/internal-urls/registry-helpers";
 import { AgentRegistry } from "@oh-my-soup/pi-coding-agent/registry/agent-registry";
-import type { SessionManager } from "@oh-my-soup/pi-coding-agent/session/session-manager";
+import * as sdkModule from "@oh-my-soup/pi-coding-agent/sdk";
 import { formatTaskResultSummary } from "@oh-my-soup/pi-coding-agent/task/result-summary";
 import { NotesTool } from "@oh-my-soup/pi-coding-agent/tools/notes";
-import { createSessionDefaults } from "../helpers/session-defaults";
+import { EventBus } from "@oh-my-soup/pi-coding-agent/utils/event-bus";
+import type { LoadExtensionsResult } from "@oh-my-soup/pi-coding-agent/extensibility/extensions/types";
+import {
+	childSessionDefaults,
+	executorOptions,
+	mockCreateAgentSession,
+	sessionEvents,
+	yieldEnd,
+} from "../helpers/Ucodingagen10";
 
-function createMockSession(
-	onPrompt: (params: { emit: (event: AgentSessionEvent) => void }) => void | Promise<void>,
-	manager?: SessionManager,
-): AgentSession {
-	const listeners: Array<(event: AgentSessionEvent) => void> = [];
-	const emit = (event: AgentSessionEvent) => {
-		for (const listener of listeners) listener(event);
-	};
-	const session = {
-		...createSessionDefaults(),
-		state: { messages: [] },
-		agent: { state: { systemPrompt: ["test"] } },
-		model: undefined,
-		extensionRunner: undefined,
-		sessionManager: manager ?? { appendSessionInit: () => {} },
-		dispose: async () => manager?.close(),
-		getActiveToolNames: () => ["read", "yield"],
-		getEnabledToolNames: () => ["read", "yield"],
-		subscribe: (listener: (event: AgentSessionEvent) => void) => {
-			listeners.push(listener);
-			return () => {
-				const index = listeners.indexOf(listener);
-				if (index >= 0) listeners.splice(index, 1);
-			};
-		},
-		prompt: async (_text: string, _options?: PromptOptions) => {
-			await onPrompt({ emit });
+const schema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] };
+
+function yieldPayload(id: string, artifactsDir: string, data: unknown) {
+	const { emit, subscribe } = sessionEvents();
+	mockCreateAgentSession({
+		...childSessionDefaults(),
+		subscribe,
+		prompt: async () => {
+			emit(yieldEnd(data));
 			return true;
 		},
-	};
-	return session as unknown as AgentSession;
+	} as unknown as AgentSession);
+	return executorOptions(id, { artifactsDir, outputSchema: schema, settings: Settings.isolated() });
 }
-
-function yieldEmittingSession(data: unknown): AgentSession {
-	return createMockSession(({ emit }) => {
-		emit({
-			type: "tool_execution_end",
-			toolCallId: "tool-sidecar",
-			toolName: "yield",
-			result: {
-				content: [{ type: "text", text: "Result submitted." }],
-				details: { status: "success", data },
-			},
-			isError: false,
-		});
-	});
-}
-
-function createSessionResult(session: AgentSession): CreateAgentSessionResult {
-	return {
-		session,
-		extensionsResult: { extensions: [], errors: [], runtime: {} as unknown } as unknown as LoadExtensionsResult,
-		setToolUIContext: () => {},
-		eventBus: new EventBus(),
-	};
-}
-
-const baseAgent: AgentDefinition = {
-	name: "task",
-	description: "test",
-	systemPrompt: "test",
-	source: "bundled",
-};
 
 describe("structured output sidecar lifecycle", () => {
 	let artifactsDir: string | undefined;
@@ -120,31 +73,35 @@ describe("structured output sidecar lifecycle", () => {
 				sessionManager: manager,
 				settings: Settings.isolated(),
 			});
-			const session = createMockSession(async ({ emit }) => {
-				await notes.execute("save", { op: "set", key: "recovery", text: "address 0x402000; retained evidence" });
-				emit({
-					type: "tool_execution_end",
-					toolCallId: "yield-notes",
-					toolName: "yield",
-					result: { content: [], details: { status: "success", data } },
-					isError: false,
-				});
-			}, manager);
-			return createSessionResult(session);
+			const { emit, subscribe } = sessionEvents();
+			const session = {
+				...childSessionDefaults(),
+				sessionManager: manager,
+				dispose: async () => manager.close(),
+				subscribe,
+				prompt: async () => {
+					await notes.execute("save", { op: "set", key: "recovery", text: "address 0x402000; retained evidence" });
+					emit(yieldEnd(data, "yield-notes"));
+					return true;
+				},
+			} as unknown as AgentSession;
+			return {
+				session,
+				extensionsResult: { extensions: [], errors: [] } as unknown as LoadExtensionsResult,
+				setToolUIContext: () => {},
+				eventBus: new EventBus(),
+			};
 		});
-		const result = await runSubprocess({
-			cwd: artifactsDir,
-			agent: baseAgent,
-			task: "save findings",
-			index: 0,
-			id: "NotesWorker",
-			settings: Settings.isolated(),
-			modelRegistry: { refresh: async () => {} } as unknown as ModelRegistry,
-			enableLsp: false,
-			keepAlive: false,
-			artifactsDir,
-			outputSchema: { type: "object", properties: { notes: { type: "string" } }, required: ["notes"] },
-		});
+		const result = await runSubprocess(
+			executorOptions("NotesWorker", {
+				cwd: artifactsDir,
+				task: "save findings",
+				settings: Settings.isolated(),
+				keepAlive: false,
+				artifactsDir,
+				outputSchema: { type: "object", properties: { notes: { type: "string" } }, required: ["notes"] },
+			}),
+		);
 		const summary = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 		const uri = /<notes href="([^"]+)"/.exec(summary)?.[1];
 		if (!uri) throw new Error("Completion did not expose saved notes");
@@ -163,8 +120,7 @@ describe("structured output sidecar lifecycle", () => {
 		const sidecarPath = path.join(artifactsDir, `${id}.json`);
 		await fs.writeFile(sidecarPath, JSON.stringify({ summary: "stale from an earlier turn" }));
 
-		const session = yieldEmittingSession({ ok: true });
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
+		const options = yieldPayload(id, artifactsDir, { ok: true });
 
 		const originalWrite = Bun.write.bind(Bun);
 		vi.spyOn(Bun, "write").mockImplementation(((dest: unknown, ...rest: unknown[]) => {
@@ -174,18 +130,7 @@ describe("structured output sidecar lifecycle", () => {
 			return (originalWrite as (...args: unknown[]) => unknown)(dest, ...rest);
 		}) as typeof Bun.write);
 
-		const result = await runSubprocess({
-			cwd: "/tmp",
-			agent: baseAgent,
-			task: "do work",
-			index: 0,
-			id,
-			settings: Settings.isolated(),
-			modelRegistry: { refresh: async () => {} } as unknown as ModelRegistry,
-			enableLsp: false,
-			artifactsDir,
-			outputSchema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
-		});
+		const result = await runSubprocess(options);
 
 		expect(result.exitCode).toBe(0);
 		expect(result.structuredOutput).toMatchObject({ status: "valid", data: { ok: true } });
@@ -207,8 +152,7 @@ describe("structured output sidecar lifecycle", () => {
 		const sidecarPath = path.join(artifactsDir, `${id}.json`);
 		await fs.writeFile(sidecarPath, JSON.stringify({ summary: "stale from an earlier turn" }));
 
-		const session = yieldEmittingSession({ ok: true });
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
+		const options = yieldPayload(id, artifactsDir, { ok: true });
 
 		const originalStringify = JSON.stringify.bind(JSON);
 		vi.spyOn(JSON, "stringify").mockImplementation(((value: unknown, ...rest: unknown[]) => {
@@ -227,18 +171,7 @@ describe("structured output sidecar lifecycle", () => {
 			return (originalStringify as (...args: unknown[]) => unknown)(value, ...rest) as string;
 		}) as typeof JSON.stringify);
 
-		const result = await runSubprocess({
-			cwd: "/tmp",
-			agent: baseAgent,
-			task: "do work",
-			index: 0,
-			id,
-			settings: Settings.isolated(),
-			modelRegistry: { refresh: async () => {} } as unknown as ModelRegistry,
-			enableLsp: false,
-			artifactsDir,
-			outputSchema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
-		});
+		const result = await runSubprocess(options);
 
 		expect(result.structuredOutput?.data).toEqual({ ok: true });
 		await expect(fs.stat(sidecarPath)).rejects.toThrow();
@@ -253,25 +186,12 @@ describe("structured output sidecar lifecycle", () => {
 
 		// `ok` is a string, not a boolean — violates the schema below, but the
 		// data still parses and must be preserved.
-		const session = yieldEmittingSession({ ok: "not-a-boolean" });
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
+		const options = yieldPayload(id, artifactsDir, { ok: "not-a-boolean" });
 
-		const result = await runSubprocess({
-			cwd: "/tmp",
-			agent: baseAgent,
-			task: "do work",
-			index: 0,
-			id,
-			settings: Settings.isolated(),
-			modelRegistry: { refresh: async () => {} } as unknown as ModelRegistry,
-			enableLsp: false,
-			artifactsDir,
-			outputSchema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
-		});
+		const result = await runSubprocess(options);
 
 		expect(result.structuredOutput?.status).toBe("invalid");
 		const sidecarPath = path.join(artifactsDir, `${id}.json`);
-		await expect(fs.stat(sidecarPath)).resolves.toBeDefined();
 		const sidecar = JSON.parse(await fs.readFile(sidecarPath, "utf-8"));
 		expect(sidecar).toEqual({ ok: "not-a-boolean" });
 	});

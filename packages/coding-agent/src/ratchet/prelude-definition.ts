@@ -1,10 +1,10 @@
 import { type } from "@oh-my-soup/omstype";
 import type { AgentToolResult, ToolApprovalDecision } from "@oh-my-soup/pi-agent-core";
 import type { ModelCost } from "@oh-my-soup/pi-catalog/types";
-import type { ExtensionAskDialogResult } from "@oh-my-soup/pi-tui/overlays/ask-dialog";
-import { ToolError } from "@oh-my-soup/pi-tui/tools/tool-errors";
+import type { ExtensionAskDialogResult } from "../modes/view-model/overlays/ask-dialog";
+import { ToolError } from "../tools/tool-errors";
 import { untilAborted } from "@oh-my-soup/pi-utils";
-import type { EvalPreludeContext, EvalPreludeDefinition } from "../eval/preludes";
+import type { EvalPreludeContext, HostEvalPreludeDefinition } from "../eval/preludes";
 import { cfgRatchetEnabled } from "../tools/settings";
 import ratchetDocumentation from "../prompts/tools/ratchet.md" with { type: "text" };
 import type { ToolSession } from "../tools";
@@ -275,7 +275,7 @@ async function invokeRatchet(
 }
 
 /** Create the ratchet eval prelude; `/ratchet` enables it for the session via `ratchet.enabled`. */
-export function createRatchetPrelude(session: ToolSession): EvalPreludeDefinition {
+export function createRatchetPrelude(session: ToolSession): HostEvalPreludeDefinition {
 	const lookup = catalogPriceLookup(session);
 	return {
 		name: "ratchet",

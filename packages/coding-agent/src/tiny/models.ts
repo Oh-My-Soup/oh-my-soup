@@ -90,17 +90,8 @@ export function isTinyTitleLocalModelKey(value: string): value is TinyTitleLocal
 	return TINY_TITLE_LOCAL_MODELS.some(model => model.key === value);
 }
 
-export function getTinyTitleModelSpec(key: TinyTitleLocalModelKey): (typeof TINY_TITLE_LOCAL_MODELS)[number] {
-	const spec = TINY_TITLE_LOCAL_MODELS.find(model => model.key === key);
-	if (!spec) throw new Error(`Unknown tiny title model: ${key}`);
-	return spec;
-}
-
 /** Default memory model: use the configured online tiny or smol model. */
 export const ONLINE_MEMORY_MODEL_KEY = "online";
-
-/** Recommended local model for memory tasks when none is named. */
-export const DEFAULT_MEMORY_LOCAL_MODEL_KEY = "lfm2-1.2b";
 
 /**
  * Local models for Mnemopi memory tasks (fact extraction + consolidation).
@@ -196,22 +187,6 @@ export const TINY_MEMORY_MODEL_OPTIONS = [
 		description: model.description,
 	})),
 ] satisfies ReadonlyArray<{ value: TinyMemoryModelKey; label: string; description: string }>;
-
-export function isTinyMemoryLocalModelKey(value: string): value is TinyMemoryLocalModelKey {
-	return TINY_MEMORY_LOCAL_MODELS.some(model => model.key === value);
-}
-
-export function getTinyMemoryModelSpec(key: TinyMemoryLocalModelKey): (typeof TINY_MEMORY_LOCAL_MODELS)[number] {
-	const spec = TINY_MEMORY_LOCAL_MODELS.find(model => model.key === key);
-	if (!spec) throw new Error(`Unknown tiny memory model: ${key}`);
-	return spec;
-}
-
-/** Return whether a memory local model may emit reasoning tokens before answers. */
-export function isTinyMemoryReasoningModelKey(key: TinyMemoryLocalModelKey): boolean {
-	const spec = getTinyMemoryModelSpec(key);
-	return "reasoning" in spec && spec.reasoning === true;
-}
 
 /** Any local model key (title or memory), used by the shared inference worker. */
 export type TinyLocalModelKey = TinyTitleLocalModelKey | TinyMemoryLocalModelKey;

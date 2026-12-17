@@ -1,7 +1,6 @@
 import * as path from "node:path";
 import type { Node } from "@babel/types";
 import { astMatch, nodeChainAt, search } from "@oh-my-soup/pi-natives";
-import { getLanguageFromPath } from "@oh-my-soup/pi-tui/lang-from-path";
 import { countNewlines, untilAborted } from "@oh-my-soup/pi-utils";
 import {
 	getActiveOrPendingClient,
@@ -16,7 +15,9 @@ import { normalizeLocationResult } from "../../lsp/diagnostics";
 import { getLspServersForFile, isProjectAwareLspServer } from "../../lsp/servers";
 import { cfgLspEnabled } from "../../lsp/settings";
 import type { Hover, Location, LocationLink, LspClient, Position } from "../../lsp/types";
-import { extractHoverText, fileToUri, uriToFile } from "../../lsp/utils";
+import { fileToUri, uriToFile } from "../../lsp/uri";
+import { extractHoverText } from "../../lsp/utils";
+import { getLanguageFromPath } from "../../utils/lang-from-path";
 import type { ToolSession } from "..";
 import { relativeSearchResultPath } from "../path-utils";
 import { throwIfAborted } from "../tool-errors";

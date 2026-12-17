@@ -12,7 +12,7 @@ Compute on flat, finite float32 arrays. Use `{"op":"status"}` to inspect the bac
 {"op":"matmul","rows":2,"inner":2,"cols":1,"a":[1,2,3,4],"b":[5,6]}
 ```
 
-Each array ≤1,048,576 values. Nonfinite results fail. JSON text: `{device,values}` or, above 64 values, `{device,count,preview,artifact}`. The `artifact://` file contains the complete `{device,values}`.
+Each array ≤1,048,576 values. Nonfinite results fail. JSON text: `{device,values}` or, above 64 values, `{device,count,preview,artifact}`. The `local://<N>.log` spill it names contains the complete `{device,values}`.
 
 JS eval:
 ```js

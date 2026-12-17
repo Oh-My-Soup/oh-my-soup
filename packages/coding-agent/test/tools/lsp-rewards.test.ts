@@ -4,8 +4,8 @@ import { ModelRegistry } from "@oh-my-soup/pi-coding-agent/config/model-registry
 import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-soup/pi-coding-agent/edit";
 import { LspTool } from "@oh-my-soup/pi-coding-agent/lsp";
-import { BiomeClient, clearLinterClientCache } from "@oh-my-soup/pi-coding-agent/lsp/clients";
-import { configCache } from "@oh-my-soup/pi-coding-agent/lsp/config";
+import { BiomeClient } from "@oh-my-soup/pi-coding-agent/lsp/clients";
+import * as lspConfigs from "@oh-my-soup/pi-coding-agent/lsp/config";
 import type { ServerConfig } from "@oh-my-soup/pi-coding-agent/lsp/types";
 import { mnemopiBackend } from "@oh-my-soup/pi-coding-agent/mnemopi/backend";
 import * as feedback from "@oh-my-soup/pi-coding-agent/mnemopi/reward-check";
@@ -18,7 +18,7 @@ import { ToolChoiceQueue } from "@oh-my-soup/pi-coding-agent/session/tool-choice
 import type { DeferredDiagnosticsEntry, ToolSession } from "@oh-my-soup/pi-coding-agent/tools";
 import { AstEditTool } from "@oh-my-soup/pi-coding-agent/tools/ast-edit";
 import { WriteTool } from "@oh-my-soup/pi-coding-agent/tools/write";
-import { ensureThemeSync } from "@oh-my-soup/pi-tui/theme";
+import { ensureTheme } from "@oh-my-soup/pi-coding-agent/ui/theme/service";
 import { TempDir } from "@oh-my-soup/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { writeFakeExecutable } from "../helpers/fake-executable";
@@ -29,9 +29,15 @@ let auth: AuthStorage;
 let agent: AgentSession;
 let tools: ToolSession;
 let rewards: RewardSession;
+/** The LSP config every lookup in the session sees; no user or project config is read. */
+let lspConfig: lspConfigs.LspConfig;
+
+function useLspConfig(config: lspConfigs.LspConfig): void {
+	lspConfig = config;
+}
 
 beforeEach(async () => {
-	ensureThemeSync();
+	ensureTheme();
 	root = TempDir.createSync("@oms-diagnostic-rewards-");
 	auth = createInMemoryAuthStorage();
 	const settings = Settings.isolated({
@@ -80,13 +86,12 @@ beforeEach(async () => {
 		},
 		getFileMutationVersion: file => versions.get(file) ?? 0,
 	};
-	configCache.set(tools.cwd, { servers: {} });
+	useLspConfig({ servers: {} });
+	vi.spyOn(lspConfigs, "getConfig").mockImplementation(() => lspConfig);
 });
 
 afterEach(async () => {
 	vi.restoreAllMocks();
-	configCache.delete(root.path());
-	clearLinterClientCache();
 	await agent.dispose();
 	auth.close();
 	await root.remove();
@@ -156,10 +161,10 @@ describe("diagnostic reward evidence", () => {
 			resolvedCommand: root.join("nonexistent-biome"),
 			createClient: BiomeClient.create,
 		};
-		configCache.set(tools.cwd, { servers: { rule, missing } });
+		useLspConfig({ servers: { rule, missing } });
 		await lsp.execute("partial", { action: "diagnostics", file: "src/b.ts" });
 		expect(rewards.stats().outcomes).toBe(0);
-		configCache.set(tools.cwd, { servers: { rule } });
+		useLspConfig({ servers: { rule } });
 		const result = await lsp.execute("glob", { action: "diagnostics", file: "src/*.ts" });
 		expect(result.details?.success).toBe(true);
 		expect(rewards.stats().byKind).toEqual([{ kind: "diagnostics", outcomes: 2, successes: 1 }]);
@@ -169,7 +174,7 @@ describe("diagnostic reward evidence", () => {
 
 	it("journals inline checks before crediting them and never treats a deduplicated error as a repair", async () => {
 		const waitForLedger = watchOutcomes();
-		configCache.set(tools.cwd, { servers: { rule: equalityRule() } });
+		useLspConfig({ servers: { rule: equalityRule() } });
 		const writer = new WriteTool(tools);
 		const path = "compare.ts";
 		await writer.execute("write", { path, content: bad });
@@ -196,7 +201,7 @@ describe("diagnostic reward evidence", () => {
 			queueDeferredDiagnostics: queued.resolve,
 			getToolChoiceQueue: () => queue,
 		};
-		configCache.set(tools.cwd, { servers: { slow: equalityRule(release.promise) } });
+		useLspConfig({ servers: { slow: equalityRule(release.promise) } });
 		const result = await new WriteTool(session).execute("write", { path: "late.ts", content: bad });
 		expect(result.details?.diagnostics).toBeUndefined();
 		expect(rewards.stats().outcomes).toBe(0);
@@ -207,7 +212,7 @@ describe("diagnostic reward evidence", () => {
 		const next = Promise.withResolvers<void>();
 		const stale = Promise.withResolvers<DeferredDiagnosticsEntry>();
 		const observed = vi.spyOn(feedback, "recordDiagnosticResult");
-		configCache.set(tools.cwd, { servers: { pending: equalityRule(next.promise) } });
+		useLspConfig({ servers: { pending: equalityRule(next.promise) } });
 		const path = root.join("changed.ts");
 		await Bun.write(path, good);
 		await new EditTool({ ...session, queueDeferredDiagnostics: stale.resolve }, "replace").execute("edit", {
@@ -227,7 +232,7 @@ describe("diagnostic reward evidence", () => {
 	});
 
 	it("does not let a rejected prediction, settlement or observer break diagnostics or a committed write", async () => {
-		configCache.set(tools.cwd, { servers: { rule: equalityRule() } });
+		useLspConfig({ servers: { rule: equalityRule() } });
 		vi.spyOn(feedback, "recordDiagnosticResult").mockImplementation(() => {
 			throw new Error("ledger closed");
 		});

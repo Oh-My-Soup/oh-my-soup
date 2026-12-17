@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { Agent } from "@oh-my-soup/pi-agent-core";
+import { Agent, type AgentToolContext } from "@oh-my-soup/pi-agent-core";
 import { AsyncJobManager } from "@oh-my-soup/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-soup/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
@@ -122,7 +122,7 @@ describe("shell verification result", () => {
 
 	it("counts compiler, build and lint results only with compatible exits and recognizable reports", () => {
 		expect(rewardCommandPassed(types, clean, 0)).toBe(true);
-		const wrapped = `${error}\n\nWall time: 1.42 seconds\nCommand exited with code 1`;
+		const wrapped = `${error}\n\n[exit code 1]`;
 		expect(rewardCommandPassed(types, wrapped, 1)).toBe(false);
 		const diagnostic = "src/a.ts(2,9): error TS2322: Type 'number' is not assignable to type 'string'.";
 		expect(rewardCommandPassed("bun check", diagnostic, 2)).toBe(false);
@@ -158,7 +158,7 @@ it("observes a local completion once, leaving explicit Verify to own its nested 
 	await using root = await TempDir.create("@shell-evidence-");
 	const auth = createInMemoryAuthStorage();
 	const jobs = new AsyncJobManager({});
-	const artifacts = new ArtifactManager(root.join("artifacts"));
+	const artifacts = new ArtifactManager(root.join("artifacts"), null);
 	const settings = Settings.isolated({
 		"memory.backend": "mnemopi",
 		"mnemopi.dbPath": root.join("bank.db"),
@@ -167,8 +167,6 @@ it("observes a local completion once, leaving explicit Verify to own its nested 
 		"mnemopi.llmMode": "none",
 		"mnemopi.autoRetain": false,
 		"mnemopi.contradictionMode": "off",
-		"async.enabled": true,
-		"bash.autoBackground.enabled": false,
 		"bashInterceptor.enabled": false,
 		"tools.approval": { bash: "allow", read: "allow" },
 	});
@@ -193,13 +191,14 @@ it("observes a local completion once, leaving explicit Verify to own its nested 
 			cwd: root.path(),
 			hasUI: false,
 			asyncJobManager: jobs,
+			timedPromotion: false,
 			getSessionFile: () => null,
 			getSessionSpawns: () => null,
 			getSessionId: () => session.sessionId,
 			getMnemopiSessionState: () => getMnemopiSessionState(session),
 			getArtifactManager: () => artifacts,
 			getArtifactsDir: () => artifacts.dir,
-			allocateOutputArtifact: name => artifacts.allocatePath(name),
+			allocateOutputArtifact: () => artifacts.allocatePath(),
 		};
 		const bash = new BashTool(tools);
 		const bridged = (await BUILTIN_TOOLS.bash(tools)) ?? undefined;
@@ -222,7 +221,18 @@ test("answer", () => expect(answer).toBe(42));`;
 		expect(rewards.stats()).toMatchObject({ outcomes: 1, successes: 0 });
 		await Bun.write(file, after);
 		rewards.recordChange({ path: file, before, after, tool: "edit" });
-		const pending = await bash.execute("background", { command, async: true });
+		// An incoming message promotes the run to a job at once.
+		const steering = new AbortController();
+		steering.abort();
+		const pending = await bash.execute("background", { command }, undefined, undefined, {
+			toolCall: {
+				batchId: "background",
+				total: 1,
+				index: 0,
+				toolCalls: [{ name: "bash", id: "background" }],
+				steeringSignal: steering.signal,
+			},
+		} as AgentToolContext);
 		const job = jobs.getJob(pending.details!.async!.jobId)!;
 		await job.promise;
 		expect(job.status).toBe("completed");

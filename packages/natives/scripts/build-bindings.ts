@@ -7,16 +7,13 @@
  *
  * `OMS_NATIVE_CARGO_PROFILE` selects the cargo profile (default `local`:
  * incremental, unstripped). Image builds set `ci` for a stripped addon.
- *
- * `OMS_NATIVE_FEATURES` passes extra cargo features to `napi build --features`
- * (e.g. `wayland-pipewire`). Cargo path only; Bazel builds ignore it.
  */
 
 import * as fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { $ } from "bun";
-import { detectHostAvx2Support, resolveLocalHostAddon } from "../../../scripts/host-detect";
+import { resolveLocalHostAddon } from "../../../scripts/host-detect";
 import { stampNativeVersion } from "../../../scripts/stamp-native-version";
 import { windowsBuildEnv } from "../../utils/src/build/windows";
 import { generateEnumExports } from "./gen-enums";
@@ -29,27 +26,24 @@ const env = isWindows ? await windowsBuildEnv() : { ...process.env };
 env.PCRE2_SYS_STATIC ??= "1";
 
 const repoRoot = path.join(import.meta.dir, "../../..");
-const rustDir = path.join(repoRoot, "crates/pi-natives");
+const rustDir = path.join(repoRoot, "crates/natives");
 const nativeDir = path.join(import.meta.dir, "../native");
 const packageJsonPath = path.join(import.meta.dir, "../package.json");
 
-const localAddon = resolveLocalHostAddon({
-	platform: process.platform,
-	arch: process.arch,
-	avx2: detectHostAvx2Support(),
-});
-const effectiveVariant = localAddon.x64Variant;
-const variantSuffix = effectiveVariant ? `-${effectiveVariant}` : "";
+const localAddon = resolveLocalHostAddon({ platform: process.platform, arch: process.arch });
 
-// Pin Rust target-cpu so x64 baseline/modern variants get a reproducible ISA floor
-// instead of inheriting the host CPU when RUSTFLAGS is unset. Non-x64 builds keep
+// Pin Rust target-cpu so x64 addons get a reproducible x86-64-v2 ISA floor
+// (hot paths dispatch on runtime CPU features for AVX2 and up) instead of
+// inheriting the host CPU when RUSTFLAGS is unset; generic tuning keeps the
+// dispatched AVX2 loads whole (see _X64_RUSTC_FLAGS in
+// crates/natives/BUILD.bazel). Non-x64 builds keep
 // the target's default CPU features: `-C target-cpu=native` would bake the build
 // host's CPU features into the addon and trips ring 0.17's aarch64-apple
-// const assertion. Preserve the Windows static CRT default alongside the ISA.
+// const assertion (CAPS_STATIC == MIN_STATIC_FEATURES). Preserve the Windows
+// static CRT default (set by windowsBuildEnv) alongside the ISA.
 const useDefaultFlags = isWindows ? process.env.RUSTFLAGS === undefined : !env.RUSTFLAGS;
-if (effectiveVariant && useDefaultFlags) {
-	const cpu = effectiveVariant === "modern" ? "x86-64-v3" : "x86-64-v2";
-	env.RUSTFLAGS = [env.RUSTFLAGS, `-C target-cpu=${cpu}`].filter(Boolean).join(" ");
+if (process.arch === "x64" && useDefaultFlags) {
+	env.RUSTFLAGS = [env.RUSTFLAGS, "-C target-cpu=x86-64-v2 -Z tune-cpu=generic"].filter(Boolean).join(" ");
 }
 
 async function cleanupStaleTemps(dir: string): Promise<void> {
@@ -140,14 +134,12 @@ async function installGeneratedBindings(outputDir: string): Promise<void> {
 const canonicalAddonFilename = localAddon.filename;
 const canonicalAddonPath = path.join(nativeDir, canonicalAddonFilename);
 
-console.log(`Building pi-natives bindings for ${process.platform}-${process.arch}${variantSuffix} (local)…`);
+console.log(`Building oms-natives bindings for ${process.platform}-${process.arch} (local)…`);
 
 await fs.mkdir(nativeDir, { recursive: true });
 await cleanupStaleTemps(nativeDir);
 await fs.mkdir(path.join(nativeDir, ".build"), { recursive: true });
-const buildOutputDir = await fs.mkdtemp(
-	path.join(nativeDir, ".build", `${process.platform}-${process.arch}-${effectiveVariant ?? "default"}-local-`),
-);
+const buildOutputDir = await fs.mkdtemp(path.join(nativeDir, ".build", `${process.platform}-${process.arch}-local-`));
 
 // Resolve the CLI's JS entry from the package manifest rather than the
 // `node_modules/.bin` shim: `bunx @napi-rs/cli` can pick up the wrong bin on
@@ -195,13 +187,6 @@ const napiArgs = [
 	"--profile",
 	cargoProfile,
 ];
-
-// Local-only opt-in: pass extra cargo features through to napi build, e.g.
-// OMS_NATIVE_FEATURES=wayland-pipewire bun --cwd=packages/natives run build
-const extraFeatures = Bun.env.OMS_NATIVE_FEATURES?.trim();
-if (extraFeatures) {
-	napiArgs.push("--features", extraFeatures);
-}
 
 // napi-rs / cargo route much failure detail to stdout (e.g. `cargo metadata`
 // errors), so a stderr-only error collapses real failures to a bare message.

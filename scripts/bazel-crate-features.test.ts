@@ -1,28 +1,28 @@
 /**
- * `crates/pi-builtins/BUILD.bazel` pins the crate's cargo features explicitly,
+ * `crates/builtins/BUILD.bazel` pins the crate's cargo features explicitly,
  * so a feature added to Cargo.toml's `default` closure silently vanishes from
  * every bazel-built artifact — the shipped native addon included.
  *
  * That drift shipped once: `utils` grew `util.rg` and the process-table
  * builtins (`ps`, `top`, `pgrep`, `pkill`, `pidwait`, `sleep`) while the
  * BUILD file kept the older list, so
- * `pi_builtins::process_builtins()` came back empty in every bazel build and
- * `//crates/pi-shell:pi-shell_test` failed the moment it was executed instead
+ * `oms_builtins::process_builtins()` came back empty in every bazel build and
+ * `//crates/shell:shell_test` failed the moment it was executed instead
  * of served from cache.
  */
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
 
 const repoRoot = path.join(import.meta.dir, "..");
-const cargoTomlPath = path.join(repoRoot, "crates", "pi-builtins", "Cargo.toml");
-const buildBazelPath = path.join(repoRoot, "crates", "pi-builtins", "BUILD.bazel");
+const cargoTomlPath = path.join(repoRoot, "crates", "builtins", "Cargo.toml");
+const buildBazelPath = path.join(repoRoot, "crates", "builtins", "BUILD.bazel");
 
 /** Parse the `[features]` table into `name -> directly implied features`. */
 function parseCargoFeatures(toml: string): Map<string, string[]> {
 	// No `m` flag: `$` must mean end-of-input so a trailing `[features]` table
 	// still captures. Section boundaries are matched explicitly as `\n[`.
 	const section = toml.match(/\n\[features\]\n([\s\S]*?)(?=\n\[|$)/)?.[1];
-	if (!section) throw new Error("pi-builtins Cargo.toml has no [features] table");
+	if (!section) throw new Error("oms-builtins Cargo.toml has no [features] table");
 	const features = new Map<string, string[]>();
 	for (const entry of section.matchAll(/^"?([A-Za-z0-9_.-]+)"?\s*=\s*\[([\s\S]*?)\]/gm)) {
 		features.set(
@@ -51,12 +51,12 @@ function resolveDefaultClosure(features: Map<string, string[]>): Set<string> {
 }
 
 function parseBazelCrateFeatures(build: string): string[] {
-	const list = build.match(/crate_features = \[([\s\S]*?)\n\s*\]/)?.[1];
-	if (!list) throw new Error("pi-builtins BUILD.bazel has no crate_features list");
+	const list = build.match(/^_BUILTINS_FEATURES = \[([\s\S]*?)\n\]/m)?.[1];
+	if (!list) throw new Error("oms-builtins BUILD.bazel has no _BUILTINS_FEATURES list");
 	return [...list.matchAll(/"([^"]+)"/g)].map(m => m[1]);
 }
 
-describe("pi-builtins bazel feature parity", () => {
+describe("oms-builtins bazel feature parity", () => {
 	test("BUILD.bazel enables exactly cargo's default feature closure", async () => {
 		const cargoFeatures = parseCargoFeatures(await Bun.file(cargoTomlPath).text());
 		const expected = resolveDefaultClosure(cargoFeatures);

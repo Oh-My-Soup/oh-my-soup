@@ -1,9 +1,9 @@
 import { type } from "@oh-my-soup/omstype";
 import type { AgentTool, AgentToolResult } from "@oh-my-soup/pi-agent-core";
 import { countTokens, search } from "@oh-my-soup/pi-natives";
-import { TRUNCATE_LENGTHS } from "@oh-my-soup/pi-tui/render/render-utils";
-import { singleLine, truncateToWidth } from "@oh-my-soup/pi-tui/utils";
 import impactDescription from "../../prompts/tools/impact.md" with { type: "text" };
+import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import { singleLine, truncateToWidth } from "../../utils/text-width";
 import type { ToolSession } from "..";
 import { approvalDirectoryKey } from "../approval-cache";
 import { approvalTreeSearchKey } from "../approval-targets";

@@ -1,8 +1,8 @@
 name: "Install native addon artifacts"
 description: >
    Downloads only the requested native addon artifacts and installs their
-   targets without invoking Bazel. The linux-x64 pair shares one artifact;
-   each cross target has its own.
+   targets without invoking Bazel. The linux-x64 addon and each cross target
+   have their own artifact.
 
 inputs:
    targets:
@@ -32,13 +32,13 @@ runs:
            x64=false
            for t in "${targets[@]}"; do
              case "$t" in
-               linux-x64-baseline|linux-x64-modern) x64=true ;;
+               linux-x64) x64=true ;;
                *) artifacts+=("natives-$t") ;;
              esac
            done
-           # PR runs publish only the shared linux-x64 artifact.
+           # PR runs publish only the linux-x64 artifact.
            if [ "${#artifacts[@]}" -gt 0 ] && [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-             echo "::error::PR runs only publish natives-linux-x64; targets outside linux-x64-baseline/linux-x64-modern are unavailable: $NATIVE_TARGETS"
+             echo "::error::PR runs only publish natives-linux-x64; targets outside linux-x64 are unavailable: $NATIVE_TARGETS"
              exit 1
            fi
            if [ "$x64" = true ]; then

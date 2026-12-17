@@ -23,7 +23,11 @@ Env knobs (set by the runner; `OMS_BENCH_*` are shared with `oms_local.py`):
 `OMS_BENCH_PI_VERSION`, `OMS_BENCH_NODE_VERSION`, `OMS_BENCH_THINKING`,
 `OMS_BENCH_TOOLS`, `OMS_BENCH_AGENT_ARGS`, `OMS_BENCH_FORWARD_ENV`.
 
-Selected via `harbor run --agent-import-path pi_upstream:PiUpstream`.
+Harbor sends usage telemetry to PostHog by default; the runner sets
+`HARBOR_TELEMETRY=0` unless the caller supplies a non-blank value
+(https://harborframework.com/docs/usage-stats).
+
+Selected via `HARBOR_TELEMETRY=0 harbor run --agent-import-path pi_upstream:PiUpstream`.
 """
 
 from __future__ import annotations

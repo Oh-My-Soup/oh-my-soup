@@ -1,28 +1,19 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { resetSettingsForTest, Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
-import { SETTINGS_SCHEMA } from "@oh-my-soup/pi-coding-agent/config/settings-schema";
+import { afterAll, describe, expect, it } from "bun:test";
+import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
 import { all } from "@oh-my-soup/pi-coding-agent/config/registry";
-import { getSettingsForTab, SETTING_TABS, TAB_GROUPS } from "@oh-my-soup/pi-tui/overlays/settings-defs";
+import { getSettingsForTab, SETTING_TABS, TAB_GROUPS } from "@oh-my-soup/pi-coding-agent/config/settings-defs";
 import { createSettingsHost } from "@oh-my-soup/pi-coding-agent/config/settings-ui";
-import { createPluginSettingsHost } from "@oh-my-soup/pi-coding-agent/extensibility/plugins/settings-host";
-import { SettingsSelectorComponent } from "@oh-my-soup/pi-tui/overlays/settings-selector";
-import { initTheme, setTheme } from "@oh-my-soup/pi-tui/theme";
+import { settingsScreen, setupSettingsWindow } from "../../helpers/settings-window";
 import { cfgRetryUsageAwareFallback } from "@oh-my-soup/pi-coding-agent/session/settings";
 import { cfgAdvisorEnabled } from "@oh-my-soup/pi-coding-agent/advisor/settings";
+import { cfgSnapcompactShape } from "@oh-my-soup/pi-coding-agent/session/context-settings";
+import { currentTheme, setCurrentTheme } from "@oh-my-soup/pi-tui/theme/runtime";
 
-beforeAll(async () => {
-	await initTheme();
-});
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
 
 describe("settings layout", () => {
-	beforeEach(async () => {
-		resetSettingsForTest();
-		await Settings.init({ inMemory: true });
-	});
-
-	afterEach(() => {
-		resetSettingsForTest();
-	});
+	const mountSettingsWindow = setupSettingsWindow();
 
 	it("every UI setting declares a group registered in TAB_GROUPS for its tab", () => {
 		const violations: string[] = [];
@@ -58,8 +49,9 @@ describe("settings layout", () => {
 		expect(def?.type).toBe("submenu");
 		if (def?.type !== "submenu") throw new Error("snapcompact.shape should render as a submenu");
 		const values = def.options.map(option => option.value);
-		expect(values).toContain("silver16-bw");
-		expect(values).toEqual([...SETTINGS_SCHEMA["snapcompact.shape"].values]);
+		// Upstream renamed the embedded-font `silver16-bw` shape to `cjk16-bw`.
+		expect(values).toContain("cjk16-bw");
+		expect(values).toEqual([...(cfgSnapcompactShape.enumValues ?? [])]);
 	});
 
 	it("shows provider request limits as a providers services submenu setting", () => {
@@ -117,72 +109,32 @@ describe("settings layout", () => {
 		}
 	});
 
-	it("hides advisor dependent settings when advisor is disabled", () => {
-		const advisorDependentPaths = ["advisor.syncBacklog", "advisor.immuneTurns"];
-		const advisorDependentPathSet = new Set<string>(advisorDependentPaths);
+	it.each([
+		["advisor dependents behind advisor.enabled", ["advisor.syncBacklog", "advisor.immuneTurns"], cfgAdvisorEnabled],
+		// Usage-aware fallback is an opt-in advanced policy: its tuning shows once it is on.
+		[
+			"usage reserve tuning behind retry.usageAwareFallback",
+			["retry.usageReservePct", "retry.usageReservePolicy"],
+			cfgRetryUsageAwareFallback,
+		],
+	] as const)("gates %s", (_, paths, gate) => {
 		const defs = getSettingsForTab(createSettingsHost().entries, "model").filter(def =>
-			advisorDependentPathSet.has(def.path),
+			paths.includes(def.path as never),
 		);
-
-		expect(defs.map(def => def.path)).toEqual(advisorDependentPaths);
-		for (const def of defs) {
-			expect(def.condition?.()).toBe(false);
-		}
-
-		cfgAdvisorEnabled.set(Settings.instance, true);
-
-		for (const def of defs) {
-			expect(def.condition?.()).toBe(true);
-		}
+		expect(defs.map(def => def.path)).toEqual([...paths]);
+		for (const def of defs) expect(def.condition?.()).toBe(false);
+		gate.set(Settings.instance, true);
+		for (const def of defs) expect(def.condition?.()).toBe(true);
 	});
 
-	it("exposes usage-aware fallback as an opt-in advanced policy", () => {
-		const defs = getSettingsForTab(createSettingsHost().entries, "model").filter(def =>
-			def.path.startsWith("retry.usage"),
-		);
-		expect(defs.map(def => def.path)).toEqual([
-			"retry.usageAwareFallback",
-			"retry.usageReservePct",
-			"retry.usageReservePolicy",
-		]);
-		expect(defs[0]).toMatchObject({ type: "boolean", label: "Usage-Aware Fallback" });
-		expect(defs[1]?.condition?.()).toBe(false);
-		expect(defs[2]?.condition?.()).toBe(false);
-		cfgRetryUsageAwareFallback.set(Settings.instance, true);
-		expect(defs[1]?.condition?.()).toBe(true);
-		expect(defs[2]?.condition?.()).toBe(true);
-	});
-
-	it("renders preview inside SettingsSelectorComponent submenu without crashing", async () => {
-		await setTheme("dark");
-		const selector = new SettingsSelectorComponent(
-			{
-				availableThinkingLevels: [],
-				thinkingLevel: undefined,
-				availableThemes: ["dark", "light"],
-				providers: [],
-				settings: createSettingsHost(),
-				plugins: createPluginSettingsHost(process.cwd()),
-			},
-			{
-				onChange: () => {},
-				onCancel: () => {},
-			},
-		);
-
-		for (const ch of "composer shape") selector.handleInput(ch);
-		// Open the composer.shape submenu
-		selector.handleInput("\n");
-
-		const rendered = selector.render(80).join("\n");
+	it("offers every composer shape in the composer.shape menu", () => {
+		const term = mountSettingsWindow();
+		term.type("composer shape");
+		// Open the composer.shape menu
+		term.press("enter");
+		const rendered = settingsScreen(term);
 		expect(rendered).toContain("Composer Shape");
-		expect(rendered).toContain("Preview:");
-		expect(rendered).toContain("Ask anything");
-
-		// Cycle down to claude
-		selector.handleInput("\x1b[B");
-		const nextRendered = selector.render(80).join("\n");
-		expect(nextRendered).toContain("Claude Code");
-		expect(nextRendered).toContain("Preview:");
+		expect(rendered).toContain("Rounded Box");
+		expect(rendered).toContain("Claude Code");
 	});
 });

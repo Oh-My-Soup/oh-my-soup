@@ -1,4 +1,16 @@
-import type { AssistantMessage, Message } from "@oh-my-soup/pi-ai";
+import type { AssistantMessage, Message, ToolResultMessage } from "@oh-my-soup/pi-ai";
+
+/**
+ * Model-facing text of a tool call the provider stream ended before it could run.
+ * The provider's error (`details.upstreamError`) stays in the session for the UI.
+ */
+export const PROVIDER_ERROR_NOT_EXECUTED_TEXT =
+	"Tool call was not executed because the provider stream ended with an error before the tool could run.";
+
+/** {@link PROVIDER_ERROR_NOT_EXECUTED_TEXT} without its full stop: what every form of the placeholder text starts with. */
+const PROVIDER_ERROR_NOT_EXECUTED = PROVIDER_ERROR_NOT_EXECUTED_TEXT.slice(0, -1);
+/** Start of a placeholder text that carries the provider's error after it. */
+const SYNTHETIC_TOOL_ERROR_PREFIX = `${PROVIDER_ERROR_NOT_EXECUTED}: `;
 
 const CYBER_REFUSAL_ERROR_MESSAGE_RE =
 	/\b(?:Refusal\s*\(\s*cyber\s*\)|cyber[_ ]?policy|trusted access for cyber|flagged for possible cybersecurity risk|violative\s+cyber\s+content)\b/i;
@@ -38,20 +50,79 @@ export function isProviderRefusalMessage(message: AssistantMessage): boolean {
 	return isProviderRefusalErrorMessage(message.errorMessage);
 }
 
-const SYNTHETIC_TOOL_ERROR_PREFIX =
-	"Tool call was not executed because the provider stream ended with an error before the tool could run: ";
+/**
+ * Detects the placeholder result agent-loop persists for a tool call whose
+ * assistant turn ended on a provider error (`source: "assistant_stop_error"`).
+ */
+function isProviderErrorPlaceholder(message: ToolResultMessage): boolean {
+	const details = message.details as { __synthetic?: unknown; source?: unknown } | undefined;
+	return details?.__synthetic === true && details.source === "assistant_stop_error";
+}
 
+/** Whether a tool result records a call the loop never ran (placeholder details, or the legacy text form). */
 function isUnexecutedSyntheticRefusalToolResult(message: Message): boolean {
 	if (message.role !== "toolResult" || !message.isError) return false;
 	const details = (message as { details?: { __synthetic?: boolean; executed?: boolean } }).details;
 	if (details?.__synthetic === true && details.executed === false) return true;
-	return message.content.some(
-		block =>
-			block.type === "text" &&
-			block.text.startsWith(
-				"Tool call was not executed because the provider stream ended with an error before the tool could run",
-			),
-	);
+	return message.content.some(block => block.type === "text" && block.text.startsWith(PROVIDER_ERROR_NOT_EXECUTED));
+}
+
+/**
+ * Replay form of a tool result. A provider-error placeholder keeps its "not
+ * executed" fact but loses the provider's error text: replaying a refusal
+ * explanation ("…reverse engineering or duplicating model outputs…") feeds the
+ * classifier its own verdict and makes every later turn of the session likelier
+ * to be refused. Results persisted without placeholder details are scrubbed
+ * only when their text carries a refusal reason.
+ */
+function toToolResultReplay(message: ToolResultMessage): ToolResultMessage {
+	if (isProviderErrorPlaceholder(message)) {
+		const only = message.content.length === 1 ? message.content[0] : undefined;
+		if (only?.type === "text" && only.text === PROVIDER_ERROR_NOT_EXECUTED_TEXT) return message;
+		return { ...message, content: [{ type: "text", text: PROVIDER_ERROR_NOT_EXECUTED_TEXT }] };
+	}
+	if (!message.isError) return message;
+	let content: ToolResultMessage["content"] | undefined;
+	for (let i = 0; i < message.content.length; i++) {
+		const block = message.content[i];
+		if (
+			block.type !== "text" ||
+			!block.text.startsWith(SYNTHETIC_TOOL_ERROR_PREFIX) ||
+			!isProviderRefusalErrorMessage(block.text.slice(SYNTHETIC_TOOL_ERROR_PREFIX.length))
+		) {
+			continue;
+		}
+		content ??= message.content.slice();
+		content[i] = { ...block, text: PROVIDER_ERROR_NOT_EXECUTED_TEXT };
+	}
+	return content ? { ...message, content } : message;
+}
+
+/** A refused assistant turn with the refusal reason removed, kept only for the tool calls it carries. */
+function stripRefusalReason(message: AssistantMessage): AssistantMessage {
+	return { ...message, errorMessage: undefined, stopDetails: undefined };
+}
+
+function hasToolCall(message: AssistantMessage): boolean {
+	return message.content.some(block => block.type === "toolCall");
+}
+
+/**
+ * The provider replay form of one converted message, or `undefined` when it is
+ * not replayed. An API-level refusal without tool calls is dropped; one that
+ * carries tool calls stays, without its refusal reason, so their results remain
+ * paired. Tool results lose refusal text (see {@link toToolResultReplay}).
+ *
+ * This is the per-message part of the policy. {@link filterProviderReplayMessages}
+ * additionally drops a cyber-refused turn together with its tool results when
+ * none of its calls ran, which needs the surrounding messages.
+ */
+export function toProviderReplayMessage(message: Message): Message | undefined {
+	if (message.role === "assistant") {
+		if (!isProviderRefusalMessage(message)) return message;
+		return hasToolCall(message) ? stripRefusalReason(message) : undefined;
+	}
+	return message.role === "toolResult" ? toToolResultReplay(message) : message;
 }
 
 /** Removes API-level provider refusals and strips refusal reasons from live provider replay. */
@@ -83,36 +154,15 @@ export function filterProviderReplayMessages(messages: readonly Message[]): Mess
 						continue;
 					}
 				}
-				out.push({
-					...message,
-					errorMessage: undefined,
-					stopDetails: undefined,
-				});
+				out.push(stripRefusalReason(message));
 				continue;
 			}
 			out.push(message);
 			continue;
 		}
-		if (message.role === "toolResult" && droppedRefusalToolCallIds.delete(message.toolCallId)) {
-			continue;
-		}
-		if (message.role === "toolResult" && message.isError) {
-			let changed = false;
-			const content = message.content.map(block => {
-				if (block.type !== "text") return block;
-				if (
-					block.text.startsWith(SYNTHETIC_TOOL_ERROR_PREFIX) &&
-					isProviderRefusalErrorMessage(block.text.slice(SYNTHETIC_TOOL_ERROR_PREFIX.length))
-				) {
-					changed = true;
-					return {
-						...block,
-						text: "Tool call was not executed because the provider stream ended with an error before the tool could run.",
-					};
-				}
-				return block;
-			});
-			out.push(changed ? { ...message, content } : message);
+		if (message.role === "toolResult") {
+			if (droppedRefusalToolCallIds.delete(message.toolCallId)) continue;
+			out.push(toToolResultReplay(message));
 			continue;
 		}
 		out.push(message);

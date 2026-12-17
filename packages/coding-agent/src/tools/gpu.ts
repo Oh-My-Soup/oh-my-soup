@@ -1,6 +1,6 @@
 import { type } from "@oh-my-soup/omstype";
 import type { AgentTool, AgentToolResult, ToolApprovalDecision } from "@oh-my-soup/pi-agent-core";
-import { isRecord } from "@oh-my-soup/pi-utils";
+import { isRecord, spillUrl } from "@oh-my-soup/pi-utils";
 import { gpuClient } from "../gpu/client";
 import { type GpuJob, MAX_VALUES } from "../gpu/protocol";
 import gpuDescription from "../prompts/tools/gpu.md" with { type: "text" };
@@ -97,9 +97,7 @@ async function compute(session: ToolSession, job: GpuJob, signal?: AbortSignal):
 	const json = () => `{"device":${JSON.stringify(device)},"values":[${values.join(",")}]}`;
 	if (values.length <= PREVIEW_VALUES) return toolResult().text(json()).done();
 
-	const name = job.op === "kernel" ? "gpu_kernel" : "gpu";
-	const artifact = await (session.allocateOutputArtifact?.(name) ??
-		session.getArtifactManager?.()?.allocatePath(name));
+	const artifact = await (session.allocateOutputArtifact?.() ?? session.getArtifactManager?.()?.allocatePath());
 	throwIfAborted(signal);
 	if (!artifact?.id || !artifact.path) throw new ToolError("Large GPU results require session artifact storage.");
 	await writeArtifact(artifact.path, json());
@@ -107,7 +105,7 @@ async function compute(session: ToolSession, job: GpuJob, signal?: AbortSignal):
 	// Only a complete result has `values`. No details: the eval bridge returns the JSON text directly.
 	const preview = Array.from(values.subarray(0, PREVIEW_VALUES));
 	return toolResult()
-		.text(JSON.stringify({ device, count: values.length, preview, artifact: `artifact://${artifact.id}` }))
+		.text(JSON.stringify({ device, count: values.length, preview, artifact: spillUrl(artifact.id) }))
 		.done();
 }
 

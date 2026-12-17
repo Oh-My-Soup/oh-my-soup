@@ -1,3 +1,3 @@
-Query: {{{queryJson}}}
+Query: {{queryJson}}
 
-Notes: {{{notesJson}}}
+Notes: {{notesJson}}

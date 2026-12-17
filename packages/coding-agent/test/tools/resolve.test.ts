@@ -1,24 +1,34 @@
-import { describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
-import { getThemeByName } from "@oh-my-soup/pi-tui/theme";
-import type { ToolSession } from "@oh-my-soup/pi-coding-agent/tools";
+import type { Tool, ToolSession } from "@oh-my-soup/pi-coding-agent/tools";
 import {
 	dispatchResolutionDevice,
 	isPreviewResolutionToolCall,
 	isProposeToolCall,
 	type PlanProposalHandler,
 	PROPOSE_DEVICE_PATH,
+	proposeDispatchDetails,
 	REJECT_DEVICE_PATH,
 	RESOLVE_DEVICE_PATH,
+	resolveDispatchDetails,
+	specialToolCommands,
 	writeDeviceDispatch,
 } from "@oh-my-soup/pi-coding-agent/tools/resolve";
+import type { ToolCommandDispatch } from "@oh-my-soup/pi-coding-agent/tools/tool-commands";
 import {
+	PROPOSE_COMMAND_NAME,
 	PROPOSE_DEVICE_NAME,
+	REJECT_COMMAND_NAME,
 	REJECT_DEVICE_NAME,
+	RESOLVE_COMMAND_NAME,
 	RESOLVE_DEVICE_NAME,
-	resolveRenderer,
-} from "@oh-my-soup/pi-tui/tools/resolve";
-import { sanitizeText } from "@oh-my-soup/pi-utils";
+	type ResolveDetails,
+} from "@oh-my-soup/pi-coding-agent/tools/details/resolve";
+import type { XdevDispatch } from "@oh-my-soup/pi-coding-agent/tools/xdev";
+import { currentTheme, setCurrentTheme } from "@oh-my-soup/pi-tui/theme/runtime";
+
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
 
 function createSession(
 	options: {
@@ -39,31 +49,58 @@ function createSession(
 	};
 }
 
+function command(session: ToolSession, name: string): Tool {
+	const tool = specialToolCommands(session).find(candidate => candidate.name === name);
+	if (!tool) throw new Error(`Tool ${name} is not available`);
+	return tool;
+}
+
 function getText(result: { content: Array<{ type: string; text?: string }> }): string {
 	return result.content.find(part => part.type === "text")?.text ?? "";
 }
 
+/** A completed `bash` execution result carrying one dispatch record. */
+function bashResult(toolCommands: ToolCommandDispatch[]): unknown {
+	return { details: { toolCommands } };
+}
+
+/** A completed `write xd://<device>` execution result carrying its dispatch record. */
+function writeResult(xdev: XdevDispatch, isError?: boolean): unknown {
+	return { details: { xdev }, ...(isError ? { isError } : {}) };
+}
+
 describe("dispatchResolutionDevice", () => {
-	it("errors and clears stale pending markers when resolve has no invoker", async () => {
+	it.each([
+		[RESOLVE_DEVICE_NAME, "apply", "Applied 1 replacement in 1 file."],
+		[REJECT_DEVICE_NAME, "discard", "Rejected pending preview."],
+	] as const)("writes to xd://%s go through the pending invoker as %s", async (device, action, text) => {
+		const inputs: unknown[] = [];
+		const label = "AST Edit: 1 replacement in 1 file";
+		const handler = async (input: unknown) => {
+			inputs.push(input);
+			return {
+				content: [{ type: "text", text }],
+				details: { ...(input as object), sourceToolName: "ast_edit", label },
+			};
+		};
+		const { result, xdev } = await dispatchResolutionDevice(createSession({ handler }), device, "Preview checked\n");
+
+		expect(inputs).toEqual([expect.objectContaining({ action, reason: "Preview checked" })]);
+		expect(getText(result)).toContain(text);
+		expect(xdev).toMatchObject({ tool: device, mode: "execute", args: { reason: "Preview checked" } });
+		expect(xdev.inner).toMatchObject({ action, sourceToolName: "ast_edit", label });
+		expect(writeDeviceDispatch("write", { details: { xdev } })?.tool).toBe(device);
+		expect(writeDeviceDispatch("bash", { details: { xdev } })).toBeUndefined();
+	});
+
+	it("errors resolve but cancels reject without a pending action, clearing stale markers either way", async () => {
 		let clearRuns = 0;
-		const session = createSession({
-			clearPendingInvokers: () => {
-				clearRuns++;
-			},
-		});
+		const session = createSession({ clearPendingInvokers: () => void clearRuns++ });
 		await expect(dispatchResolutionDevice(session, RESOLVE_DEVICE_NAME, "looks correct")).rejects.toThrow(
 			`No pending action to apply — ${RESOLVE_DEVICE_PATH} is only valid while a staged preview is pending.`,
 		);
 		expect(clearRuns).toBe(1);
-	});
 
-	it("treats reject with no pending action as a successful cancellation and clears stale markers", async () => {
-		let clearRuns = 0;
-		const session = createSession({
-			clearPendingInvokers: () => {
-				clearRuns++;
-			},
-		});
 		const { result, xdev } = await dispatchResolutionDevice(
 			session,
 			REJECT_DEVICE_NAME,
@@ -71,88 +108,11 @@ describe("dispatchResolutionDevice", () => {
 		);
 		expect(result.isError ?? false).toBe(false);
 		expect(getText(result)).toContain("Nothing to reject");
-		expect(result.details).toMatchObject({ action: "discard", reason: "Abandoning the staged edit." });
-		expect(xdev.inner).toMatchObject({ action: "discard" });
-		expect(clearRuns).toBe(1);
+		expect(xdev.inner).toMatchObject({ action: "discard", reason: "Abandoning the staged edit." });
+		expect(clearRuns).toBe(2);
 	});
 
-	it("rejects through the pending invoker", async () => {
-		let rejectedReason: string | undefined;
-		const handler = async (input: unknown) => {
-			if (!input || typeof input !== "object" || !("action" in input) || !("reason" in input)) {
-				throw new Error("invalid test input");
-			}
-			const action = input.action;
-			const reason = input.reason;
-			if (action === "discard" && typeof reason === "string") {
-				rejectedReason = reason;
-			}
-			return {
-				content: [{ type: "text", text: "Rejected pending preview." }],
-				details: {
-					action,
-					reason,
-					sourceToolName: "ast_edit",
-					label: "AST Edit: 2 replacements in 1 file",
-				},
-			};
-		};
-		const { result, xdev } = await dispatchResolutionDevice(
-			createSession({ handler }),
-			REJECT_DEVICE_NAME,
-			"Preview changed wrong callsites",
-		);
-
-		expect(getText(result)).toContain("Rejected pending preview.");
-		expect(rejectedReason).toBe("Preview changed wrong callsites");
-		expect(result.details).toEqual({
-			action: "discard",
-			reason: "Preview changed wrong callsites",
-			sourceToolName: "ast_edit",
-			label: "AST Edit: 2 replacements in 1 file",
-		});
-		expect(xdev.tool).toBe(REJECT_DEVICE_NAME);
-	});
-
-	it("applies through the pending invoker and carries dispatch metadata", async () => {
-		let appliedReason: string | undefined;
-		const handler = async (input: unknown) => {
-			if (!input || typeof input !== "object" || !("action" in input) || !("reason" in input)) {
-				throw new Error("invalid test input");
-			}
-			const action = input.action;
-			const reason = input.reason;
-			if (action === "apply" && typeof reason === "string") {
-				appliedReason = reason;
-			}
-			return {
-				content: [{ type: "text", text: "Applied 1 replacement in 1 file." }],
-				details: {
-					action,
-					reason,
-					sourceToolName: "ast_edit",
-					label: "AST Edit: 1 replacement in 1 file",
-				},
-			};
-		};
-		const { result, xdev } = await dispatchResolutionDevice(
-			createSession({ handler }),
-			RESOLVE_DEVICE_NAME,
-			"Preview is correct",
-		);
-
-		expect(appliedReason).toBe("Preview is correct");
-		expect(getText(result)).toContain("Applied 1 replacement in 1 file.");
-		expect(result.details).toEqual({
-			action: "apply",
-			reason: "Preview is correct",
-			sourceToolName: "ast_edit",
-			label: "AST Edit: 1 replacement in 1 file",
-		});
-		expect(writeDeviceDispatch("write", { details: { xdev } })?.tool).toBe(RESOLVE_DEVICE_NAME);
-	});
-
-	it("routes propose to the plan proposal handler", async () => {
+	it("routes xd://propose to the plan proposal handler, and fails it when no plan is awaiting approval", async () => {
 		let proposedTitle = "";
 		const proposalHandler: PlanProposalHandler = async (title: string) => {
 			proposedTitle = title;
@@ -169,73 +129,154 @@ describe("dispatchResolutionDevice", () => {
 		expect(proposedTitle).toBe("demo");
 		expect(getText(result)).toContain("Plan ready for approval.");
 		expect(xdev).toMatchObject({ tool: PROPOSE_DEVICE_NAME, mode: "execute", args: { title: "demo" } });
+
+		await expect(dispatchResolutionDevice(createSession(), PROPOSE_DEVICE_NAME, "demo")).rejects.toThrow(
+			"No plan is awaiting approval",
+		);
 	});
 });
 
-describe("device tool-call predicates", () => {
-	it("matches only writes targeting the preview-resolution devices", () => {
-		expect(isPreviewResolutionToolCall({ name: "write", arguments: { path: RESOLVE_DEVICE_PATH } })).toBe(true);
-		expect(isPreviewResolutionToolCall({ name: "write", arguments: { path: REJECT_DEVICE_PATH } })).toBe(true);
-		expect(isPreviewResolutionToolCall({ name: "write", arguments: { path: PROPOSE_DEVICE_PATH } })).toBe(false);
-		expect(isPreviewResolutionToolCall({ name: "write", arguments: { path: "/tmp/notes.md" } })).toBe(false);
-		expect(isPreviewResolutionToolCall({ name: "edit", arguments: { path: RESOLVE_DEVICE_PATH } })).toBe(false);
+describe("special tool commands", () => {
+	it.each([
+		[RESOLVE_COMMAND_NAME, "apply", "Applied 1 replacement in 1 file."],
+		[REJECT_COMMAND_NAME, "discard", "Rejected pending preview."],
+	] as const)("%s goes through the pending invoker as %s", async (name, action, text) => {
+		const inputs: unknown[] = [];
+		const label = "AST Edit: 1 replacement in 1 file";
+		const handler = async (input: unknown) => {
+			inputs.push(input);
+			return {
+				content: [{ type: "text", text }],
+				details: { ...(input as object), sourceToolName: "ast_edit", label },
+			};
+		};
+		const result = await command(createSession({ handler }), name).execute("call", { reason: "Preview checked" });
+
+		expect(inputs).toEqual([expect.objectContaining({ action, reason: "Preview checked" })]);
+		expect(getText(result)).toContain(text);
+		expect(result.details).toEqual({ action, reason: "Preview checked", sourceToolName: "ast_edit", label });
 	});
 
-	it("matches only writes targeting xd://propose for plan decisions", () => {
-		expect(isProposeToolCall({ name: "write", arguments: { path: PROPOSE_DEVICE_PATH } })).toBe(true);
-		expect(isProposeToolCall({ name: "write", arguments: { path: RESOLVE_DEVICE_PATH } })).toBe(false);
-		expect(isProposeToolCall({ name: "ask", arguments: {} })).toBe(false);
+	it("errors resolve but cancels reject without a pending action, clearing stale markers either way", async () => {
+		let clearRuns = 0;
+		const session = createSession({ clearPendingInvokers: () => void clearRuns++ });
+		await expect(command(session, RESOLVE_COMMAND_NAME).execute("call", { reason: "looks correct" })).rejects.toThrow(
+			"No pending action to apply — `resolve` is only valid while a staged preview is pending.",
+		);
+		expect(clearRuns).toBe(1);
+
+		const result = await command(session, REJECT_COMMAND_NAME).execute("call", {
+			reason: "Abandoning the staged edit.",
+		});
+		expect(result.isError ?? false).toBe(false);
+		expect(getText(result)).toContain("Nothing to reject");
+		expect(result.details).toMatchObject({ action: "discard", reason: "Abandoning the staged edit." });
+		expect(clearRuns).toBe(2);
+	});
+
+	it("routes propose to the plan proposal handler, and fails it when no plan is awaiting approval", async () => {
+		let proposedTitle = "";
+		const proposalHandler: PlanProposalHandler = async (title: string) => {
+			proposedTitle = title;
+			return {
+				content: [{ type: "text", text: "Plan ready for approval." }],
+				details: { planFilePath: "local://demo-plan.md", title, planExists: true },
+			};
+		};
+		const result = await command(createSession({ proposalHandler }), PROPOSE_COMMAND_NAME).execute("call", {
+			title: "demo",
+		});
+		expect(proposedTitle).toBe("demo");
+		expect(getText(result)).toContain("Plan ready for approval.");
+		expect(result.details).toMatchObject({ title: "demo", planFilePath: "local://demo-plan.md" });
+
+		await expect(command(createSession(), PROPOSE_COMMAND_NAME).execute("call", { title: "demo" })).rejects.toThrow(
+			"No plan is awaiting approval",
+		);
 	});
 });
 
-it("renders a highlighted apply summary", async () => {
-	const theme = await getThemeByName("dark");
-	expect(theme).toBeDefined();
-	const uiTheme = theme!;
-
-	const component = resolveRenderer.renderResult(
-		{
-			content: [{ type: "text", text: "Applied 2 replacements in 1 file." }],
-			details: {
-				action: "apply",
-				reason: "All replacements are correct",
-				sourceToolName: "ast_edit",
-				label: "AST Edit: 2 replacements in 1 file",
-			},
-		},
-		{ expanded: false, isPartial: false },
-		uiTheme,
-	);
-
-	const rendered = sanitizeText(component.render(90).join("\n"));
-	expect(rendered).toContain("Accept: 2 replacements in 1 file");
-	expect(rendered).toContain("AST Edit");
-	expect(rendered).toContain("All replacements are correct");
-	expect(rendered).not.toContain("Applied 2 replacements in 1 file.");
-	expect(rendered).not.toContain("Decision");
-	expect(rendered).not.toContain(uiTheme.boxRound.topLeft);
+describe("special command tool-call predicates", () => {
+	const bash = (command: string) => ({ name: "bash", arguments: { command } });
+	it.each([
+		// A direct call, or a bash line starting with the command word.
+		[{ name: "resolve" }, true, false],
+		[{ name: "reject" }, true, false],
+		[bash("resolve looks right"), true, false],
+		[bash("reject wrong"), true, false],
+		[{ name: "propose" }, false, true],
+		[bash("propose demo"), false, true],
+		// A `write` to the resolution devices.
+		[{ name: "write", arguments: { path: RESOLVE_DEVICE_PATH } }, true, false],
+		[{ name: "write", arguments: { path: REJECT_DEVICE_PATH } }, true, false],
+		[{ name: "write", arguments: { path: PROPOSE_DEVICE_PATH } }, false, true],
+		[{ name: "edit", arguments: { path: RESOLVE_DEVICE_PATH } }, false, false],
+		[{ name: "write", arguments: { path: "/tmp/notes.md" } }, false, false],
+		[bash("echo resolve"), false, false],
+		[bash("grep -r resolve src"), false, false],
+		[bash("echo propose demo"), false, false],
+		[{ name: "bash" }, false, false],
+		[{ name: "ask", arguments: {} }, false, false],
+	])("classifies %p (resolution %p, propose %p)", (call, resolution, propose) => {
+		expect(isPreviewResolutionToolCall(call)).toBe(resolution);
+		expect(isProposeToolCall(call)).toBe(propose);
+	});
 });
 
-it("keeps the inverse block color across the full line (no mid-line fg reset)", async () => {
-	const theme = await getThemeByName("dark");
-	expect(theme).toBeDefined();
-	const uiTheme = theme!;
+describe("resolution dispatch details", () => {
+	it("reads details from a direct resolve or reject result", () => {
+		const details: ResolveDetails = { action: "apply", reason: "ok", sourceToolName: "ast_edit", label: "AST Edit" };
+		expect(resolveDispatchDetails(RESOLVE_COMMAND_NAME, { details })).toEqual(details);
+		expect(resolveDispatchDetails(REJECT_COMMAND_NAME, { details: { ...details, action: "discard" } })).toEqual({
+			...details,
+			action: "discard",
+		});
+		expect(resolveDispatchDetails(RESOLVE_COMMAND_NAME, { details: { reason: "no action" } })).toBeUndefined();
+	});
 
-	const component = resolveRenderer.renderResult(
-		{
-			content: [{ type: "text", text: "Applied 2 replacements in 1 file." }],
-			details: {
-				action: "apply",
-				reason: "All replacements are correct",
-				sourceToolName: "ast_edit",
-				label: "AST Edit: 2 replacements in 1 file",
-			},
-		},
-		{ expanded: false, isPartial: false },
-		uiTheme,
-	);
+	it("reads the last resolve or reject dispatch from a bash result", () => {
+		const result = bashResult([
+			{ tool: "resolve", mode: "execute", exitCode: 0, inner: { action: "apply", reason: "first" } },
+			{ tool: "reject", mode: "execute", exitCode: 0, inner: { action: "discard", reason: "second" } },
+		]);
+		expect(resolveDispatchDetails("bash", result)).toEqual({ action: "discard", reason: "second" });
+	});
 
-	for (const line of component.render(90)) {
-		expect(line.split("\x1b[39m")).toHaveLength(2);
-	}
+	it("ignores help, failed, and unrelated dispatches on a bash result", () => {
+		const result = bashResult([
+			{ tool: "resolve", mode: "help", exitCode: 0, inner: { action: "apply", reason: "help" } },
+			{ tool: "grep", mode: "execute", exitCode: 0, inner: { action: "apply", reason: "other" } },
+			{ tool: "resolve", mode: "execute", exitCode: 1 },
+		]);
+		expect(resolveDispatchDetails("bash", result)).toBeUndefined();
+		expect(resolveDispatchDetails("resolve", result)).toBeUndefined();
+	});
+
+	it("reads a direct propose result but not a failed one", () => {
+		const details = { planFilePath: "local://demo-plan.md", title: "demo", planExists: true };
+		expect(proposeDispatchDetails(PROPOSE_COMMAND_NAME, { details })).toEqual(details);
+		expect(proposeDispatchDetails(PROPOSE_COMMAND_NAME, { details, isError: true })).toBeUndefined();
+	});
+
+	it("reads resolution and propose details from xd:// device writes", () => {
+		const inner = { action: "apply" as const, reason: "ok", sourceToolName: "ast_edit", label: "AST Edit" };
+		expect(
+			resolveDispatchDetails("write", writeResult({ tool: RESOLVE_DEVICE_NAME, mode: "execute", inner })),
+		).toEqual(inner);
+		expect(resolveDispatchDetails("write", writeResult({ tool: "grep", mode: "execute", inner }))).toBeUndefined();
+		const plan = { planFilePath: "local://demo-plan.md", title: "demo", planExists: true };
+		const propose: XdevDispatch = { tool: PROPOSE_DEVICE_NAME, mode: "execute", inner: plan };
+		expect(proposeDispatchDetails("write", writeResult(propose))).toEqual(plan);
+		expect(proposeDispatchDetails("write", writeResult(propose, true))).toBeUndefined();
+		expect(proposeDispatchDetails("write", writeResult({ ...propose, mode: "help" }))).toBeUndefined();
+	});
+
+	it("reads the last successful propose dispatch from a bash result", () => {
+		const result = bashResult([
+			{ tool: "propose", mode: "execute", exitCode: 0, inner: { title: "first" } },
+			{ tool: "propose", mode: "execute", exitCode: 1, inner: { title: "failed" } },
+			{ tool: "propose", mode: "execute", exitCode: 0, inner: { title: "second" } },
+		]);
+		expect(proposeDispatchDetails("bash", result)).toEqual({ title: "second" });
+	});
 });

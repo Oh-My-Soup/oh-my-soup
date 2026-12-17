@@ -12,12 +12,12 @@ const libtest =
 
 describe("verification reward evidence", () => {
 	it("requires executed cases and the matching runner exit, including all-failed Bun runs", () => {
-		expect(hasExecutedTests(bun, `${passing}\n\nWall time: 1.21 seconds`, 0)).toBe(true);
-		expect(hasExecutedTests(bun, `${failing}\n\nCommand exited with code 1`, 1)).toBe(true);
+		expect(hasExecutedTests(bun, passing, 0)).toBe(true);
+		expect(hasExecutedTests(bun, `${failing}\n\n[exit code 1]`, 1)).toBe(true);
 		expect(hasExecutedTests(bun, passing, 1)).toBe(false);
 		expect(hasExecutedTests(bun, failing, 0)).toBe(false);
 		expect(hasExecutedTests(bun, failing, 137)).toBe(false);
-		expect(hasExecutedTests(bun, `${failing}\n\nCommand exited with code 127`, 1)).toBe(false);
+		expect(hasExecutedTests(bun, `${failing}\n\n[exit code 127]`, 1)).toBe(false);
 	});
 
 	it("does not reward a start, an empty or skipped run, a forged count, or multiple inconsistent summaries", () => {

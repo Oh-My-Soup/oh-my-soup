@@ -33,9 +33,12 @@ function createHarness(
 	const outputs: string[] = [];
 	let collabGuest: CollabGuestLink | undefined;
 	const ctx = {
-		session: { requestNotesReference },
+		// The TUI adapter resolves sessionManager/settings from the command's
+		// session (main or focused), so the fake session carries them too.
+		session: { requestNotesReference, sessionManager: manager, settings },
 		sessionManager: manager,
-		ui: { stop: vi.fn(async () => {}), start: vi.fn(), requestRender: vi.fn() },
+		ui: { requestRender: vi.fn() },
+		suspend: <R>(run: () => Promise<R>) => run(),
 		settings,
 		get collabGuest() {
 			return collabGuest;
@@ -43,7 +46,7 @@ function createHarness(
 		setCollabGuest(guest: CollabGuestLink | undefined) {
 			collabGuest = guest;
 		},
-		editor: { setText: () => {} },
+		composer: { clearDraft: () => {} },
 		showStatus: (text: string) => {
 			outputs.push(text);
 		},

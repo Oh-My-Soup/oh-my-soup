@@ -12,9 +12,10 @@
  */
 import { randomBytes } from "node:crypto";
 import { logger } from "@oh-my-soup/pi-utils";
-import { sanitizeDisplayLine } from "@oh-my-soup/pi-tui/overlays/extensions/display-text";
+import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import type { InteractiveModeContext } from "../modes/types";
-import { TRUNCATE_LENGTHS, truncateToWidth } from "@oh-my-soup/pi-tui/render/render-utils";
+import { TRUNCATE_LENGTHS } from "../utils/render-utils";
+import { truncateToWidth } from "../utils/text-width";
 import { CollabHost, CollabHostStoppedError, CollabRelayUnavailableError } from "./host";
 import type { CollabAccess } from "./registry";
 

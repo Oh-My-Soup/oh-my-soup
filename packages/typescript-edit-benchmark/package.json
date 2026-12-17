@@ -41,12 +41,9 @@
     "@oh-my-soup/pi-natives": "catalog:",
     "prettier": "catalog:",
     "regexp-tree": "catalog:",
-    "@oh-my-soup/pi-ai": "catalog:",
-    "@oh-my-soup/pi-tui": "catalog:"
+    "@oh-my-soup/pi-ai": "catalog:"
   },
   "devDependencies": {
-    "@types/babel__generator": "catalog:",
-    "@types/babel__traverse": "catalog:",
     "@types/bun": "catalog:"
   },
   "engines": {

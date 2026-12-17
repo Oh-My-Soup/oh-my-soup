@@ -5,7 +5,7 @@ import { AgentRegistry, type AgentRegistryApi } from "@oh-my-soup/pi-coding-agen
 import { SessionManager } from "@oh-my-soup/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-soup/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-soup/pi-coding-agent/tools/wait";
-import type { IrcMessage } from "@oh-my-soup/pi-tui/tools/irc";
+import type { IrcMessage } from "@oh-my-soup/pi-coding-agent/irc/irc-types";
 import { createSessionStub } from "../helpers/interactive-mode-context";
 
 const SELF_ID = "Main";

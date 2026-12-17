@@ -1,74 +1,41 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as path from "node:path";
 import { managedInstallName } from "@oh-my-soup/pi-coding-agent/cli/managed-install";
 import { TempDir } from "@oh-my-soup/pi-utils";
 
-let temp: TempDir;
-
-beforeEach(async () => {
-	temp = await TempDir.create("@oms-managed-install-");
-});
-
-afterEach(async () => {
-	await temp.remove();
-});
-
-/** A manager's root holding executable `versions/1.0.0` and engine directory `versions/engine-1.0.0`. */
-async function managedRoot(): Promise<string> {
-	const root = path.join(temp.path(), crypto.randomUUID());
-	await Bun.write(path.join(root, "versions", "1.0.0"), "oms");
-	await Bun.write(path.join(root, "versions", "engine-1.0.0", "ABHost"), "host");
-	await fs.mkdir(path.join(root, "bin"));
-	await Bun.write(path.join(root, "manager.json"), JSON.stringify({ manager: "tern", name: "Tern" }));
-	return root;
+async function managed(dir: TempDir): Promise<string> {
+	const launcher = dir.join("managed", "bin", "oms.exe");
+	await Bun.write(launcher, "oms");
+	await Bun.write(dir.join("managed", "manager.json"), JSON.stringify({ manager: "tern", name: "Tern" }));
+	return launcher;
 }
 
-describe("managedInstallName", () => {
-	it.skipIf(process.platform === "win32")(
-		"names the manager through the launcher symlink and a link outside the root",
-		async () => {
-			const root = await managedRoot();
-			const launcher = path.join(root, "bin", "oms");
-			await fs.symlink(path.join("..", "versions", "1.0.0"), launcher);
-			const outside = path.join(temp.path(), "oms");
-			await fs.symlink(launcher, outside);
+it("recognizes a copied launcher only with a readable manager manifest", async () => {
+	using dir = TempDir.createSync("oms-managed-install-");
+	const copy = await managed(dir);
+	expect(await managedInstallName(copy)).toBe("Tern");
+	await Bun.write(dir.join("managed", "manager.json"), "{not json");
+	expect(await managedInstallName(copy)).toBeUndefined();
+	await fs.unlink(dir.join("managed", "manager.json"));
+	expect(await managedInstallName(copy)).toBeUndefined();
+	expect(await managedInstallName(dir.join("missing"))).toBeUndefined();
+});
 
-			expect(await managedInstallName(launcher)).toBe("Tern");
-			expect(await managedInstallName(outside)).toBe("Tern");
-		},
-	);
+it.skipIf(process.platform === "win32")("follows launcher and engine links from outside the managed root", async () => {
+	using dir = TempDir.createSync("oms-managed-links-");
+	await managed(dir);
+	const launcher = dir.join("managed", "bin", "oms");
+	await Bun.write(dir.join("managed", "versions", "1.0.0"), "oms");
+	await fs.symlink("../versions/1.0.0", launcher);
+	const outside = dir.join("oms");
+	await fs.symlink(launcher, outside);
+	expect(await managedInstallName(launcher)).toBe("Tern");
+	expect(await managedInstallName(outside)).toBe("Tern");
 
-	it("names the manager of a copied launcher (Windows layout)", async () => {
-		const root = await managedRoot();
-		const copy = path.join(root, "bin", "oms.exe");
-		await Bun.write(copy, "oms");
-
-		expect(await managedInstallName(copy)).toBe("Tern");
-	});
-
-	it.skipIf(process.platform === "win32")(
-		"names the manager of an engine directory linked from elsewhere",
-		async () => {
-			const root = await managedRoot();
-			const engine = path.join(temp.path(), "lib", "abkit");
-			await fs.mkdir(path.dirname(engine), { recursive: true });
-			await fs.symlink(path.join(root, "versions", "engine-1.0.0"), engine);
-
-			expect(await managedInstallName(engine)).toBe("Tern");
-			// A host executable inside it sits one folder deeper: the engine directory is what is judged.
-			expect(await managedInstallName(path.join(engine, "ABHost"))).toBeUndefined();
-		},
-	);
-
-	it("treats an install without a readable manifest as unmanaged", async () => {
-		const plain = path.join(temp.path(), "bin", "oms");
-		await Bun.write(plain, "oms");
-		expect(await managedInstallName(plain)).toBeUndefined();
-		expect(await managedInstallName(path.join(temp.path(), "missing"))).toBeUndefined();
-
-		const root = await managedRoot();
-		await Bun.write(path.join(root, "manager.json"), "{not json");
-		expect(await managedInstallName(path.join(root, "versions", "1.0.0"))).toBeUndefined();
-	});
+	const engine = dir.join("abkit");
+	const version = dir.join("managed", "versions", "engine-1.0.0");
+	await Bun.write(dir.join("managed", "versions", "engine-1.0.0", "ABHost"), "host");
+	await fs.symlink(version, engine);
+	expect(await managedInstallName(engine)).toBe("Tern");
+	expect(await managedInstallName(dir.join("abkit", "ABHost"))).toBeUndefined();
 });

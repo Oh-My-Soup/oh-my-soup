@@ -1,30 +1,11 @@
-/**
- * `!command` config values must not leak inherited file descriptors into the
- * credential-resolving child.
- *
- * A launcher can legitimately hand oms an open descriptor (for example a
- * credential bundle) that is meant to stay single-consumer. The child spawned
- * for `auth.broker.url` / header `!command` resolution used to run through the
- * natives embedded shell (executeShell), whose children inherit every inheritable
- * descriptor; the models.yml apiKey resolver (execSync) already spawned with
- * stdio pipes only. The fix converges the config-value path on ptree, which
- * keeps piped-only stdio while preserving executeShell's process-tree
- * termination on timeout.
- *
- * Oracle notes: the fd oracle must be an external helper script whose body is
- * `cat <&3`, so it observes the descriptors an external child inherits rather
- * than the embedded shell's own redirection handling. A positive control runs first so
- * the fd assertion cannot pass vacuously (e.g. if the resolver stopped
- * executing commands at all). No /proc dependency, so the oracle
- * discriminates on every non-Windows platform.
- */
-import { afterEach, expect, test } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
+// A real exec boundary and external fd reader distinguish inherited descriptors from shell redirection.
+import { expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Process, ProcessStatus } from "@oh-my-soup/pi-natives";
 import { runShellCommand } from "../src/config/resolve-config-value";
+import { TempDir } from "@oh-my-soup/pi-utils";
 
 const resolverUrl = pathToFileURL(path.join(import.meta.dir, "../src/config/resolve-config-value.ts")).href;
 
@@ -56,31 +37,20 @@ async function expectDescendantDead(escaped: Process | null, pid: number, label:
 	expect(escaped?.status(), `${label} descendant ${pid} survived the timeout`).not.toBe(ProcessStatus.Running);
 }
 
-const roots: string[] = [];
-
-afterEach(async () => {
-	for (const root of roots.splice(0)) await fs.promises.rm(root, { recursive: true, force: true });
-});
-
 test.skipIf(process.platform === "win32")(
 	"config !command children cannot read descriptors the launcher passed oms",
 	async () => {
-		const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "oms-config-fd-"));
-		roots.push(root);
-		const canaryPath = path.join(root, "canary.txt");
-		await fs.promises.writeFile(canaryPath, "CANARY-THAT-MUST-NOT-RESOLVE");
-		const spyPath = path.join(root, "fd3-spy.sh");
-		await fs.promises.writeFile(spyPath, "#!/usr/bin/env bash\ncat <&3\n", { mode: 0o755 });
+		using dir = TempDir.createSync("oms-config-fd-");
+		const canaryPath = dir.join("canary.txt");
+		const spyPath = dir.join("fd3-spy.sh");
+		await Bun.write(canaryPath, "CANARY-THAT-MUST-NOT-RESOLVE");
+		await Bun.write(spyPath, "#!/usr/bin/env bash\ncat <&3\n");
+		await fs.chmod(spyPath, 0o755);
 
 		// The child receives fd 3 the way a launcher would pass one: an extra
 		// stdio entry, dup2'd in regardless of close-on-exec state.
-		const canary = await fs.promises.open(canaryPath, "r");
+		const canary = await fs.open(canaryPath, "r");
 		try {
-			// The resolver must load in a child process: fd inheritance only exists
-			// across a real exec boundary, so the probe runs via --eval in a spawned
-			// bun (same pattern as cli-provider-api-keys.test.ts). The positive
-			// control asserts command execution works through the same resolver
-			// before the fd case requires `undefined`.
 			const script = `import { resolveConfigValue } from ${JSON.stringify(resolverUrl)};
 const control = await resolveConfigValue("!echo positive-control-ok");
 console.log(control === "positive-control-ok" ? "CONTROL-OK" : "CONTROL-BAD:" + control);
@@ -105,8 +75,8 @@ console.log(value === undefined ? "RESOLVED-UNDEFINED" : "LEAKED:" + value);
 );
 
 test.skipIf(process.platform === "win32")("a timed-out !command kills its child process", async () => {
-	const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "oms-config-treekill-"));
-	roots.push(root);
+	using dir = TempDir.createSync("oms-config-treekill-");
+	const root = dir.path();
 	const pidFile = path.join(root, "child.pid");
 	let child: Process | null = null;
 	try {
@@ -124,11 +94,11 @@ test.skipIf(process.platform === "win32")("a timed-out !command kills its child 
 test.skipIf(process.platform === "win32")(
 	"a timed-out !command kills descendants reparented before the timeout",
 	async () => {
-		const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "oms-config-reparented-"));
-		roots.push(root);
+		using dir = TempDir.createSync("oms-config-reparented-");
+		const root = dir.path();
 		const pidFile = path.join(root, "escaped.pid");
 		const worker = path.join(root, "escaped-worker.sh");
-		await fs.promises.writeFile(worker, `#!/bin/sh\necho $$ > "${pidFile}"\nsleep 30\n`, { mode: 0o755 });
+		await fs.writeFile(worker, `#!/bin/sh\necho $$ > "${pidFile}"\nsleep 30\n`, { mode: 0o755 });
 
 		let escaped: Process | null = null;
 		try {
@@ -154,11 +124,11 @@ test.skipIf(process.platform === "win32")(
 test.skipIf(process.platform !== "linux")(
 	"a timed-out !command kills descendants that leave the isolated session",
 	async () => {
-		const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "oms-config-session-escape-"));
-		roots.push(root);
+		using dir = TempDir.createSync("oms-config-session-escape-");
+		const root = dir.path();
 		const pidFile = path.join(root, "escaped.pid");
 		const worker = path.join(root, "escaped-worker.sh");
-		await fs.promises.writeFile(worker, `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 30\n`, { mode: 0o755 });
+		await fs.writeFile(worker, `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 30\n`, { mode: 0o755 });
 
 		let escaped: Process | null = null;
 		try {
@@ -182,13 +152,13 @@ test.skipIf(process.platform !== "linux")(
 test.skipIf(process.platform === "win32")(
 	"a timed-out !command hard-kills descendants that ignore SIGTERM",
 	async () => {
-		const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "oms-config-treekill-term-"));
-		roots.push(root);
+		using dir = TempDir.createSync("oms-config-treekill-term-");
+		const root = dir.path();
 		const pidFile = path.join(root, "descendant.pid");
 		const worker = path.join(root, "term-ignoring-worker.sh");
 		// The ignored TERM disposition survives `exec`, so the recorded pid is
 		// the `sleep` that must be hard-killed; it would outlive the test.
-		await fs.promises.writeFile(worker, `#!/bin/sh\ntrap '' TERM\necho $$ > "${pidFile}"\nexec sleep 30\n`, {
+		await fs.writeFile(worker, `#!/bin/sh\ntrap '' TERM\necho $$ > "${pidFile}"\nexec sleep 30\n`, {
 			mode: 0o755,
 		});
 
@@ -210,6 +180,7 @@ test.skipIf(process.platform === "win32")(
 		}
 	},
 );
+
 test.skipIf(process.platform === "win32")("resolves !commands when PATH omits the shell entirely", async () => {
 	// A launcher may supply a minimal tool-only PATH; the resolver must still
 	// find the OS shell. Probing in a subprocess so the stripped PATH cannot
@@ -217,12 +188,11 @@ test.skipIf(process.platform === "win32")("resolves !commands when PATH omits th
 	const script = `import { runShellCommand } from ${JSON.stringify(resolverUrl)};
 const value = await runShellCommand("echo pathless-ok", 5_000);
 console.log(value === "pathless-ok" ? "PATHLESS-OK" : "PATHLESS-BAD:" + value);`;
-	const emptyPathDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "oms-no-sh-in-path-"));
-	roots.push(emptyPathDir);
+	using dir = TempDir.createSync("oms-no-sh-in-path-");
 	const proc = Bun.spawn({
 		cmd: [process.execPath, "--eval", script],
 		cwd: process.cwd(),
-		env: { ...Bun.env, PATH: emptyPathDir },
+		env: { ...Bun.env, PATH: dir.path() },
 		stdio: ["ignore", "pipe", "pipe"],
 		timeout: 15_000,
 	});

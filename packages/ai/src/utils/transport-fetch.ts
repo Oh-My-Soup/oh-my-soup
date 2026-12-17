@@ -1,7 +1,16 @@
 import { resolveExtraCa, withExtraCaInit } from "@oh-my-soup/pi-utils";
-import { coworkFetch } from "../providers/cowork-fetch";
+import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { getProviderDefinition } from "../registry/registry";
+
+// Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
+// off CLI startup until an Anthropic Messages request actually runs.
+let coworkFetchPromise: Promise<typeof CoworkFetchModule.coworkFetch> | undefined;
+const lazyCoworkFetch: FetchImpl = async (input, init) => {
+	coworkFetchPromise ??= import("../providers/cowork-fetch").then(m => m.coworkFetch);
+	const fn = await coworkFetchPromise;
+	return fn(input, init);
+};
 import type { Api, FetchImpl, Model } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
@@ -18,11 +27,13 @@ type TransportFetch = FetchImpl & {
 /**
  * The one fetch every inference request goes through. Per call it applies, in
  * order: the inference User-Agent default, `NODE_EXTRA_CA_CERTS`, the
- * per-provider proxy, and `PI_REQ_DEBUG` request/response recording — then
+ * proxy, and `PI_REQ_DEBUG` request/response recording — then
  * calls `fetchImpl` (or the model's default fetch) exactly once.
  *
- * `beforeDispatch` runs for every HTTP attempt, including retries, before
- * dispatch bookkeeping; a thrown refusal prevents that attempt.
+ * A request whose signal already aborted is refused with the signal's reason,
+ * as `fetch` refuses it, before `beforeDispatch` and without calling
+ * `fetchImpl`. `beforeDispatch` runs for every other HTTP attempt, including
+ * retries, before dispatch bookkeeping; a thrown refusal prevents that attempt.
  *
  * Idempotent: the built fetch is stamped and returned as-is on later passes.
  * `streamSimple` re-enters `stream`, and `streamSimpleRequest` re-enters itself
@@ -39,10 +50,16 @@ export function transportFetch(
 	const base: TransportFetch =
 		given ??
 		getProviderDefinition(model.provider)?.fetch ??
-		(model.provider === "anthropic" && model.api === "anthropic-messages" ? coworkFetch : globalThis.fetch);
+		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
 	const proxyUrl = getProxyForProvider(model.provider);
+	// Cowork uses node:https, which does not read the standard proxy variables.
+	const proxyFallback = base === lazyCoworkFetch ? "standard" : undefined;
 
 	const fetch: TransportFetch = async (input, init) => {
+		// A wrapper above the transport (body compression) can still be preparing
+		// when the caller aborts; a fetch that ignores the signal would send anyway.
+		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
+		signal?.throwIfAborted();
 		beforeDispatch?.();
 		if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
 			recordDispatchOrigin(model, input);
@@ -50,7 +67,7 @@ export function transportFetch(
 		init = withInferenceUserAgent(input, init);
 		const extraCa = resolveExtraCa();
 		if (extraCa) init = withExtraCaInit(init, extraCa);
-		if (proxyUrl) init = withProxyInit(input, init, proxyUrl);
+		if (proxyUrl || proxyFallback) init = withProxyInit(input, init, proxyUrl, proxyFallback);
 		if (!isRequestDebugEnabled()) return base(input, init);
 		const session = await createFetchRequestDebugSession(input, init);
 		return session.wrapResponse(await base(input, init));

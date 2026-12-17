@@ -1,24 +1,30 @@
 /** Client for the project-wide LSP mux hosted by the first OMS to need it. */
 import { IpcConnection, ipcEndpoint } from "@oh-my-soup/pi-natives";
-import { logger, TempDir, toError, untilAborted } from "@oh-my-soup/pi-utils";
+import { getDaemonRuntimeDir, logger, TempDir, toError, untilAborted } from "@oh-my-soup/pi-utils";
 import { LSP_MUX_WORKER_ARG } from "../../cli/worker-selectors";
+import { canonicalProjectDir } from "../../daemon/paths";
 import { encodeMessageFrame, MessageFramer } from "../../jsonrpc/message-framing";
-import { canonicalProjectDir, daemonRuntimeDir } from "../../launch/paths";
 import { ensureServiceThread, stopServiceThread } from "../../subprocess/service-thread";
 import { SMOKE_TEST_TIMEOUT_MS } from "../../subprocess/worker-client";
 import type { LspJsonRpcRequest, LspJsonRpcResponse, LspTransport, LspWriteSink } from "../types";
 import {
+	type LspIdentitySplit,
 	MUX_CONNECT_METHOD,
 	MUX_PING_METHOD,
 	MUX_PING_RESULT,
+	MUX_SERVER_EXIT_STDERR_BYTES,
 	type MuxConnectParams,
 	type MuxConnectResult,
+	type MuxServerExit,
+	parseMuxServerExit,
 } from "./protocol";
 
 const CONNECT_TIMEOUT_MS = 3_000;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 const PROBE_TIMEOUT_MS = 1_500;
 const READY_TIMEOUT_MS = 15_000;
+/** Final link bytes kept to find the mux's server-exit frame; well above its size. */
+const EXIT_TAIL_BYTES = 4 * MUX_SERVER_EXIT_STDERR_BYTES;
 
 interface MuxLinkReader {
 	data(chunk: Uint8Array): void;
@@ -118,27 +124,53 @@ function requestOnLink(
 
 /**
  * Wrap a connected, handshaken mux link as an {@link LspTransport}.
- * Connection close maps to a clean "process exit" (code 0) so the LSP client's
- * crash-recovery path treats a dead mux exactly like a dead server.
+ * Connection close maps to a "process exit" so the LSP client's crash-recovery
+ * path treats a dead mux exactly like a dead server: with the server's real
+ * exit code and stderr when the final frame reports them, else code 0 (the mux
+ * went away).
  */
-function linkTransport(link: MuxLink, leftover: Buffer, pid: number | undefined): LspTransport {
+function linkTransport(
+	link: MuxLink,
+	leftover: Buffer,
+	pid: number | undefined,
+	identitySplit: LspIdentitySplit | undefined,
+): LspTransport {
 	const { connection } = link;
 	const exited = Promise.withResolvers<number>();
 	let exitCode: number | null = null;
+	let serverExit: MuxServerExit | undefined;
 	let needDrain = false;
+	const tail: Uint8Array[] = [];
+	let tailBytes = 0;
+	const keepTail = (chunk: Uint8Array) => {
+		tail.push(chunk);
+		tailBytes += chunk.byteLength;
+		while (tail.length > 1 && tailBytes - tail[0]!.byteLength >= EXIT_TAIL_BYTES) {
+			tailBytes -= tail.shift()!.byteLength;
+		}
+	};
 	const stdout = new ReadableStream<Uint8Array>({
 		start(controller) {
-			if (leftover.byteLength > 0) controller.enqueue(new Uint8Array(leftover));
+			if (leftover.byteLength > 0) {
+				const chunk = new Uint8Array(leftover);
+				controller.enqueue(chunk);
+				keepTail(chunk);
+			}
 			link.attach({
-				data: chunk => controller.enqueue(chunk),
+				data: chunk => {
+					controller.enqueue(chunk);
+					keepTail(chunk);
+				},
 				close: () => {
 					try {
 						controller.close();
 					} catch {
 						// already errored/closed
 					}
-					exitCode = 0;
-					exited.resolve(0);
+					serverExit = parseMuxServerExit(Buffer.concat(tail).toString("utf-8"));
+					tail.length = 0;
+					exitCode = serverExit?.code ?? 0;
+					exited.resolve(exitCode);
 				},
 			});
 		},
@@ -164,11 +196,12 @@ function linkTransport(link: MuxLink, leftover: Buffer, pid: number | undefined)
 		},
 		pid,
 		sharedMux: true,
+		identitySplit,
 		kill() {
 			connection.destroy();
 		},
 		peekStderr() {
-			return "";
+			return serverExit?.stderr ?? "";
 		},
 	};
 }
@@ -185,7 +218,7 @@ async function dialMuxServer(endpoint: string, params: MuxConnectParams): Promis
 			HANDSHAKE_TIMEOUT_MS,
 		);
 		const result = response.result as MuxConnectResult;
-		return linkTransport(link, leftover, result.pid);
+		return linkTransport(link, leftover, result.pid, result.identitySplit);
 	} catch (error) {
 		link.connection.destroy();
 		throw error;
@@ -211,12 +244,12 @@ async function probeMux(endpoint: string): Promise<boolean> {
 	}
 }
 
-function ensureMux(endpoint: string, projectDir: string, runtimeDir: string, timeoutMs: number): Promise<void> {
+function ensureMux(endpoint: string, timeoutMs: number): Promise<void> {
 	return ensureServiceThread(
 		LSP_MUX_WORKER_ARG,
 		new URL("./server.ts", import.meta.url),
 		endpoint,
-		{ endpoint, projectDir, runtimeDir },
+		{ endpoint },
 		() => probeMux(endpoint),
 		timeoutMs,
 	);
@@ -236,10 +269,8 @@ export async function connectSharedLspTransport(opts: {
 }): Promise<LspTransport | null> {
 	try {
 		opts.signal?.throwIfAborted();
-		const projectDir = await canonicalProjectDir(opts.cwd);
-		const runtimeDir = daemonRuntimeDir(projectDir);
-		const endpoint = ipcEndpoint(runtimeDir, "lsp-mux");
-		await untilAborted(opts.signal, () => ensureMux(endpoint, projectDir, runtimeDir, READY_TIMEOUT_MS));
+		const endpoint = ipcEndpoint(getDaemonRuntimeDir(await canonicalProjectDir(opts.cwd)), "lsp-mux");
+		await untilAborted(opts.signal, () => ensureMux(endpoint, READY_TIMEOUT_MS));
 		return await dialMuxServer(endpoint, {
 			command: opts.command,
 			args: opts.args,
@@ -263,7 +294,7 @@ export async function smokeTestLspMux(): Promise<void> {
 	await using temp = await TempDir.create("@oms-lsp-mux-smoke-");
 	const endpoint = ipcEndpoint(temp.path(), "lsp-mux");
 	try {
-		await ensureMux(endpoint, temp.path(), temp.path(), SMOKE_TEST_TIMEOUT_MS);
+		await ensureMux(endpoint, SMOKE_TEST_TIMEOUT_MS);
 	} finally {
 		await stopServiceThread(endpoint);
 	}

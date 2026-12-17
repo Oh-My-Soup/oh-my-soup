@@ -1,27 +1,15 @@
 import { type } from "@oh-my-soup/omstype";
 import type { AgentTool, AgentToolResult, ToolApprovalDecision } from "@oh-my-soup/pi-agent-core";
-import { type Component, Ellipsis } from "@oh-my-soup/pi-tui";
-import { prompt, sanitizeText } from "@oh-my-soup/pi-utils";
-import type { RenderResultOptions } from "../extensibility/custom-tools/types";
-import type { Theme } from "@oh-my-soup/pi-tui/theme";
+import { prompt } from "@oh-my-soup/pi-utils";
 import notesDescription from "../prompts/tools/notes.md" with { type: "text" };
 import { findBeadsWorkspaceRoot, NativeBeadsRepository } from "../beads/repository";
 import {
 	assertImportantNoteKey,
-	formatNoteTimestamp,
 	getImportantNotesFromEntries,
 	IMPORTANT_NOTES_MAX_CHARS,
 	type ImportantNote,
 	writeSessionNotes,
 } from "../session/important-notes";
-import {
-	createCachedComponent,
-	formatExpandHint,
-	PREVIEW_LIMITS,
-	renderStatusLine,
-	replaceTabs,
-	truncateToWidth,
-} from "@oh-my-soup/pi-tui/render";
 import type { ToolSession } from "./index";
 import { actorForSession } from "./beads";
 import { cfgNotesTimestamps } from "../session/settings";
@@ -214,75 +202,3 @@ export class NotesTool implements AgentTool<typeof notesSchema, NotesToolDetails
 		}
 	}
 }
-
-export const notesToolRenderer = {
-	inline: true,
-	mergeCallAndResult: true,
-	renderCall(args: Partial<NotesParams>, options: RenderResultOptions, theme: Theme): Component {
-		const scope = args.issue !== undefined ? "issue" : (args.scope ?? "session");
-		const issue = scope === "issue" && args.issue ? ` ${args.issue}` : "";
-		const description =
-			scope === "session"
-				? `${args.op ?? ""} ${args.key ?? ""}`
-				: `${args.op ?? ""} ${scope}${issue} ${args.key ?? ""}`;
-		return createCachedComponent(
-			() => options.expanded,
-			width => [
-				truncateToWidth(
-					renderStatusLine(
-						{
-							icon: "pending",
-							title: "Notes",
-							description: replaceTabs(sanitizeText(description)).replace(/\n/g, " "),
-						},
-						theme,
-					),
-					width,
-					Ellipsis.Unicode,
-				),
-			],
-		);
-	},
-	renderResult(
-		result: { content: Array<{ type: string; text?: string }>; details?: NotesToolDetails; isError?: boolean },
-		options: RenderResultOptions,
-		theme: Theme,
-	): Component {
-		return createCachedComponent(
-			() => options.expanded,
-			(width, expanded) => {
-				const notes = result.details?.notes ?? [];
-				const scope = result.details?.scope ?? "session";
-				const storage = result.details?.storage ?? "memory";
-				const meta =
-					scope === "session"
-						? [String(notes.length), storage]
-						: [String(notes.length), storage, scope, ...(result.details?.issue ? [result.details.issue] : [])];
-				const lines = [
-					renderStatusLine(
-						{
-							icon: result.isError ? "error" : "success",
-							title: "Notes",
-							meta,
-						},
-						theme,
-					),
-				];
-				if (result.isError) {
-					const message = result.content.find(part => part.type === "text")?.text ?? "Notes failed";
-					lines.push(...replaceTabs(sanitizeText(message)).split("\n").slice(0, PREVIEW_LIMITS.OUTPUT_COLLAPSED));
-				} else {
-					const limit = expanded ? PREVIEW_LIMITS.OUTPUT_EXPANDED : PREVIEW_LIMITS.COLLAPSED_ITEMS;
-					const showStamps = result.details?.timestamps === true;
-					for (const note of notes.slice(0, limit)) {
-						const stamp = showStamps && note.updatedAt ? ` (${formatNoteTimestamp(note.updatedAt)})` : "";
-						const text = replaceTabs(sanitizeText(`${note.key}${stamp}: ${note.text}`)).replace(/\n/g, " ");
-						lines.push(`  ${theme.fg("toolOutput", text)}`);
-					}
-					if (notes.length > limit) lines.push(`  ${formatExpandHint(theme, expanded, true)}`);
-				}
-				return lines.map(line => truncateToWidth(line, width, Ellipsis.Unicode));
-			},
-		);
-	},
-};

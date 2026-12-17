@@ -1,2 +1,2 @@
-No message within {{elapsed}}{{#if peers.length}}; still running: {{#each peers}}`{{this}}`{{#unless @last}}, {{/unless}}{{/each}}{{#if more}} (+{{more}} more){{/if}}{{/if}}.
-{{#if awaitedBy}}`{{awaitedBy}}` is blocked waiting on your result: ask it via `agent://{{awaitedBy}}` for what you need, or `yield`.{{else}}{{#if peers.length}}Need something from one? Ask via `agent://<id>`.{{/if}}{{/if}}
+No message within {{elapsed}}{% if peers %}; still running: {% for peer in peers sep ", " %}`{{peer}}`{% endfor %}{% if more %} (+{{more}} more){% endif %}{% endif %}.
+{% if awaitedBy %}`{{awaitedBy}}` is blocked waiting on your result: ask it via `agent://{{awaitedBy}}` for what you need, or `yield`.{% elif peers %}Need something from one? Ask via `agent://<id>`.{% endif %}

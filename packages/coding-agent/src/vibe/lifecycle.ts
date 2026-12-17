@@ -1,5 +1,5 @@
 import { type } from "@oh-my-soup/omstype";
-import { type VibeCli } from "@oh-my-soup/pi-tui/tools/vibe";
+import { type VibeCli } from "../tools/details/vibe";
 /**
  * Vibe session lifecycle vocabulary: the persisted `vibe-session-lifecycle`
  * custom-entry schema and its parser.

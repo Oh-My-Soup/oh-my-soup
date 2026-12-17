@@ -3,10 +3,16 @@ set -e
 
 # OMS Coding Agent Installer
 # Usage: curl -fsSL https://raw.githubusercontent.com/pickpocket/oh-my-soup/main/scripts/install.sh | sh
+#        curl -fsSL https://raw.githubusercontent.com/Oh-My-Soup/oh-my-soup/main/scripts/install.sh | sh -s -- --uninstall
 #
 # Options:
 #   --ref <tag>    Install a specific release tag instead of the latest
 #   -r <tag>       Shorthand for --ref
+#   --uninstall    Remove oms: the binary this script installs. Keeps oms's
+#                  state directory (~/.oms) unless you confirm at the prompt
+#                  (interactive runs only)
+#   --purge        Uninstall and also delete oms's state directory (~/.oms, or
+#                  $HOME/$PI_CONFIG_DIR) without asking
 #
 # Installs the prebuilt single-file binary and its local LLVM objdump dependency.
 
@@ -14,6 +20,8 @@ REPO="Oh-My-Soup/oh-my-soup"
 INSTALL_DIR="${OMS_INSTALL_DIR:-${PI_INSTALL_DIR:-$HOME/.local/bin}}"
 
 REF=""
+UNINSTALL=""
+PURGE=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --ref)
@@ -33,6 +41,15 @@ while [ $# -gt 0 ]; do
             fi
             shift
             ;;
+        --uninstall)
+            UNINSTALL=1
+            shift
+            ;;
+        --purge)
+            UNINSTALL=1
+            PURGE=1
+            shift
+            ;;
         -r)
             shift
             if [ -z "$1" ]; then
@@ -49,6 +66,10 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+if [ -n "$UNINSTALL" ] && [ -n "$REF" ]; then
+    echo "--uninstall and --purge do not combine with --ref"
+    exit 1
+fi
 
 # Normalized host architecture (x64|arm64). On macOS this uses
 # `sysctl hw.optional.arm64` so it stays correct inside a Rosetta session,
@@ -277,5 +298,146 @@ print_path_hint() {
     printf '  %s\n\n' "$path_cmd"
     echo "Then run 'oms' to get started!"
 }
+
+# True when $1 exists, including as a dangling symlink.
+path_exists() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
+# Remove file or directory $1, saying so.
+remove_path() {
+    echo "Removing $1"
+    rm -rf -- "$1"
+}
+
+# Remove what an update can leave beside launcher $1: oms's self-update
+# temporaries and backups (<name>.<timestamp>.<pid>[.<seq>].bak|.new|.patch,
+# legacy <name>.bak and <name>.new).
+remove_update_leftovers() {
+    dir="$(dirname "$1")"
+    base="$(basename "$1")"
+    for leftover in "$dir/$base".*; do
+        path_exists "$leftover" || continue
+        rest="${leftover#"$dir/$base".}"
+        case "$rest" in
+            bak|new) ;;
+            *.bak|*.new|*.patch)
+                case "${rest%.*}" in
+                    ""|*[!0-9.]*) continue ;;
+                esac
+                ;;
+            *) continue ;;
+        esac
+        remove_path "$leftover"
+    done
+}
+
+# Refuse to delete a state root that is the home directory, / or an ancestor of
+# the home directory, as a PI_CONFIG_DIR of "." or ".." would name.
+assert_safe_state_root() {
+    root_real="$(cd "$1" && pwd -P)"
+    home_real="$(cd "$HOME" && pwd -P)"
+    case "$root_real" in
+        /) unsafe=1 ;;
+        *)
+            case "$home_real/" in
+                "$root_real"/*) unsafe=1 ;;
+                *) unsafe="" ;;
+            esac
+            ;;
+    esac
+    if [ -n "$unsafe" ]; then
+        echo "Refusing to delete oms's state at $1: it contains the home directory (check PI_CONFIG_DIR)"
+        exit 1
+    fi
+}
+
+# Delete oms's state directories with --purge, or when an interactive user
+# confirms; otherwise keep them and say how to delete them. They are the config
+# root ($HOME/$PI_CONFIG_DIR, default ~/.oms) and any $XDG_*_HOME/oms that
+# `oms config init-xdg` moved state to.
+remove_state() {
+    set --
+    state_root="$HOME/${PI_CONFIG_DIR:-.oms}"
+    if [ -d "$state_root" ]; then
+        assert_safe_state_root "$state_root"
+        set -- "$state_root"
+    fi
+    for xdg_home in "${XDG_DATA_HOME:-}" "${XDG_STATE_HOME:-}" "${XDG_CACHE_HOME:-}"; do
+        [ -n "$xdg_home" ] && [ -d "$xdg_home/oms" ] || continue
+        for listed in "$@"; do
+            [ "$listed" = "$xdg_home/oms" ] && continue 2
+        done
+        set -- "$@" "$xdg_home/oms"
+    done
+    [ $# -gt 0 ] || return 0
+
+    if [ -z "$PURGE" ]; then
+        confirmed=""
+        # Piped runs (curl ... | sh) read the script from stdin, so they never
+        # prompt and never delete state without --purge.
+        if [ -t 0 ]; then
+            echo ""
+            echo "oms's state is stored in:"
+            printf '  %s\n' "$@"
+            echo "It holds your sessions, settings, credentials, caches and the git"
+            echo "worktrees oms created, which may contain uncommitted work."
+            printf 'Delete it too? [y/N] '
+            read -r answer || answer=""
+            case "$answer" in
+                y|Y|yes|Yes|YES) confirmed=1 ;;
+            esac
+        fi
+        if [ -z "$confirmed" ]; then
+            echo ""
+            echo "Kept oms's state (sessions, settings, credentials, caches, worktrees):"
+            printf '  %s\n' "$@"
+            echo "To delete it as well, re-run with --purge."
+            return 0
+        fi
+    fi
+
+    for state_dir in "$@"; do
+        remove_path "$state_dir"
+    done
+    echo "✓ Deleted oms's state"
+}
+
+# Remove what this script installs (the binary in INSTALL_DIR and what its
+# self-updates left beside it) and, when confirmed, oms's state. Homebrew
+# installs are left to brew.
+uninstall_oms() {
+    removed=""
+    brewed=""
+    if path_exists "${INSTALL_DIR}/oms"; then
+        remove_path "${INSTALL_DIR}/oms"
+        removed=1
+    fi
+    remove_update_leftovers "${INSTALL_DIR}/oms"
+    if command -v brew >/dev/null 2>&1 && brew list --formula oms >/dev/null 2>&1; then
+        brewed=1
+        echo "oms is installed with Homebrew; remove it with: brew uninstall oms"
+    fi
+
+    if [ -n "$removed" ]; then
+        echo ""
+        echo "✓ Uninstalled oms"
+    elif [ -z "$brewed" ]; then
+        echo "No oms install found in ${INSTALL_DIR}."
+    fi
+
+    hash -r 2>/dev/null || true
+    REMAINING_OMS="$(command -v oms 2>/dev/null || true)"
+    if [ -n "$REMAINING_OMS" ] && [ -z "$brewed" ]; then
+        echo "'oms' still resolves to ${REMAINING_OMS}, which this script did not install; remove it with the tool that installed it."
+    fi
+
+    remove_state
+}
+
+if [ -n "$UNINSTALL" ]; then
+    uninstall_oms
+    exit 0
+fi
 
 install_binary

@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { parseTsFast } from "../util/datetime";
+import { parseIsoDateTimeUtc } from "../util/datetime";
 import { VERACITY_WEIGHTS } from "./veracity-consolidation";
 
 export type BeliefMode = "off" | "shadow" | "active";
@@ -106,6 +106,16 @@ interface Source {
 	hash: string | null;
 	time: number;
 	order: number;
+}
+
+/** Epoch milliseconds of a stored ISO timestamp; 0 when absent or unparseable. */
+function timestampMs(value: string | null): number {
+	if (!value) return 0;
+	try {
+		return parseIsoDateTimeUtc(value).getTime();
+	} catch {
+		return 0;
+	}
 }
 
 function observationOf(row: ObservationRow): BeliefObservation {
@@ -288,10 +298,10 @@ export class BeliefLedger {
 		`)
 			.get(id);
 		if (!raw || raw.superseded_by !== null) return undefined;
-		if (raw.valid_until && (parseTsFast(raw.valid_until)?.getTime() ?? 0) <= Date.now()) return undefined;
+		if (raw.valid_until && timestampMs(raw.valid_until) <= Date.now()) return undefined;
 		return {
 			hash: Bun.SHA256.hash(raw.content, "hex"),
-			time: parseTsFast(raw.timestamp ?? "")?.getTime() ?? 0,
+			time: timestampMs(raw.timestamp),
 			order: raw.sourceOrder,
 		};
 	}

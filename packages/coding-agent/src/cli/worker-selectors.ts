@@ -7,17 +7,13 @@
  */
 /** Background self-update selector shared by the CLI dispatcher and `cli/auto-update.ts`. */
 export const AUTO_UPDATE_WORKER_ARG = "__oms_worker_auto_update";
-/** Blob-broker selector shared by the CLI dispatcher and worker launcher. */
+/** Blob-broker service thread selected by the CLI worker host. */
 export const BLOB_BROKER_WORKER_ARG = "__oms_worker_blob_broker";
 /** Computer-worker selector shared by the CLI dispatcher and worker launcher. */
 export const COMPUTER_WORKER_ARG = "__oms_worker_computer";
-/** Daemon-broker selector shared by the CLI dispatcher and worker launcher. */
-export const DAEMON_BROKER_WORKER_ARG = "__oms_worker_daemon_broker";
-/** IDA-host selector shared by the CLI dispatcher and the broker daemon spec. */
-export const IDA_HOST_WORKER_ARG = "__oms_worker_ida_host";
 /** Dedicated Slang encoder thread, with one model per worker. */
 export const SLANG_EMBED_WORKER_ARG = "__oms_worker_slang_embed";
-/** LSP-multiplexer selector shared by the CLI dispatcher and worker launcher. */
+/** LSP-multiplexer service thread selected by the CLI worker host. */
 export const LSP_MUX_WORKER_ARG = "__oms_worker_lsp_mux";
 /** Parent-death watchdog thread selector shared by the CLI dispatcher and `startParentWatchdog`. */
 export const PARENT_WATCHDOG_WORKER_ARG = "__oms_worker_parent_watchdog";
@@ -27,5 +23,11 @@ export const SUBAGENT_WORKER_ARG = "__oms_worker_subagent";
 export const STATS_ACTIVITY_WORKER_ARG = "__oms_worker_stats_activity";
 /** Text-prediction service thread selected by the CLI worker host. */
 export const TEXT_PREDICT_WORKER_ARG = "__oms_worker_text_predict";
-/** Terminal-output selector shared by the CLI dispatcher and worker launcher. */
-export const TERMINAL_OUTPUT_WORKER_ARG = "__oms_worker_terminal_output";
+/** Background judgment cache migration and compaction. */
+export const JUDGMENT_CACHE_WORKER_ARG = "__oms_worker_judgment_cache";
+/** Transcript-index worker selector shared by the CLI dispatcher and `transcript-index-client.ts`. */
+export const TRANSCRIPT_INDEX_WORKER_ARG = "__oms_worker_transcript_index";
+/** oms Wrapped's share GIF renderer, spawned by `wrapped/share.ts`. */
+export const WRAPPED_GIF_WORKER_ARG = "__oms_worker_wrapped_gif";
+/** Probe-only session ownership and move-control daemon bridge. */
+export const SESSION_LEASE_WORKER_ARG = "__oms_worker_session_lease";

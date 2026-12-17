@@ -4,7 +4,7 @@
  */
 import { register } from "../config/registry";
 
-/** Whether `read` opens executables in IDA Pro and the `ida` tool is enabled. */
+/** Whether the dedicated `ida` tool (`xd://ida`) is offered when an IDA install is found. */
 export const cfgIdaEnabled = register({
 	id: "ida.enabled",
 	type: "boolean",
@@ -14,7 +14,7 @@ export const cfgIdaEnabled = register({
 		group: "Available Tools",
 		label: "IDA Pro",
 		description:
-			"Open executables read with `read` in IDA Pro (idalib) and enable the `ida` tool; inert when no IDA install is found",
+			"Enable the `ida` tool for opening, editing and scripting IDA Pro (idalib) databases; inert when no IDA install is found. Independent of the Disassembler backend used by read and dsm",
 	},
 });
 
@@ -42,46 +42,5 @@ export const cfgIdaInstallDir = register({
 		label: "IDA Install Dir",
 		description:
 			"Directory containing libidalib, exported as IDADIR; empty auto-detects ($IDADIR, ida-config.json, standard install paths)",
-	},
-});
-
-/** Most IDA host daemons open at once per project; opening another evicts the least recently used idle one. */
-export const cfgIdaMaxOpen = register({
-	id: "ida.maxOpen",
-	type: "number",
-	default: 4,
-	ui: {
-		tab: "tools",
-		group: "IDA Pro",
-		label: "IDA Max Open Databases",
-		description:
-			"Most IDA databases (oms.ida.* daemons in oms ps) open at once per project; opening another saves and closes the least recently used idle one",
-		options: [
-			{ value: "2", label: "2" },
-			{ value: "4", label: "4" },
-			{ value: "8", label: "8" },
-			{ value: "16", label: "16" },
-		],
-	},
-});
-
-/** Idle seconds after which an IDA database is saved and closed; 0 keeps it open. */
-export const cfgIdaIdleCloseSec = register({
-	id: "ida.idleCloseSec",
-	type: "number",
-	default: 900,
-	ui: {
-		tab: "tools",
-		group: "IDA Pro",
-		label: "IDA Idle Close Timeout",
-		description:
-			"Save and close IDA databases idle longer than this many seconds (0 = never); the exec namespace resets on reopen",
-		options: [
-			{ value: "0", label: "Never" },
-			{ value: "300", label: "5 minutes" },
-			{ value: "900", label: "15 minutes" },
-			{ value: "1800", label: "30 minutes" },
-			{ value: "3600", label: "1 hour" },
-		],
 	},
 });

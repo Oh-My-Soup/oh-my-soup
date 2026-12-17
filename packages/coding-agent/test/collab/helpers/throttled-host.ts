@@ -55,6 +55,7 @@ export function makeHostContext(snapshot: Snapshot, seen: HostObservations): Int
 			getSessionId: () => snapshot.header.id,
 			getCwd: () => snapshot.header.cwd,
 			snapshotForReplication: () => snapshot,
+			getEntry: () => undefined,
 			onEntryAppended: undefined,
 		},
 		session: {
@@ -83,10 +84,8 @@ export function makeHostContext(snapshot: Snapshot, seen: HostObservations): Int
 			setCollabStatus: (status: { participantCount: number } | null) => {
 				if (status) seen.participantCounts.push(status.participantCount);
 			},
-			invalidate: () => {},
-			getCachedContextBreakdown: () => ({ usedTokens: 0, contextWindow: 0 }),
+			facts: () => ({ context: { tokens: 0, window: 0, percent: null } }),
 		},
-		ui: { requestRender: () => {} },
 		showStatus: () => {},
 		collabHost: undefined,
 	} as unknown as InteractiveModeContext;

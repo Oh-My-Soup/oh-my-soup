@@ -2,17 +2,13 @@ import * as path from "node:path";
 import { type } from "@oh-my-soup/omstype";
 import type { AgentTool, AgentToolResult } from "@oh-my-soup/pi-agent-core";
 import { countTokens } from "@oh-my-soup/pi-natives";
-import {
-	computeFileHash,
-	formatNumberedLine,
-	splitAddressableFileLines,
-} from "@oh-my-soup/pi-tui/tools/hashline-format";
-import { ToolError } from "@oh-my-soup/pi-tui/tools/tool-errors";
 import { prompt, untilAborted } from "@oh-my-soup/pi-utils";
 import { getEditStore } from "../../edit/store";
 import sliceDescription from "../../prompts/tools/slice.md" with { type: "text" };
 import type { ToolSession } from "..";
 import { approvalDirectoryKey } from "../approval-cache";
+import { computeFileHash, formatNumberedLine, splitAddressableFileLines } from "../hashline-format";
+import { ToolError } from "../tool-errors";
 import { approvalTreeSearchKey } from "../approval-targets";
 import { formatReadHashlineHeader } from "../read-format";
 import { toolResult } from "../tool-result";

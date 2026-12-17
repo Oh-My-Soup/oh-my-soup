@@ -1,17 +1,17 @@
 IDA Pro (idalib) databases: lifecycle, structured edits, and Python `exec` inside the database.
 
 <instruction>
-- Each open DB runs as an `oms.ida.<id>` daemon in the project's `oms ps`, shared by every agent, subagent, and oms process in the project.
+- Each open DB runs as a `disasm` unit keyed `ida:<id>` in the oms daemon (`oms ps`), shared by every agent, subagent, and oms process.
 - DBs survive compaction. `list` shows them.
-- At most `ida.maxOpen` (default 4) stay open:
+- At most `disassembler.maxOpen` databases (default 4, shared with the other disassembler backends) stay open:
   - opening another saves and closes the least recently used idle DB
-  - DBs idle for `ida.idleCloseSec` (default 15 min) are saved and closed
+  - DBs idle for `disassembler.idleCloseSec` (default 15 min) are saved and closed
   - reopening is fast but resets the `exec` namespace
-- `db` accepts a binary or `.i64`/`.idb` path (`<bin>:@<arch>` for a universal Mach-O slice), an open db id, or its daemon name.
+- `db` accepts a binary or `.i64`/`.idb` path (`<bin>:@<arch>` for a universal Mach-O slice), an open db id, or its unit key `ida:<id>`.
 - `db` MAY be omitted when exactly one DB is open.
-- `read <binary>` opens or creates the DB and shows the overview; `open` does the same without a view.
+- `open` opens or creates the DB; every action except `list`, `save`, and `close` does the same on demand.
 - Executables get a store IDB under `~/.oms/agent/idbs/<sha16>-<name>/` (the binary itself is never modified); `.i64`/`.idb` files open in place.
-- Look with `read` views: `<bin>:<func|0xaddr>` pseudocode, `:<func>:asm`, `:imports`, `:exports`, `:strings`, `:xrefs:<func|0xaddr>`.
+- Look with `read` views when IDA is the active disassembler backend: `<bin>:overview`, `<bin>:<func|0xaddr>` pseudocode, `:<func>:asm`, `:imports`, `:exports`, `:strings`, `:xrefs:<func|0xaddr>`. Bare `read <bin>` shows on-disk metadata only. Otherwise look through `exec` (`pseudocode(t)`, `asm(t)`, …).
 - Change with `ida` (`rename`, `comment`, `set_type`, `make_function`) or `exec`.
 - `target` is a symbol name or `0x` address; `_`-prefixed Mach-O names resolve without the underscore.
 - `exec` runs Python in the DB's worker.
@@ -25,6 +25,7 @@ IDA Pro (idalib) databases: lifecycle, structured edits, and Python `exec` insid
   - `help_ida()` lists them all
 - The `exec` namespace persists per DB and is shared by all agents; the last expression's repr is returned after `=>`.
 - Default `exec` timeout 120 s: SIGINT first, then the worker is killed.
+- `close` fails while a `dsm` handle still holds the DB; its owner must close that handle.
 </instruction>
 
 <examples>
@@ -37,5 +38,5 @@ ida(action: "exec", code: "[(hex(ea), n) for ea, n in functions('crypt|aes')]")
 
 <critical>
 - Dirty DBs autosave ~10 s after the worker goes idle; `save` forces it.
-- A killed worker (timeout that ignores SIGINT, crash, `oms ps kill`) loses only changes made since the last save.
+- A killed worker (timeout that ignores SIGINT, crash, forced kill) loses only changes made since the last save.
 </critical>

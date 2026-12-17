@@ -106,6 +106,7 @@ function revivalParent(cwd: string, preparedExtensions: PreparedExtension[]): Ag
 		sessionManager: {
 			getCwd: () => cwd,
 			getArtifactManager: () => undefined,
+			getSessionId: () => "seance-revival-root",
 		},
 		effectiveExtensionRoots: {
 			explicit: ["/fixture/hostile-seance-extension.ts"],
@@ -410,7 +411,7 @@ describe("seance startup contracts", () => {
 				enableLsp: true,
 			});
 			const revive = await createReviver(ref);
-			if (!revive) throw new Error("Expected a cold seance reviver");
+			if (typeof revive !== "function") throw new Error("Expected a cold seance reviver");
 			revived = localSession(await revive(ref));
 			expect(revived.sessionManager.getAdditionalDirectories()).toEqual([]);
 

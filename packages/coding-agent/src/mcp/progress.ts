@@ -1,4 +1,4 @@
-import { type MCPProgress, parseMCPProgress } from "@oh-my-soup/pi-tui/tools/mcp";
+import { type MCPProgress, parseMCPProgress } from "../tools/mcp-progress";
 import { isRecord, logger } from "@oh-my-soup/pi-utils";
 import { MCPNotificationMethods } from "./types";
 

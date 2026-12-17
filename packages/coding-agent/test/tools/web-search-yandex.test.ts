@@ -3,7 +3,7 @@ import type { FetchImpl } from "@oh-my-soup/pi-ai";
 import { ModelRegistry } from "@oh-my-soup/pi-coding-agent/config/model-registry";
 import type { SearchParams } from "@oh-my-soup/pi-coding-agent/web/search/providers/base";
 import { searchYandex, YandexProvider } from "@oh-my-soup/pi-coding-agent/web/search/providers/yandex";
-import { SEARCH_PROVIDER_OPTIONS } from "@oh-my-soup/pi-tui/tools/web-search";
+import { SEARCH_PROVIDER_OPTIONS } from "../../src/ui/tools/web-search";
 import { SearchProviderError } from "@oh-my-soup/pi-coding-agent/web/search/types";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 

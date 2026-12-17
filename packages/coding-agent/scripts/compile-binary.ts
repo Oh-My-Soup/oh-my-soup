@@ -1,13 +1,17 @@
+import * as path from "node:path";
 // Deep import: the pi-utils barrel loads the host native addon, which is
 // absent on cross-compiling release runners.
-import { USER_AGENT } from "@oh-my-soup/pi-utils/dirs";
+import { APP_NAME, USER_AGENT, VERSION } from "@oh-my-soup/pi-utils/dirs";
 import { $ } from "bun";
 import { embeddedAgyTransportFiles } from "../../ai/scripts/embed-agy-transport";
 import { embeddedAddonFiles, type NativeEmbedTarget } from "../../natives/scripts/embed-native";
+import { author } from "../package.json" with { type: "json" };
 import { camoufoxAssetsPlugin } from "./camoufox-assets-plugin";
+import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
 import { buildDocsIndexPayload } from "./generate-docs-index";
 import { createJsonParsePlugin } from "./json-parse-plugin";
 import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
+import { brandWindowsExecutable, type WindowsBranding } from "./windows-branding";
 
 /** Inputs shared by local and release coding-agent binary builds. */
 export interface CodingAgentCompileOptions {
@@ -32,9 +36,22 @@ export interface CodingAgentCompileOptions {
 	readonly skipBuiltinCodesign?: boolean;
 }
 
+/** oms's Windows executable identity, stamped over Bun's. */
+const OMS_WINDOWS_BRANDING: WindowsBranding = {
+	name: APP_NAME,
+	icon: path.join(import.meta.dir, "..", "assets", "oms.ico"),
+	title: "OMS",
+	publisher: author.name,
+	version: VERSION,
+	// Task Manager uses the executable description, not the shared console title.
+	description: "OMS",
+	copyright: `Copyright (c) ${author.name}`,
+};
+
 /**
  * Compile the coding-agent executable with its legacy Pi compatibility module
  * graph supplied by an in-memory build plugin rather than generated files.
+ * Windows executables get oms's icon and version resources in place of Bun's.
  */
 export async function compileCodingAgent(options: CodingAgentCompileOptions): Promise<void> {
 	// Bun AOT requires the host runtime.
@@ -60,12 +77,13 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 					embeddedAgyTransportFiles(options.native, options.target),
 				])
 			: [{}, {}];
+		const relayExtensionFiles = await embeddedRelayExtensionFiles();
 		const windows = options.target ? options.target.startsWith("bun-windows-") : process.platform === "win32";
 		const output = await Bun.build({
 			entrypoints: [options.entrypoint],
 			root: options.repoRoot,
 			...(aot ? { conditions: ["production"], deprecatedNamespaceObjectSetters: false } : {}),
-			files: { ...nativeFiles, ...agyFiles },
+			files: { ...nativeFiles, ...agyFiles, ...relayExtensionFiles },
 			define: {
 				...(aot ? { "process.env.NODE_ENV": JSON.stringify("production") } : {}),
 				"process.env.PI_COMPILED": JSON.stringify("true"),
@@ -74,8 +92,11 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			// Bun bytecode lowers to CJS and breaks import.meta in the compatibility bundle.
 			format: "esm",
 			splitting: true,
-			// Discovery entry chunks can share a hash; include their source names to avoid collisions.
-			naming: { chunk: "chunks/[name]-[hash].[ext]" },
+			// The legacy Pi registry lazily imports every exported module, so side-effect-only
+			// modules (e.g. tui `painters/input.ts` and `widgets/input.ts`) become facade chunks
+			// holding only identical imports of shared chunks: same content, same hash. Mirror
+			// each source path so same-named modules in different directories never collide.
+			naming: { chunk: "chunks/[dir]/[name]-[hash].[ext]" },
 			bytecode: false,
 			minify: {
 				identifiers: aot || (options.minifyIdentifiers ?? false),
@@ -102,8 +123,6 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 						? { target: options.target }
 						: {}),
 				outfile: options.outfile,
-				// Task Manager uses the executable description, not the shared console title.
-				windows: windows ? { title: "OMS", description: "OMS" } : undefined,
 				autoloadBunfig: false,
 				autoloadDotenv: false,
 				autoloadTsconfig: false,
@@ -113,6 +132,10 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 		});
 		if (!output.success) {
 			throw new Error(`Coding-agent binary bundle failed:\n${output.logs.map(log => log.message).join("\n")}`);
+		}
+		// Bun applies `compile.windows` only on a Windows host; this stamps cross-compiled release binaries too.
+		if (windows) {
+			await brandWindowsExecutable(output.outputs[0].path, OMS_WINDOWS_BRANDING);
 		}
 	} finally {
 		if (previousCodesignSetting === undefined) {

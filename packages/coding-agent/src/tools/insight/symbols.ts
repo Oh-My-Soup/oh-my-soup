@@ -202,7 +202,7 @@ function indexScript(file: SourceFile, result: ModuleIndex): void {
 	// one line, or identify which name an import binds. Use the existing JS AST
 	// for both, without putting the parser on the CLI startup path.
 	const { parse }: typeof BabelParser = require("@babel/parser");
-	const plugins: BabelParser.ParserPlugin[] = ["decorators-legacy", "explicitResourceManagement"];
+	const plugins: BabelParser.ParserPlugin[] = ["decorators-legacy"];
 	if (/\.[cm]?tsx?$/i.test(file.path)) plugins.push("typescript");
 	if (!/\.[cm]?ts$/i.test(file.path)) plugins.push("jsx");
 	try {
@@ -583,7 +583,7 @@ export function scriptUses(root: Node, accept: (name: string, node: Node, member
 		}
 		if ("typeParameters" in node && node.typeParameters?.type === "TSTypeParameterDeclaration") {
 			scope ??= new Set();
-			for (const param of node.typeParameters.params) scope.add(param.name);
+			for (const param of node.typeParameters.params) scope.add(param.name.name);
 		}
 		if (scope) scopes.push(scope);
 		for (const key in node) {

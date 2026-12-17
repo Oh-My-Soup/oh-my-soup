@@ -1,12 +1,15 @@
+// Runs the shipped IDA worker script under the real supervisor, with permissive stand-ins for
+// idalib's Python modules, so the protocol loop is exercised without an IDA install.
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
+import * as fs from "node:fs";
 import * as path from "node:path";
-import { $which, acquireFileLock } from "@oh-my-soup/pi-utils";
-import type { IdbLocation } from "../../src/ida/store";
-import { IdaWorker } from "../../src/ida/supervisor";
+import { DISASM_BACKENDS, type WorkerRuntime } from "@oh-my-soup/pi-coding-agent/disasm/backend";
+import type { DatabaseLocation } from "@oh-my-soup/pi-coding-agent/disasm/store";
+import { DisasmWorker } from "@oh-my-soup/pi-coding-agent/disasm/supervisor";
+import { acquireFileLock, TempDir } from "@oh-my-soup/pi-utils";
+import { waitFor } from "../fixtures/daemon-harness";
 
-const pythonPath = Bun.env.PYTHON ?? ($which("python3") ? "python3" : "python");
+const pythonPath = Bun.env.PYTHON ?? Bun.which("python3") ?? Bun.which("python");
 
 /** Permissive stand-ins for idalib's modules so `worker.py` runs its real protocol loop without IDA. */
 const STUB = `
@@ -63,45 +66,78 @@ class Database(_Any):
         pass
 `;
 
+/** Interpreter and environment that import the stand-in modules written under `dir`. */
+async function stubRuntime(python: string, dir: string): Promise<WorkerRuntime> {
+	const stubs = path.join(dir, "stubs");
+	await Bun.write(path.join(stubs, "_oms_ida_stub.py"), STUB);
+	for (const name of STUB_MODULES) await Bun.write(path.join(stubs, `${name}.py`), STUB_MODULE);
+	// The worker compares the SDK version at import time; a stand-in class would not compare.
+	await Bun.write(path.join(stubs, "ida_pro.py"), "IDA_SDK_VERSION = 950\n");
+	await Bun.write(path.join(stubs, "ida_domain", "__init__.py"), STUB_DATABASE);
+	await Bun.write(path.join(stubs, "ida_domain", "database.py"), STUB_MODULE);
+	await Bun.write(path.join(stubs, "ida_domain", "xrefs.py"), STUB_MODULE);
+	const env: Record<string, string> = {};
+	for (const key in process.env) {
+		const value = process.env[key];
+		if (value !== undefined) env[key] = value;
+	}
+	env.PYTHONPATH = stubs;
+	env.PYTHONUNBUFFERED = "1";
+	env.PYTHONIOENCODING = "utf-8";
+	return { pythonPath: python, env };
+}
+
 interface ExecResult {
 	value: string | null;
 	error: string | null;
 }
 
-describe("IDA worker protocol", () => {
-	let dir: string;
-	let worker: IdaWorker;
+describe.skipIf(!pythonPath)("IDA worker protocol", () => {
+	let tmp: TempDir;
+	let worker: DisasmWorker;
 
 	beforeAll(async () => {
-		dir = await fs.mkdtemp(path.join(os.tmpdir(), "ida-worker-"));
-		const stubs = path.join(dir, "stubs");
-		await Bun.write(path.join(stubs, "_oms_ida_stub.py"), STUB);
-		for (const name of STUB_MODULES) await Bun.write(path.join(stubs, `${name}.py`), STUB_MODULE);
-		await Bun.write(path.join(stubs, "ida_domain", "__init__.py"), STUB_DATABASE);
-		await Bun.write(path.join(stubs, "ida_domain", "database.py"), STUB_MODULE);
-		await Bun.write(path.join(stubs, "ida_domain", "xrefs.py"), STUB_MODULE);
-
-		const env: Record<string, string> = {};
-		for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
-		env.PYTHONPATH = stubs;
-		env.PYTHONUNBUFFERED = "1";
-		env.PYTHONIOENCODING = "utf-8";
-		const loc: IdbLocation = {
+		if (!pythonPath) throw new Error("no Python interpreter on PATH");
+		tmp = TempDir.createSync("oms-ida-worker-test-");
+		const dir = tmp.path();
+		const loc: DatabaseLocation = {
 			id: "stub",
 			dir,
-			sourcePath: path.join(dir, "stub.bin"),
+			sourcePath: path.join(dir, "stub.i64"),
+			stagedPath: path.join(dir, "stub.i64"),
 			kind: "inplace",
 			openPath: path.join(dir, "stub.i64"),
 			isNew: false,
 			lockTarget: path.join(dir, "stub.i64"),
 		};
+		const runtime = await stubRuntime(pythonPath, dir);
 		const lock = await acquireFileLock(loc.lockTarget);
-		worker = await IdaWorker.start(loc, { pythonPath, env }, lock, 0);
+		try {
+			worker = await DisasmWorker.spawn(DISASM_BACKENDS.ida, loc, runtime, lock, {
+				endpoint: tmp.join("worker.sock"),
+				logPath: tmp.join("worker.log"),
+			});
+		} catch (error) {
+			lock.release();
+			throw error;
+		}
+		await worker.open(loc);
 	});
 
 	afterAll(async () => {
-		await worker?.close({ save: false }).catch(() => {});
-		await fs.rm(dir, { recursive: true, force: true });
+		if (worker) {
+			const { endpoint } = worker.state();
+			await worker.close({ save: false }).catch(() => {});
+			if (worker.running) await worker.kill();
+			// The supervisor removes the endpoint last, a moment after the process is gone.
+			await waitFor(() => !fs.existsSync(endpoint), `the supervisor to clean up ${endpoint}`);
+		}
+		await tmp?.remove();
+	});
+
+	it("reports the loader facts of the opened database", () => {
+		expect(worker.opened).toBe(true);
+		expect(worker.info).toEqual({ module: "stub.bin", format: "stub", arch: "metapc", bitness: 64 });
 	});
 
 	it("interrupts a running exec and keeps answering the next request on the same worker", async () => {

@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as compatAuth from "@oh-my-soup/pi-catalog/compat/auth";
 import { streamSimple } from "@oh-my-soup/pi-ai/stream";
-import type { Api, Context, FetchImpl, Model, ThinkingBudgets } from "@oh-my-soup/pi-ai/types";
+import type { Api, Context, Model, ThinkingBudgets } from "@oh-my-soup/pi-ai/types";
 import { Effort } from "@oh-my-soup/pi-catalog/effort";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-soup/pi-catalog/models";
+import { captureRequests, userMessage } from "./helpers/uai7";
 
 // Gemini counts thinking against `maxOutputTokens`, while a caller's
 // `maxTokens` is the answer budget. A small budget sent as the total cap is
@@ -14,7 +15,7 @@ interface GenerationConfig {
 	thinkingConfig?: { includeThoughts?: boolean; thinkingBudget?: number; thinkingLevel?: string };
 }
 
-const ctx: Context = { messages: [{ role: "user", content: "ping", timestamp: Date.now() }] };
+const ctx: Context = { messages: [userMessage("ping")] };
 
 function bundled(provider: GeneratedProvider, id: string): Model<Api> {
 	const model = getBundledModel(provider, id);
@@ -27,15 +28,9 @@ async function captureGenerationConfig(
 	maxTokens: number | undefined,
 	options: { apiKey?: string; thinkingBudgets?: ThinkingBudgets; reasoning?: Effort } = {},
 ): Promise<GenerationConfig | undefined> {
-	let generationConfig: GenerationConfig | undefined;
-	const fetch: FetchImpl = async (_url, init) => {
-		const body = JSON.parse(init?.body as string) as {
-			generationConfig?: GenerationConfig;
-			request?: { generationConfig?: GenerationConfig };
-		};
-		generationConfig = body.request?.generationConfig ?? body.generationConfig;
-		return new Response('{"error":{"message":"bad request"}}', { status: 400 });
-	};
+	const { fetch, requests } = captureRequests(() =>
+		Response.json({ error: { message: "bad request" } }, { status: 400 }),
+	);
 	await streamSimple(model, ctx, {
 		apiKey: options.apiKey ?? "k",
 		maxTokens,
@@ -43,7 +38,12 @@ async function captureGenerationConfig(
 		thinkingBudgets: options.thinkingBudgets,
 		fetch,
 	}).result();
-	return generationConfig;
+	// Cloud Code Assist wraps the GenerateContent body in `request`.
+	const body = JSON.parse(String(requests[0]?.body)) as {
+		generationConfig?: GenerationConfig;
+		request?: { generationConfig?: GenerationConfig };
+	};
+	return body.request?.generationConfig ?? body.generationConfig;
 }
 
 describe("Google thinking headroom in maxOutputTokens", () => {
@@ -67,19 +67,17 @@ describe("Google thinking headroom in maxOutputTokens", () => {
 		expect(config?.thinkingConfig?.thinkingLevel).toBe("HIGH");
 	});
 
-	it("budget mode adds the sent budget on top of the caller budget", async () => {
-		const config = await captureGenerationConfig(bundled("google", "gemini-2.5-flash"), 512);
-
-		expect(config?.maxOutputTokens).toBe(512 + 24576);
-		expect(config?.thinkingConfig?.thinkingBudget).toBe(24576);
-	});
-
-	it("budget mode lowers the budget to keep answer room when the model cap cannot fit it", async () => {
-		const config = await captureGenerationConfig({ ...bundled("google", "gemini-2.5-flash"), maxTokens: 8192 }, 512);
-
-		expect(config?.maxOutputTokens).toBe(8192);
-		expect(config?.thinkingConfig?.thinkingBudget).toBe(8192 - 1024);
-	});
+	it.each([
+		["room for the full thinking budget", 65_536, 512 + 24576, { thinkingBudget: 24576 }],
+		["room for truncated thinking", 8192, 8192, { thinkingBudget: 8192 - 1024 }],
+		["no room for thinking", 1000, 512, { includeThoughts: false, thinkingBudget: 0 }],
+	] as const)(
+		"budgets the answer at the Gemini 2.5 model cap with %s",
+		async (_name, maxTokens, cap, thinkingConfig) => {
+			const config = await captureGenerationConfig({ ...bundled("google", "gemini-2.5-flash"), maxTokens }, 512);
+			expect(config).toMatchObject({ maxOutputTokens: cap, thinkingConfig });
+		},
+	);
 
 	it.each([
 		["google-generative-ai", bundled("google", "gemini-2.5-flash")],
@@ -97,14 +95,6 @@ describe("Google thinking headroom in maxOutputTokens", () => {
 		// The catalog high budget (24576) stands in for the dynamic budget when sizing the cap.
 		expect(config?.maxOutputTokens).toBe(512 + 24576);
 		expect(config?.thinkingConfig?.thinkingBudget).toBe(-1);
-	});
-
-	it("budget mode turns thinking off when the cap leaves no answer room", async () => {
-		const config = await captureGenerationConfig({ ...bundled("google", "gemini-2.5-flash"), maxTokens: 1000 }, 512);
-
-		expect(config).toBeDefined();
-		expect(config?.maxOutputTokens).toBe(512);
-		expect(config?.thinkingConfig).toEqual({ includeThoughts: false, thinkingBudget: 0 });
 	});
 
 	it("sends no cap when neither the caller nor the model has one", async () => {

@@ -1,5 +1,7 @@
 import type { FetchImpl } from "@oh-my-soup/pi-ai";
+import type { ReaderHeader, ReaderResponse } from "@oh-my-soup/pi-natives";
 import { untilAborted } from "@oh-my-soup/pi-utils";
+import { AbortError } from "@oh-my-soup/pi-utils/abortable";
 import type { Browser, Page } from "puppeteer-core";
 import {
 	adoptInitialPage,
@@ -8,30 +10,22 @@ import {
 	loadPuppeteer,
 } from "../../../tools/browser/launch";
 import { runInSearchBrowserSession } from "../../../tools/browser/search-session";
+import type { BrowseHooks, LoadedHtmlPage } from "../../browse";
+import { HttpSession } from "../../http-session";
 import { buildBrowserNavigationHeaders } from "./browser-headers";
 import { SEARCH_HARD_TIMEOUT_MS } from "./utils";
 
-/** HTML plus the response status and final URL after redirects or browser navigation. */
-export interface LoadedHtmlPage {
-	html: string;
-	status: number;
-	url: string;
-}
+export type { LoadedHtmlPage } from "../../browse";
 
-interface BrowserFallbackOptions {
+interface BrowserFallbackOptions extends BrowseHooks {
 	/**
 	 * `always` skips the preliminary fetch and navigates in the browser. An
 	 * injected `fetch` remains a deterministic transport override for tests.
 	 */
 	mode?: "fallback" | "always";
-	homeUrl?: string;
-	ready?: { selector: string; timeoutMs: number };
-	afterNavigation?: (page: Page, signal: AbortSignal) => Promise<void>;
 	shouldFallback: (page: LoadedHtmlPage) => boolean;
 	/** Reject a terminal browser page so a retained session is reset before its next use. */
 	onFallbackExhausted?: (page: LoadedHtmlPage) => Error;
-	attempts?: number;
-	retryDelayMs?: number;
 }
 
 /** Controls a browser-profiled fetch and its optional headless-browser fallback. */
@@ -54,17 +48,16 @@ export interface BrowserFetchOptions {
  */
 const PAGE_CLOSE_TIMEOUT_MS = 5_000;
 
-async function fetchHtmlPage(url: string, options: BrowserFetchOptions, fetchImpl: FetchImpl): Promise<LoadedHtmlPage> {
-	const response = await fetchImpl(url, {
-		...options.init,
-		headers: {
-			...buildBrowserNavigationHeaders({ randomized: options.randomizeHeaders }),
-			...(options.referer ? { Referer: options.referer, "Sec-Fetch-Site": "same-origin" } : {}),
-			...options.headers,
-		},
-		signal: options.signal,
-	});
-	return { html: await response.text(), status: response.status, url: response.url || url };
+function htmlPage(response: ReaderResponse, signal: AbortSignal): LoadedHtmlPage {
+	if (response.status === 0) {
+		if (signal.aborted) throw new AbortError(signal);
+		throw new Error(response.error);
+	}
+	return {
+		html: new TextDecoder().decode(response.body),
+		status: response.status,
+		url: response.url,
+	};
 }
 
 async function navigateBrowserPage(
@@ -106,6 +99,10 @@ async function navigateBrowserPage(
 	throw new Error("Browser fallback exhausted without a response");
 }
 
+/**
+ * Load `url` in Camoufox: the caller session's retained search browser when it has one (a
+ * parent and its subagents share that page), else a one-off headless Camoufox reaped afterwards.
+ */
 async function browseHtmlPage(
 	url: string,
 	options: BrowserFallbackOptions,
@@ -130,7 +127,7 @@ async function browseHtmlPage(
 		void launch.then(
 			async lateBrowser => {
 				if (!claimed && signal.aborted) {
-					await closeLaunchedBrowser(lateBrowser).catch(() => undefined);
+					await closeLaunchedBrowser({ browser: lateBrowser }).catch(() => undefined);
 				}
 			},
 			() => undefined,
@@ -147,28 +144,47 @@ async function browseHtmlPage(
 			await untilAborted(AbortSignal.timeout(PAGE_CLOSE_TIMEOUT_MS), () => page!.close()).catch(() => undefined);
 		}
 		if (browser) {
-			await closeLaunchedBrowser(browser).catch(() => undefined);
+			await closeLaunchedBrowser({ browser }).catch(() => undefined);
 		}
 	}
 }
 
 /** Fetch with a fresh browser profile, escalating rejected production responses to the stealth browser. */
 export async function browserFetch(url: string, options: BrowserFetchOptions): Promise<LoadedHtmlPage> {
+	const { signal, timeoutMs, searchBrowserSessionId } = options;
+	const fallback = !options.fetch && options.browser;
+	if (fallback && fallback.mode === "always") {
+		return browseHtmlPage(url, fallback, signal, timeoutMs, searchBrowserSessionId);
+	}
+
+	const profile: Record<string, string> = {
+		...buildBrowserNavigationHeaders({ randomized: options.randomizeHeaders }),
+		...(options.referer ? { Referer: options.referer, "Sec-Fetch-Site": "same-origin" } : {}),
+		...options.headers,
+	};
+	const headers: ReaderHeader[] = [];
+	for (const name in profile) {
+		const value = profile[name];
+		if (value !== undefined) headers.push({ name, value });
+	}
 	const fetchImpl = options.fetch ?? fetch;
-	if (options.browser?.mode === "always" && !options.fetch) {
-		return browseHtmlPage(url, options.browser, options.signal, options.timeoutMs, options.searchBrowserSessionId);
-	}
+	const http = new HttpSession(
+		options.init ? (input, init) => fetchImpl(input, { ...options.init, ...init }) : fetchImpl,
+	);
+	const response = await http.request({
+		url,
+		headers,
+		signal,
+		timeoutMs: timeoutMs ?? SEARCH_HARD_TIMEOUT_MS,
+		method: options.init?.method,
+		body: options.init?.body ?? undefined,
+	});
 
-	let page: LoadedHtmlPage;
-	try {
-		page = await fetchHtmlPage(url, options, fetchImpl);
-	} catch (error) {
-		if (options.fetch || !options.browser) throw error;
-		return browseHtmlPage(url, options.browser, options.signal, options.timeoutMs, options.searchBrowserSessionId);
+	if (response.status === 0 && fallback && !signal.aborted) {
+		return browseHtmlPage(url, fallback, signal, timeoutMs, searchBrowserSessionId);
 	}
-
-	if (!options.browser || options.fetch) return page;
+	const page = htmlPage(response, signal);
 	const isSuccessful = page.status >= 200 && page.status < 300;
-	if (isSuccessful && !options.browser.shouldFallback(page)) return page;
-	return browseHtmlPage(url, options.browser, options.signal, options.timeoutMs, options.searchBrowserSessionId);
+	if (!fallback || (isSuccessful && !fallback.shouldFallback(page))) return page;
+	return browseHtmlPage(url, fallback, signal, timeoutMs, searchBrowserSessionId);
 }

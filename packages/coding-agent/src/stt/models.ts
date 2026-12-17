@@ -1,3 +1,5 @@
+import * as path from "node:path";
+import { getTinyModelsCacheDir } from "@oh-my-soup/pi-utils";
 import type { TinyModelDtype } from "../tiny/dtype";
 
 /** On-device model families, each with CPU and Vulkan execution. */
@@ -32,6 +34,11 @@ export interface TransducerSttModelSpec extends SttModelBase {
 }
 
 export type SttModelSpec = WhisperSttModelSpec | TransducerSttModelSpec;
+
+/** Local cache directory holding a model's files. */
+export function sttModelCacheDir(spec: SttModelSpec): string {
+	return path.join(getTinyModelsCacheDir(), spec.repo);
+}
 
 /** Stable settings keys for the models loaded lazily by the speech worker. */
 export const STT_MODELS = [

@@ -7,9 +7,9 @@ import {
 } from "@oh-my-soup/pi-catalog/model-thinking";
 import { modelsAreEqual } from "@oh-my-soup/pi-catalog/models";
 import type { Model } from "@oh-my-soup/pi-catalog/types";
-import { concreteThinkingLevel, shouldDisableReasoning, toReasoningEffort } from "@oh-my-soup/pi-tui/thinking";
 import { resolveModelRoleValue, type RoleChainCandidate } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
+import { concreteThinkingLevel, shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 
 export type MemoryRoute = Pick<RoleChainCandidate, "model" | "thinkingLevel">;
 

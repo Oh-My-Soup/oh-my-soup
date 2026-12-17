@@ -13,11 +13,18 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Database } from "bun:sqlite";
 import { type PredictedWord, TextPredictor } from "@oh-my-soup/pi-natives";
-import { getHistoryDbPath, getPredictStateDir, isEnoent, logger, VERSION } from "@oh-my-soup/pi-utils";
+import {
+	getHistoryDbPath,
+	getPredictStateDir,
+	isEnoent,
+	logger,
+	openSqliteReader,
+	VERSION,
+} from "@oh-my-soup/pi-utils";
+import { PersistCadence } from "../daemon/modules/predict";
 import { GPU_IDLE_MS } from "../gpu/protocol";
 import { JsonLineServer } from "../subprocess/jsonl-server";
 import { endServiceThread, isDirectServiceThread, serveInThread } from "../subprocess/service-thread";
-import { openSqliteReadConnection } from "../tools/sqlite-reader";
 import { blendPredictions } from "./blend";
 import { readForeignPrompts } from "./foreign-history";
 import type { TextPredictMethod, TextPredictRequest, TextPredictResponse } from "./protocol";
@@ -36,8 +43,8 @@ const PERSIST_DEBOUNCE_MS = 5 * 60_000;
 const PERSIST_MAX_DIRTY_MS = 15 * 60_000;
 /** History rows per `observe` batch during ingestion. */
 const INGEST_BATCH = 1_000;
-/** After an engine fails to open, requests for it fail fast for this long before a retry. */
-const OPEN_RETRY_MS = 60_000;
+/** After an engine fails, requests for it fail fast for this long before a retry. */
+const ENGINE_RETRY_MS = 60_000;
 /** While SmolLM weights are missing (composer still fetching), recheck the marker at most this often. */
 const WEIGHTS_RECHECK_MS = 5_000;
 const CURSOR_FILE = "cursor.json";
@@ -63,46 +70,6 @@ class SmolLmWeightsMissingError extends Error {
 		super(
 			"SmolLM weights are not downloaded yet (the editor fetches them on first use, or run `oms tiny-models download smollm`)",
 		);
-	}
-}
-
-/**
- * Trailing debounce capped by a maximum dirty age: each change pushes the
- * flush to `debounceMs` after it, but never past `maxDirtyMs` after the first
- * unflushed change. Consecutive flushes are therefore at least `debounceMs`
- * apart, and a steady stream of changes still flushes every `maxDirtyMs`.
- */
-export class PersistCadence {
-	readonly #debounceMs: number;
-	readonly #maxDirtyMs: number;
-	readonly #flush: () => void;
-	#timer: NodeJS.Timeout | undefined;
-	#dirtySince: number | undefined;
-
-	constructor(debounceMs: number, maxDirtyMs: number, flush: () => void) {
-		this.#debounceMs = debounceMs;
-		this.#maxDirtyMs = maxDirtyMs;
-		this.#flush = flush;
-	}
-
-	/** Record a change and (re)arm the flush. */
-	touch(): void {
-		const now = Date.now();
-		this.#dirtySince ??= now;
-		const delay = Math.max(0, Math.min(this.#debounceMs, this.#dirtySince + this.#maxDirtyMs - now));
-		clearTimeout(this.#timer);
-		this.#timer = setTimeout(() => {
-			this.#timer = undefined;
-			this.#dirtySince = undefined;
-			this.#flush();
-		}, delay);
-	}
-
-	/** Drop a pending flush (the caller persists on stop instead). */
-	cancel(): void {
-		clearTimeout(this.#timer);
-		this.#timer = undefined;
-		this.#dirtySince = undefined;
 	}
 }
 
@@ -175,7 +142,7 @@ class Engine {
 		}
 		let db: Database;
 		try {
-			db = await openSqliteReadConnection(historyDbPath);
+			db = openSqliteReader(historyDbPath);
 		} catch (error) {
 			// No history yet (fresh install) is not an error.
 			if (!isEnoent(error)) logger.debug("text-predict: history unavailable", { error: String(error) });
@@ -292,24 +259,32 @@ class TextPredictDaemon {
 
 	/**
 	 * The `smollm` setting: SmolLM's and ngram's answers blended
-	 * ({@link blendPredictions}). Until SmolLM loads (weights still
-	 * downloading) or while it cannot, ngram answers alone through the blend.
+	 * ({@link blendPredictions}). While SmolLM is unavailable, ngram
+	 * answers alone through the blend.
 	 */
 	async #blend(before: string, prefix: string): Promise<PredictedWord | null> {
-		const [ngram, smollm] = await Promise.all([
-			this.#engine("ngram").then(engine => engine.predictor.complete(before, prefix)),
-			this.#engine("smollm").then(
-				engine => engine.predictor.complete(before, prefix),
-				() => null,
-			),
-		]);
+		const ngramPrediction = this.#engine("ngram").then(engine => engine.predictor.complete(before, prefix));
+		const pending = this.#engine("smollm");
+		const smollmPrediction = pending.then(
+			async engine => {
+				try {
+					return await engine.predictor.complete(before, prefix);
+				} catch (error) {
+					// Concurrent requests can fail on the same worker; retire it only once.
+					if (this.#engines.get("smollm") === pending) this.#cacheEngine("smollm", Promise.reject(error));
+					return null;
+				}
+			},
+			() => null,
+		);
+		const [ngram, smollm] = await Promise.all([ngramPrediction, smollmPrediction]);
 		return blendPredictions(ngram, smollm);
 	}
 
 	#engine(method: TextPredictMethod): Promise<Engine> {
 		const now = Date.now();
 		const failedAt = this.#failedAt.get(method);
-		if (failedAt !== undefined && now - failedAt >= OPEN_RETRY_MS) {
+		if (failedAt !== undefined && now - failedAt >= ENGINE_RETRY_MS) {
 			this.#failedAt.delete(method);
 			this.#engines.delete(method);
 		}
@@ -318,20 +293,20 @@ class TextPredictDaemon {
 			this.#missingAt.delete(method);
 			this.#engines.delete(method);
 		}
-		let pending = this.#engines.get(method);
-		if (!pending) {
-			pending = this.#open(method);
-			this.#engines.set(method, pending);
-			pending.catch(error => {
-				if (error instanceof SmolLmWeightsMissingError) {
-					// Rechecked after WEIGHTS_RECHECK_MS: the composer is fetching them.
-					this.#missingAt.set(method, Date.now());
-					return;
-				}
-				this.#failedAt.set(method, Date.now());
-				logger.warn("text-predict: engine unavailable", { method, error: String(error) });
-			});
-		}
+		return this.#engines.get(method) ?? this.#cacheEngine(method, this.#open(method));
+	}
+
+	#cacheEngine(method: TextPredictMethod, pending: Promise<Engine>): Promise<Engine> {
+		this.#engines.set(method, pending);
+		pending.catch(error => {
+			if (error instanceof SmolLmWeightsMissingError) {
+				// Rechecked after WEIGHTS_RECHECK_MS: the composer is fetching them.
+				this.#missingAt.set(method, Date.now());
+				return;
+			}
+			this.#failedAt.set(method, Date.now());
+			logger.warn("text-predict: engine unavailable", { method, error: String(error) });
+		});
 		return pending;
 	}
 

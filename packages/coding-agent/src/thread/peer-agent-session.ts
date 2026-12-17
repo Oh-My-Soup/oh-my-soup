@@ -12,9 +12,11 @@
 import type { AgentMessage, ThinkingLevel } from "@oh-my-soup/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-soup/pi-ai";
 import { logger } from "@oh-my-soup/pi-utils";
-import type { IrcMessage } from "@oh-my-soup/pi-tui/tools/irc";
+import type { IrcMessage } from "../irc/irc-types";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type {
+	AgentModelChange,
+	AgentModelSelectionState,
 	AgentSessionAdvisorOverview,
 	AgentSessionHandle,
 	AgentSessionLoopHandle,
@@ -106,6 +108,7 @@ export class PeerAgentSession implements AgentSessionHandle {
 			getArtifactsDir: () => this.#field("artifactsDir"),
 			getUsageStatistics: () => this.#field("usageStatistics"),
 			getBranchAtomically: () => mainBridge().remote.call("getBranchAtomically", this),
+			getForkBaseline: () => this.#field("forkBaseline"),
 		};
 	}
 
@@ -119,6 +122,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 
 	get ircWakesPending(): boolean {
 		return this.#field("ircWakesPending");
+	}
+
+	get hasPendingWake(): boolean {
+		return this.#field("hasPendingWake");
 	}
 
 	get messages(): AgentMessage[] {
@@ -222,8 +229,16 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("abort", this, options);
 	}
 
+	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState> {
+		return mainBridge().remote.call("applyAgentModelChange", this, change);
+	}
+
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void> {
 		return mainBridge().remote.call("setWorkPoolYieldItems", this, items);
+	}
+
+	reloadContext(keepCache?: boolean): Promise<boolean> {
+		return mainBridge().remote.call("reloadContext", this, keepCache);
 	}
 
 	dispose(options?: AgentSessionDisposeOptions): Promise<void> {
@@ -236,6 +251,7 @@ export class PeerAgentSession implements AgentSessionHandle {
 	}
 
 	#dispatch(event: AgentSessionEvent): void {
+		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
 		for (const listener of [...this.#listeners]) {
 			try {
 				listener(event);
@@ -249,6 +265,7 @@ export class PeerAgentSession implements AgentSessionHandle {
 	}
 
 	#dispatchRunState(state: SessionRunState): void {
+		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
 		for (const listener of [...this.#runStateListeners]) {
 			try {
 				listener(state);

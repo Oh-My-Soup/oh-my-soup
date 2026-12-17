@@ -1,6 +1,6 @@
 import { Tokenizer } from "@oh-my-soup/pi-agent-core";
 import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
-import { estimateToolSchemaTokens } from "@oh-my-soup/pi-tui/status-line/context-usage";
+import { estimateToolSchemaTokens } from "@oh-my-soup/pi-coding-agent/session/context-usage";
 import { buildSystemPrompt } from "@oh-my-soup/pi-coding-agent/system-prompt";
 import { createTools, type Tool, type ToolSession } from "@oh-my-soup/pi-coding-agent/tools";
 

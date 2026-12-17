@@ -5,7 +5,8 @@ import {
 	parseHeartbeatArgs,
 	type ScheduledPromptJob,
 } from "../session/scheduled-prompts";
-import { commandConsumed, errorMessage, parseSubcommand, usage } from "./helpers/parse";
+import { errorMessage } from "@oh-my-soup/pi-utils";
+import { commandConsumed, parseSubcommand, usage } from "./helpers/parse";
 import type { SlashCommandResult, SlashCommandRuntime, SlashCommandSpec } from "./types";
 
 const HEARTBEAT_USAGE =

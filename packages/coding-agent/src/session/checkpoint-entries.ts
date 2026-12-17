@@ -1,9 +1,10 @@
 import type { AgentMessage } from "@oh-my-soup/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-soup/pi-ai";
 import { stringProperty } from "@oh-my-soup/pi-utils";
-import { stripXdUrlPrefix } from "@oh-my-soup/pi-tui/tools/xd-url";
 import type { CompletedRewindState } from "../tools/checkpoint";
 import { writeDeviceDispatch } from "../tools/resolve";
+import { toolCommandDispatches } from "../tools/tool-commands";
+import { stripXdUrlPrefix } from "../tools/xd-url";
 import { REWIND_REPORT_MESSAGE_TYPE } from "./messages";
 import type { SessionEntry } from "./session-entries";
 
@@ -25,7 +26,7 @@ export function reportFromRewindReportContent(content: string): string {
 	return report.trim();
 }
 
-/** Checkpoint-domain tool names normalized from native and xdev calls. */
+/** Checkpoint-domain tool names normalized from direct calls, xdev dispatches and `bash` tool commands. */
 export type SemanticCheckpointToolName = "checkpoint" | "rewind";
 
 /** Normalized checkpoint-domain tool result. */
@@ -34,18 +35,37 @@ export interface SemanticToolResult {
 	details?: unknown;
 }
 
-/** Normalizes checkpoint and rewind results across native calls and xdev dispatches. */
+/**
+ * Normalizes successful checkpoint and rewind results: a direct call's own
+ * non-error result (named bare or as `xd://<device>`), a non-error `write`
+ * that executed the `xd://checkpoint`/`xd://rewind` device, or the last
+ * `checkpoint`/`rewind` tool command a `bash` run executed with exit status 0,
+ * with that command's details, whatever the outer `bash` status. Session
+ * state changes only when the result is committed, so within one run every
+ * successful command saw the same state and the last one stands for the run.
+ * Undefined for anything else.
+ */
 export function semanticToolResult(toolName: string | undefined, result: unknown): SemanticToolResult | undefined {
-	const canonicalName = toolName === undefined ? undefined : stripXdUrlPrefix(toolName);
+	if (toolName === undefined) return undefined;
+	const canonicalName = stripXdUrlPrefix(toolName);
 	if (canonicalName === "checkpoint" || canonicalName === "rewind") {
-		const details = result && typeof result === "object" && "details" in result ? result.details : undefined;
-		return { toolName: canonicalName, details };
+		if (!result || typeof result !== "object") return undefined;
+		if ("isError" in result && result.isError === true) return undefined;
+		return { toolName: canonicalName, details: "details" in result ? result.details : undefined };
 	}
-	const dispatch = writeDeviceDispatch(toolName ?? "", result);
-	if (dispatch?.mode !== "execute" || (dispatch.tool !== "checkpoint" && dispatch.tool !== "rewind")) {
-		return undefined;
+	const device = writeDeviceDispatch(toolName, result);
+	if (device) {
+		if (device.mode !== "execute" || (device.tool !== "checkpoint" && device.tool !== "rewind")) return undefined;
+		if (result && typeof result === "object" && "isError" in result && result.isError === true) return undefined;
+		return { toolName: device.tool, details: device.inner };
 	}
-	return { toolName: dispatch.tool, details: dispatch.inner };
+	for (const dispatch of toolCommandDispatches(toolName, result).toReversed()) {
+		if (dispatch.mode !== "execute" || dispatch.exitCode !== 0) continue;
+		if (dispatch.tool === "checkpoint" || dispatch.tool === "rewind") {
+			return { toolName: dispatch.tool, details: dispatch.inner };
+		}
+	}
+	return undefined;
 }
 
 /** Restores completed rewind state from a persisted session entry. */
@@ -66,9 +86,7 @@ export function completedRewindFromEntry(entry: SessionEntry): CompletedRewindSt
 export function isSuccessfulCheckpointEntry(
 	entry: SessionEntry,
 ): entry is SessionEntry & { type: "message"; message: Extract<AgentMessage, { role: "toolResult" }> } {
-	if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.isError === true) {
-		return false;
-	}
+	if (entry.type !== "message" || entry.message.role !== "toolResult") return false;
 	return semanticToolResult(entry.message.toolName, entry.message)?.toolName === "checkpoint";
 }
 

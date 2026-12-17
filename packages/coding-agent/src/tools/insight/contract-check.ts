@@ -43,10 +43,10 @@ function comparisons(contract: SourceFile, selected: ContractExport[]) {
 		const params = type === true ? [] : type.params;
 		const defs = params.map(p => {
 			const constraint = p.constraint && contract.text.slice(p.constraint.start!, p.constraint.end!);
-			return constraint ? `${p.name} extends ${constraint}` : p.name;
+			return constraint ? `${p.name.name} extends ${constraint}` : p.name.name;
 		});
 		const generic = defs.length ? `<${defs.join(", ")}>` : "";
-		const args = params.length ? `<${params.map(p => p.name).join(", ")}>` : "";
+		const args = params.length ? `<${params.map(p => p.name.name).join(", ")}>` : "";
 		add(name, `type T${index}${generic} = Assignable<Expected.${name}${args}, Actual.${name}${args}>;`);
 	}
 	return { text: lines.join("\n"), owner };

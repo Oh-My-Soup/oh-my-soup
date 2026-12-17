@@ -1,10 +1,10 @@
 import { type } from "@oh-my-soup/omstype";
 import type { AgentTool, AgentToolResult } from "@oh-my-soup/pi-agent-core";
 import { digestOutput } from "@oh-my-soup/pi-natives";
-import type { OutputMeta } from "@oh-my-soup/pi-tui/tools/output-meta";
 import { isRecord } from "@oh-my-soup/pi-utils";
 import digestDescription from "../../prompts/tools/digest.md" with { type: "text" };
 import type { ToolSession } from "..";
+import type { OutputMeta } from "../output-meta-format";
 import { renderError, throwIfAborted, ToolError } from "../tool-errors";
 import { toolResult } from "../tool-result";
 import { digestArtifactPattern, readDigestArtifact } from "./digest-artifacts";
@@ -12,10 +12,10 @@ import { digestArtifactPattern, readDigestArtifact } from "./digest-artifacts";
 const artifact = type("string").matching(digestArtifactPattern);
 const digestSchema = type({
 	"+": "reject",
-	source: artifact.describe("Current session artifact, e.g. artifact://7"),
+	source: artifact.describe("Current session spill, e.g. local://7.log"),
 	"mode?": type.enumerated("auto", "errors", "patterns", "delta", "stats", "expand"),
 	"budget?": type("64 <= number.integer <= 16000").describe("Maximum output tokens (default 1200)"),
-	"compare?": artifact.describe("Baseline artifact; implies delta"),
+	"compare?": artifact.describe("Baseline spill; implies delta"),
 	"group?": type("1 <= number.integer <= 4294967295").describe("expand: group number from this source"),
 	"offset?": type("0 <= number.integer <= 4294967295").describe("expand: occurrences to skip (default 0)"),
 });

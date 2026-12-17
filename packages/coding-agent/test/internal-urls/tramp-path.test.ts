@@ -106,9 +106,11 @@ describe("TRAMP through shared file routing", () => {
 			"/tmp/a b?#%2F:raw": "literal filename\n",
 			"/tmp/a b": "wrong truncated filename\n",
 		};
+		// The fixture is read-only, so it does not claim ssh://'s remote edit() hooks.
+		const { spec } = new SshProtocolHandler();
 		router.register({
 			scheme: "ssh",
-			spec: new SshProtocolHandler().spec,
+			spec: { ...spec, write: spec.write && { ...spec.write, edits: undefined } },
 			async resolve(url) {
 				const filename = decodeURIComponent(url.rawPathname ?? url.pathname);
 				const content = files[filename];

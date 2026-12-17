@@ -3,7 +3,7 @@ import { buildModel } from "@oh-my-soup/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-soup/pi-catalog/types";
 import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
 import { cfgCompaction } from "@oh-my-soup/pi-coding-agent/session/context-settings";
-import { resolveSpeculationMethod } from "@oh-my-soup/pi-coding-agent/session/compaction-methods";
+import { resolveSpeculationMethod } from "@oh-my-soup/pi-coding-agent/session/compaction";
 
 /** Resolve Bedrock support from the authored identity and compat rules, not generated model data. */
 function getBedrockCompactionModel() {

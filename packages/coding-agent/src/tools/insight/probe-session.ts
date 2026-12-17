@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ToolResultMessage } from "@oh-my-soup/pi-ai";
-import { stripXdUrlPrefix } from "@oh-my-soup/pi-tui/tools/xd-url";
+import { stripXdUrlPrefix } from "../xd-url";
 import { isRecord } from "@oh-my-soup/pi-utils";
 import { Settings } from "../../config/settings";
 import type { Tool, ToolSession } from "..";

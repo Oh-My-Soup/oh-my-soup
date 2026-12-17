@@ -63,6 +63,7 @@ function makeHostHarness(): HostHarness {
 	const sessionManager = {
 		getSessionId: () => "sess-commands",
 		getCwd: () => "/tmp",
+		getEntry: () => undefined,
 		snapshotForReplication: () => ({
 			header: { type: "session", id: "sess-commands", timestamp: new Date().toISOString(), cwd: "/tmp" },
 			entries: [],
@@ -152,12 +153,11 @@ function makeHostHarness(): HostHarness {
 		eventBus: undefined,
 		statusLine: {
 			setCollabStatus: () => {},
-			invalidate: () => {
+			refresh: () => {
 				harness.hostRepaints.count++;
 			},
-			getCachedContextBreakdown: () => ({ usedTokens: 0, contextWindow: 0 }),
+			facts: () => ({ context: { tokens: 0, window: 0, percent: null } }),
 		},
-		ui: { requestRender: () => {} },
 		showStatus: () => {},
 		updateEditorBorderColor: () => {},
 		updatePendingMessagesDisplay: () => {},
@@ -639,15 +639,15 @@ describe("collab guest commands", () => {
 		const ensureLiveSpy = spyOn(AgentLifecycleManager.global(), "ensureLive");
 		const closeDone = Promise.withResolvers<void>();
 		const origClose = RpcBtwController.prototype.close;
-		const closeSpy = spyOn(RpcBtwController.prototype, "close").mockImplementation(
-			async function (this: RpcBtwController) {
-				try {
-					await origClose.call(this);
-				} finally {
-					closeDone.resolve();
-				}
-			},
-		);
+		const closeSpy = spyOn(RpcBtwController.prototype, "close").mockImplementation(async function (
+			this: RpcBtwController,
+		) {
+			try {
+				await origClose.call(this);
+			} finally {
+				closeDone.resolve();
+			}
+		});
 		try {
 			const { guest } = await joinWriter("panel-writer");
 

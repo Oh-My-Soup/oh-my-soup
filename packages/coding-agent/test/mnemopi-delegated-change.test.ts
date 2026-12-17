@@ -24,7 +24,6 @@ beforeEach(() => {
 	authStorage = createInMemoryAuthStorage();
 	modelRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
 	settings = Settings.isolated({
-		"async.enabled": false,
 		"autolearn.enabled": true,
 		"memory.backend": "mnemopi",
 		"mnemopi.scoping": "global",

@@ -16,12 +16,12 @@ import { isSettingsInitialized, settings } from "../config/settings";
 import { stageRunnerScript } from "../eval/runner-cache";
 import { ModelDownloadActivity } from "../downloads/model-downloads";
 import titleSystemPrompt from "../prompts/system/title-system.md" with { type: "text" };
+import { spawnDetached } from "../subprocess/detached";
 import {
 	connectSharedWorker,
 	LazyWorkerHandle,
 	type SharedWorkerLaunch,
 	smokeTestSharedWorker,
-	spawnDetached,
 	WORKER_CONNECTION_CLOSED,
 } from "../subprocess/shared-worker";
 import {
@@ -301,20 +301,24 @@ export class TinyTitleClient {
 	#progressListeners = new Set<(event: TinyTitleProgressEvent) => void>();
 	#downloads = new ModelDownloadActivity(modelKey => getTinyLocalModelSpec(modelKey)?.label ?? modelKey);
 	#nextRequestId = 0;
-	#connect: (modelKey: TinyLocalModelKey) => Promise<WorkerHandle>;
+	#connect: (modelKey: TinyLocalModelKey, active: () => boolean) => Promise<WorkerHandle>;
 
-	constructor(connect?: (modelKey: TinyLocalModelKey) => Promise<WorkerHandle>) {
-		this.#connect = connect ?? (modelKey => this.#connectDefault(modelKey));
+	/** `connect`'s `active` turns false once the worker it connects was replaced or terminated. */
+	constructor(connect?: (modelKey: TinyLocalModelKey, active: () => boolean) => Promise<WorkerHandle>) {
+		this.#connect = connect ?? ((modelKey, active) => this.#connectDefault(modelKey, active));
 	}
 
-	async #connectDefault(modelKey: TinyLocalModelKey): Promise<WorkerHandle> {
+	async #connectDefault(modelKey: TinyLocalModelKey, active: () => boolean): Promise<WorkerHandle> {
 		if (tinyWorkerUsesMlx()) {
 			try {
 				return await connectTinyWorker(
-					mlxLaunch(modelKey, event => this.#emitProgress(event)),
+					mlxLaunch(modelKey, event => {
+						if (active()) this.#emitProgress(event);
+					}),
 					modelKey,
 				);
 			} catch (error) {
+				if (!active()) throw new Error("tiny worker terminated");
 				mlxUnavailable = true;
 				const message = error instanceof Error ? error.message : String(error);
 				logger.warn("tiny-title: MLX worker unavailable; falling back to native CPU", { modelKey, error: message });
@@ -322,6 +326,7 @@ export class TinyTitleClient {
 				this.#downloads.observe({ modelKey, status: "error" }, `MLX unavailable: ${message}`);
 			}
 		}
+		if (!active()) throw new Error("tiny worker terminated");
 		return connectTinyWorker(nativeLaunch(modelKey, tinyModelEnv()), modelKey);
 	}
 
@@ -457,6 +462,7 @@ export class TinyTitleClient {
 		this.#workers.clear();
 		for (const pending of this.#pending.values()) this.#fail(pending, undefined);
 		this.#pending.clear();
+		this.#downloads.failAllOpen("tiny worker terminated");
 		for (const worker of workers) {
 			worker.unsubscribe();
 			try {
@@ -478,7 +484,9 @@ export class TinyTitleClient {
 			existing.unsubscribe();
 			void existing.handle.terminate();
 		}
-		const handle = new LazyWorkerHandle<TinyWorkerRequest, TinyWorkerResponse>(() => this.#connect(modelKey));
+		const handle = new LazyWorkerHandle<TinyWorkerRequest, TinyWorkerResponse>(() =>
+			this.#connect(modelKey, () => this.#workers.get(modelKey) === worker),
+		);
 		const unsubscribeMessage = handle.onMessage(message => this.#handleMessage(modelKey, message));
 		const unsubscribeError = handle.onError(error => this.#handleWorkerError(modelKey, error));
 		const worker: ModelWorker = {

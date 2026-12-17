@@ -4,19 +4,17 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-soup/pi-agent-core";
 import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
-import { getThemeByName } from "@oh-my-soup/pi-tui/theme";
-import { OutputSink } from "@oh-my-soup/pi-tui/tools/streaming-output";
 import type { ToolSession } from "@oh-my-soup/pi-coding-agent/tools";
-import {
-	type ObjdumpParams,
-	ObjdumpTool,
-	type ObjdumpToolDetails,
-	objdumpToolRenderer,
-} from "@oh-my-soup/pi-coding-agent/tools/objdump";
-import { PREVIEW_LIMITS } from "@oh-my-soup/pi-tui/render";
+import { type ObjdumpParams, ObjdumpTool, type ObjdumpToolDetails } from "@oh-my-soup/pi-coding-agent/tools/objdump";
+import { OutputSink } from "@oh-my-soup/pi-coding-agent/tools/streaming-output";
 import { ToolAbortError, ToolError } from "@oh-my-soup/pi-coding-agent/tools/tool-errors";
+import { PREVIEW_LIMITS } from "@oh-my-soup/pi-coding-agent/utils/render-utils";
 import * as toolsManager from "@oh-my-soup/pi-coding-agent/utils/tools-manager";
-import { ptree } from "@oh-my-soup/pi-utils";
+import { currentTheme } from "@oh-my-soup/pi-tui/theme/runtime";
+import { ptree, spillFileName } from "@oh-my-soup/pi-utils";
+import { printRows } from "../../src/ui/print-rows";
+import { ToolBlock } from "../../src/ui/transcript/tool-block";
+import { type ToolTextInput, toolCall } from "../helpers/tool-text";
 
 const installedObjdump = toolsManager.getToolPath("objdump");
 const installedObjcopy = toolsManager.getToolPath("objcopy");
@@ -124,9 +122,9 @@ function session(settings = Settings.isolated(), artifacts = false): ToolSession
 		getSessionSpawns: () => null,
 		settings,
 		allocateOutputArtifact: artifacts
-			? async tool => {
+			? async () => {
 					const id = String(nextId++);
-					return { id, path: path.join(cwd, `${id}-${tool}.txt`) };
+					return { id, path: path.join(cwd, spillFileName(id)) };
 				}
 			: undefined,
 	};
@@ -745,7 +743,7 @@ describe("objdump process and output lifecycle", () => {
 		expect(result.isError).not.toBe(true);
 		expect(Buffer.byteLength(text(result))).toBeLessThan(2048);
 		expect(result.details?.meta?.truncation?.artifactId).toBe("0");
-		const recovered = await Bun.file(path.join(cwd, "0-objdump.txt")).text();
+		const recovered = await Bun.file(path.join(cwd, spillFileName("0"))).text();
 		const expected = Array.from({ length: 4096 }, (_, i) => `row-${i.toString().padStart(4, "0")} payload\n`).join(
 			"",
 		);
@@ -774,16 +772,12 @@ describe("objdump process and output lifecycle", () => {
 	);
 });
 
-it("sanitizes renderer errors and paths, bounds previews, and paints nonzero exits as errors", async () => {
-	const theme = await getThemeByName("dark");
-	if (!theme) throw new Error("dark theme unavailable");
+it("sanitizes card errors and paths, bounds previews, and paints nonzero exits as errors", () => {
+	// Painted rows with their styling, so an escape sequence smuggled through the card stays visible.
+	const card = (input: ToolTextInput) => printRows(() => ToolBlock({ call: toolCall(input) }), 80);
 	const file = path.join(os.homedir(), "sample\tname\x1b[2J.bin");
-	const call = objdumpToolRenderer.renderCall(
-		{ action: "headers", file },
-		{ expanded: false, isPartial: true },
-		theme,
-	);
-	const callText = call.render(80).join("\n");
+	const args = { action: "headers", file };
+	const callText = card({ name: "objdump", args }).join("\n");
 	expect(callText).not.toContain("\t");
 	expect(callText).not.toContain("\x1b[2J");
 	expect(Bun.stripANSI(callText)).not.toContain(os.homedir());
@@ -793,11 +787,11 @@ it("sanitizes renderer errors and paths, bounds previews, and paints nonzero exi
 		],
 		details: { action: "headers", executable: "objdump", exitCode: 1, durationMs: 1 } satisfies ObjdumpToolDetails,
 	};
-	const rendered = objdumpToolRenderer.renderResult(result, { expanded: false, isPartial: false }, theme).render(80);
+	const rendered = card({ name: "objdump", args, result });
 	const raw = rendered.join("\n");
 	expect(raw).not.toContain("\t");
 	expect(raw).not.toContain("\x1b[2J");
-	expect(Bun.stripANSI(raw)).toContain(theme.symbol("status.error"));
+	expect(Bun.stripANSI(raw)).toContain(currentTheme().symbols.symbol("status.error"));
 	expect(Bun.stripANSI(raw)).toContain("more lines");
 	expect(Bun.stripANSI(raw)).not.toContain("row-99");
 	expect(rendered.length).toBeLessThan(PREVIEW_LIMITS.COLLAPSED_LINES + 10);

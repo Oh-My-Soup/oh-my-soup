@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentTool, AgentToolResult } from "@oh-my-soup/pi-agent-core";
-import { sanitizeErrorLine } from "@oh-my-soup/pi-tui/chrome/error-block";
-import type { SingleResult } from "@oh-my-soup/pi-tui/tools/task";
+import { sanitizeErrorLine } from "@oh-my-soup/pi-coding-agent/modes/view-model/chrome/error-block";
+import type { SingleResult } from "@oh-my-soup/pi-coding-agent/task/task-details";
 import { formatTaskResultSummary } from "@oh-my-soup/pi-coding-agent/task/result-summary";
 import type { TaskParams, TaskToolDetails } from "@oh-my-soup/pi-coding-agent/task";
 import { BUILTIN_LIFECYCLE_SLASH_COMMANDS } from "@oh-my-soup/pi-coding-agent/slash-commands/builtin-lifecycle";

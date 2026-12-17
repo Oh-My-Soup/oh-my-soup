@@ -4,75 +4,23 @@
  * otherwise every subagent ever spawned keeps a native shell for the life of
  * the process, and a revived subagent silently inherits the old shell state.
  */
-import { afterEach, beforeEach, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { unregisterCustomApis } from "@oh-my-soup/pi-ai/api-registry";
-import { createMockModel, registerMockApi } from "@oh-my-soup/pi-ai/providers/mock";
-import { closeModelCache } from "@oh-my-soup/pi-catalog/model-cache";
+import { expect, it, vi } from "bun:test";
+import { createMockModel } from "@oh-my-soup/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-soup/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-soup/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-soup/pi-coding-agent/registry/agent-registry";
-import { AgentStorage } from "@oh-my-soup/pi-coding-agent/session/agent-storage";
 import { runSubprocess } from "@oh-my-soup/pi-coding-agent/task/executor";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-soup/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
 const AGENT_ID = "ParkedShell";
 const MOCK_API_SOURCE = "test/parked-subagent-shell-release";
 const CHECK_PROMPT = "check the shell";
 
-const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMS_PROFILE", "PI_PROFILE"] as const;
-let savedEnv: Record<string, string | undefined> = {};
-let root: string;
-
-function restoreEnvValue(key: string, value: string | undefined): void {
-	if (value === undefined) {
-		delete process.env[key];
-		delete Bun.env[key];
-		return;
-	}
-	process.env[key] = value;
-	Bun.env[key] = value;
-}
-
-beforeEach(async () => {
-	savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
-	root = await fs.mkdtemp(path.join(os.tmpdir(), "oms-parked-shell-"));
-	const home = path.join(root, "home");
-	await fs.mkdir(home, { recursive: true });
-	restoreEnvValue("HOME", home);
-	vi.spyOn(os, "homedir").mockReturnValue(home);
-	setAgentDir(path.join(home, ".oms", "agent"));
-	AgentRegistry.resetGlobalForTests();
-	AgentLifecycleManager.resetGlobalForTests();
-	registerMockApi(MOCK_API_SOURCE);
-});
-
-afterEach(async () => {
-	await AgentLifecycleManager.global().dispose();
-	AgentLifecycleManager.resetGlobalForTests();
-	AgentRegistry.resetGlobalForTests();
-	unregisterCustomApis(MOCK_API_SOURCE);
-	vi.restoreAllMocks();
-	for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
-	__resetDirsFromEnvForTests();
-	// The subagent session opened agent.db and models.db under root; Windows cannot delete open files.
-	AgentStorage.close();
-	closeModelCache();
-	await removeWithRetries(root);
-});
+const workspace = useMockWorkspace("oms-parked-shell-", MOCK_API_SOURCE);
 
 it("releases a parked subagent's persistent shell so a revive starts a fresh one", async () => {
-	// Under the isolated HOME: project discovery walks up from cwd and stops at os.homedir(). On Windows
-	// os.tmpdir() lives under the real home, so a cwd outside the fake HOME would walk into the real
-	// ~/.oms and load the developer's installed plugins as project plugins.
-	const cwd = path.join(root, "home", "work");
-	const artifactsDir = path.join(root, "artifacts");
-	await fs.mkdir(cwd, { recursive: true });
-	await fs.mkdir(artifactsDir, { recursive: true });
+	const cwd = workspace.join("home", "work");
+	const artifactsDir = workspace.join("artifacts");
 
 	let checked: string | undefined;
 	const authStorage = createInMemoryAuthStorage();
@@ -102,6 +50,7 @@ it("releases a parked subagent's persistent shell so a revive starts a fresh one
 
 	try {
 		const result = await runSubprocess({
+			outputSchema: {},
 			cwd,
 			artifactsDir,
 			toolNames: ["read", "bash"],
@@ -112,15 +61,8 @@ it("releases a parked subagent's persistent shell so a revive starts a fresh one
 			modelOverride: "mock/mock-model",
 			authStorage,
 			modelRegistry,
-			settings: Settings.isolated({
-				// No TTL timer: the test parks explicitly through the same path the timer takes.
-				"task.agentIdleTtlMs": 0,
-				"async.enabled": false,
-				"compaction.enabled": false,
-				"retry.enabled": false,
+			settings: quietWorkerSettings({
 				"todo.enabled": false,
-				"todo.reminders": false,
-				"advisor.enabled": false,
 				modelRoles: { default: "mock/mock-model" },
 			}),
 			enableLsp: false,

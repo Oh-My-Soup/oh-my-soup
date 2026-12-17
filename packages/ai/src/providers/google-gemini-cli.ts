@@ -1,14 +1,13 @@
 /**
- * Google Gemini CLI / Antigravity provider.
- * Shared implementation for both google-gemini-cli and google-antigravity providers.
- * Uses the Cloud Code Assist API endpoint to access Gemini and Claude models.
+ * Cloud Code Assist transport for Antigravity and custom providers.
+ * The `google-gemini-cli` API identifier is retained for configured models.
  */
 import { randomUUID } from "node:crypto";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-soup/omstype";
 import { calculateCost } from "@oh-my-soup/pi-catalog/models";
 import { isReviewedTierVariantWireId } from "@oh-my-soup/pi-catalog/compat/collapse";
-import { getAntigravityModelWireProfile, getGeminiCliHeaders } from "@oh-my-soup/pi-catalog/wire/gemini-headers";
+import { getAntigravityModelWireProfile } from "@oh-my-soup/pi-catalog/wire/gemini-headers";
 import { extractHttpStatusFromError, fetchWithRetry, readSseJson, type SseEventObserver } from "@oh-my-soup/pi-utils";
 import * as AIError from "../error";
 import { oauthAccountKey } from "../auth/types";
@@ -529,7 +528,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 			const parsedCredentials = parseGeminiCliCredentials(apiKeyRaw);
 			const { accessToken, projectId } = parsedCredentials;
 			// AuthStorage already refreshed credentials before threading them
-			// here (see {@link OAUTH_REFRESH_SKEW_MS}). If the credential lands
+			// here (see {@link oauthRefreshSkewMs}). If the credential lands
 			// expired we bail rather than POSTing a stale token; the next call
 			// — driven by AuthStorage's invalidate+retry path — will carry a
 			// fresh credential.
@@ -594,7 +593,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 			// already within bounds hit the per-image cache and are not decoded.
 			const requestContext =
 				model.compat.maxImageDimension !== undefined || model.compat.maxImagePayloadBytes !== undefined
-					? await prepareAnthropicImageContext(context, model)
+					? (await prepareAnthropicImageContext(context, model)).context
 					: context;
 			// Multi-account discovery keys per-account request constants by this
 			// credential's identity; see `Model.accountAccess`.
@@ -609,7 +608,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 			const requestHeaders = {
 				Authorization: `Bearer ${accessToken}`,
 				"Content-Type": "application/json",
-				...(isAntigravity ? getAgyHeaders() : { Accept: "text/event-stream", ...getGeminiCliHeaders(model.id) }),
+				...(isAntigravity ? getAgyHeaders() : { Accept: "text/event-stream" }),
 				...options?.headers,
 			};
 			const requestBodyJson = JSON.stringify(requestBody);

@@ -1,26 +1,12 @@
 import * as fs from "node:fs/promises";
 import { type } from "@oh-my-soup/omstype";
-import type { AgentTool, AgentToolResult, RenderResultOptions } from "@oh-my-soup/pi-agent-core";
-import { type Component, Text } from "@oh-my-soup/pi-tui";
-import { logger, prompt, ptree, sanitizeText, TempDir } from "@oh-my-soup/pi-utils";
-import type { Theme } from "@oh-my-soup/pi-tui/theme";
+import type { AgentTool, AgentToolResult } from "@oh-my-soup/pi-agent-core";
+import { logger, prompt, ptree, TempDir } from "@oh-my-soup/pi-utils";
 import objdumpDescription from "../prompts/tools/objdump.md" with { type: "text" };
-import { OutputSink } from "@oh-my-soup/pi-tui/tools/streaming-output";
-import {
-	CachedOutputBlock,
-	formatExpandHint,
-	formatStatusIcon,
-	markFramedBlockComponent,
-	PREVIEW_LIMITS,
-	renderStatusLine,
-	replaceTabs,
-	shortenPath,
-	TRUNCATE_LENGTHS,
-	truncateToWidth,
-} from "@oh-my-soup/pi-tui/render";
 import { getToolPath } from "../utils/tools-manager";
 import type { ToolSession } from ".";
-import type { OutputMeta } from "@oh-my-soup/pi-tui/tools/output-meta";
+import type { OutputMeta } from "./output-meta-format";
+import { OutputSink } from "./streaming-output";
 import { resolveOutputMaxColumns, resolveOutputSinkHeadBytes } from "./output-meta";
 import { resolveToCwd } from "./path-utils";
 import { renderError, ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
@@ -270,19 +256,21 @@ export class ObjdumpTool implements AgentTool<typeof objdumpSchema, ObjdumpToolD
 			}
 		}
 		const timeout = clampTimeout("objdump", params.timeout, cfgToolsMaxTimeout.get(this.session.settings));
-		let artifact: { id?: string; path?: string } | undefined;
-		try {
-			artifact = await this.session.allocateOutputArtifact?.("objdump");
-			if (!artifact?.id || !artifact.path) artifact = undefined;
-		} catch (error) {
-			logger.warn("Objdump artifact allocation failed; retaining bounded inline output", {
-				error: renderError(error),
-			});
-		}
+		const allocate = this.session.allocateOutputArtifact;
 		throwIfAborted(signal);
 		const sink = new OutputSink({
-			artifactPath: artifact?.path,
-			artifactId: artifact?.id,
+			allocateArtifact: allocate
+				? async () => {
+						try {
+							return await allocate();
+						} catch (error) {
+							logger.warn("Objdump artifact allocation failed; retaining bounded inline output", {
+								error: renderError(error),
+							});
+							return {};
+						}
+					}
+				: undefined,
 			spillThreshold: cfgToolsArtifactSpillThreshold.get(this.session.settings) * 1024,
 			headBytes: resolveOutputSinkHeadBytes(this.session.settings),
 			maxColumns: resolveOutputMaxColumns(this.session.settings),
@@ -392,64 +380,3 @@ export class ObjdumpTool implements AgentTool<typeof objdumpSchema, ObjdumpToolD
 		}
 	}
 }
-
-export const objdumpToolRenderer = {
-	renderCall(args: Partial<ObjdumpParams>, _options: RenderResultOptions, theme: Theme): Component {
-		const file = typeof args.file === "string" ? shortenPath(args.file) : "";
-		const action = typeof args.action === "string" ? args.action : "request";
-		return new Text(
-			renderStatusLine(
-				{
-					icon: "pending",
-					title: "Objdump",
-					description: truncateToWidth(replaceTabs(sanitizeText(`${action} ${file}`)), TRUNCATE_LENGTHS.TITLE),
-				},
-				theme,
-			),
-			0,
-			0,
-		);
-	},
-	renderResult(
-		result: { content: Array<{ type: string; text?: string }>; details?: ObjdumpToolDetails; isError?: boolean },
-		options: RenderResultOptions,
-		theme: Theme,
-		args?: Partial<ObjdumpParams>,
-	): Component {
-		const outputBlock = new CachedOutputBlock();
-		return markFramedBlockComponent({
-			render(width: number): readonly string[] {
-				const action = replaceTabs(sanitizeText(args?.action ?? result.details?.action ?? "request"));
-				const failed = result.isError || (result.details !== undefined && result.details.exitCode !== 0);
-				const state = options.isPartial ? "running" : failed ? "error" : "success";
-				const text = result.content.find(block => block.type === "text")?.text ?? "No output";
-				const lines = replaceTabs(sanitizeText(text)).split("\n");
-				const limit = options.expanded ? PREVIEW_LIMITS.EXPANDED_LINES : PREVIEW_LIMITS.COLLAPSED_LINES;
-				const preview = lines.slice(0, limit).map(line => truncateToWidth(line, TRUNCATE_LENGTHS.LINE));
-				if (lines.length > preview.length) {
-					preview.push(
-						theme.fg(
-							"muted",
-							`… ${lines.length - preview.length} more lines ${formatExpandHint(theme, options.expanded, true)}`,
-						),
-					);
-				}
-				return outputBlock.render(
-					{
-						header: `${formatStatusIcon(state, theme, options.spinnerFrame)} Objdump ${action}`,
-						state,
-						sections: [{ label: theme.fg("toolTitle", "Output"), lines: preview }],
-						width,
-						applyBg: false,
-					},
-					theme,
-				);
-			},
-			invalidate() {
-				outputBlock.invalidate();
-			},
-		});
-	},
-	mergeCallAndResult: true,
-	inline: true,
-};

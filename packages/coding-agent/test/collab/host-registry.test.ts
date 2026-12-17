@@ -81,6 +81,7 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostContextSta
 				return state.sessionId;
 			},
 			getCwd: () => "/tmp/collab-registry-test",
+			getEntry: () => undefined,
 			snapshotForReplication: () => ({
 				header: {
 					type: "session",
@@ -122,10 +123,9 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostContextSta
 			setCollabStatus: (status: unknown) => {
 				if (status === null) state.tornDown.resolve();
 			},
-			invalidate: () => {},
-			getCachedContextBreakdown: () => ({ usedTokens: 0, contextWindow: 0 }),
+			refresh: () => {},
+			facts: () => ({ context: { tokens: 0, window: 0, percent: null } }),
 		},
-		ui: { requestRender: () => {} },
 		showStatus: (message: string) => {
 			state.showStatus.push(message);
 		},
@@ -636,6 +636,28 @@ describe("collab host registry lifecycle (#6099)", () => {
 		abort.abort();
 		expect(await pending).toEqual({ kind: "unavailable" });
 		expect((await registry.listCollabHosts({ dir: tmp }))[0]!.inputRequired).toBe(false);
+	});
+
+	it("lists the most urgent mirrored input, falling back as each request closes", async () => {
+		const { ctx } = makeHostContext();
+		host = new CollabHost(ctx, { instanceId: "input-kind-host" });
+		await host.start(RELAY_URL, WEB_URL);
+		const listed = async () => (await registry.listCollabHosts({ dir: tmp }))[0];
+
+		const dialog = new AbortController();
+		const approval = new AbortController();
+		const ask = new AbortController();
+		host.requestGuestUi({ kind: "editor", title: "Instructions" }, dialog.signal);
+		expect(await listed()).toMatchObject({ inputRequired: true, inputKind: "dialog" });
+		host.requestGuestUi({ kind: "select", approval: true, title: "Allow?", options: ["Yes"] }, approval.signal);
+		host.requestGuestUi({ kind: "editor", title: "Which project?" }, ask.signal, { ask: true });
+		expect((await listed())?.inputKind).toBe("approval");
+		approval.abort();
+		expect((await listed())?.inputKind).toBe("ask");
+		ask.abort();
+		expect((await listed())?.inputKind).toBe("dialog");
+		dialog.abort();
+		expect(await listed()).toMatchObject({ inputRequired: false, inputKind: null });
 	});
 
 	it("reports busy for the session's turn and idle once it ends", async () => {

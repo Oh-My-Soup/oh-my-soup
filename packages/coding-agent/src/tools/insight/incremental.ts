@@ -1,8 +1,8 @@
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-soup/omstype";
 import type { AgentTool, AgentToolResult } from "@oh-my-soup/pi-agent-core";
 import { diffLineRuns, search } from "@oh-my-soup/pi-natives";
-import { formatNumberedLine, splitAddressableFileLines } from "@oh-my-soup/pi-tui/tools/hashline-format";
 import { countNewlines, isRecord, untilAborted } from "@oh-my-soup/pi-utils";
 import { normalizeToLF, stripBom } from "../../edit/normalize";
 import { getEditStore, NO_FULL_LINE } from "../../edit/store";
@@ -10,7 +10,8 @@ import contextDescription from "../../prompts/tools/context.md" with { type: "te
 import type { ToolSession } from "..";
 import { approvalCacheKeyForPath } from "../approval-cache";
 import { resolveToCwd } from "../path-utils";
-import { resolveSpeculativeReadTarget, SNAPSHOT_MAX_BYTES } from "../read";
+import { formatNumberedLine, splitAddressableFileLines } from "../hashline-format";
+import { SNAPSHOT_MAX_BYTES } from "../read";
 import { formatReadHashlineHeader } from "../read-format";
 import { MAX_SUMMARY_LINES, routeReadThroughBridge } from "../read-summary";
 import { throwIfAborted, ToolError } from "../tool-errors";
@@ -37,9 +38,37 @@ function localPath(cwd: string, input: string): string {
 	return absolute;
 }
 
+/**
+ * The real path of `lexicalPath` when it resolves (through symlinks) to a regular file inside the real
+ * workspace and fits the snapshot cap; otherwise the reason it cannot be read.
+ */
+async function resolveWorkspaceFile(
+	cwd: string,
+	lexicalPath: string,
+): Promise<{ resolved: string } | { reason: string }> {
+	let workspace: string;
+	let resolved: string;
+	try {
+		[workspace, resolved] = await Promise.all([fs.realpath(cwd), fs.realpath(path.resolve(cwd, lexicalPath))]);
+	} catch {
+		return { reason: "local read path is unavailable" };
+	}
+	const relative = path.relative(workspace, resolved);
+	if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+		return { reason: "local read target is unsafe" };
+	}
+	try {
+		const stat = await fs.stat(resolved);
+		if (!stat.isFile() || stat.size > SNAPSHOT_MAX_BYTES) return { reason: "local read target is unsafe" };
+	} catch {
+		return { reason: "local read path is unavailable" };
+	}
+	return { resolved };
+}
+
 async function readSource(session: ToolSession, absolute: string, signal?: AbortSignal): Promise<string> {
-	const target = await resolveSpeculativeReadTarget(session.cwd, absolute);
-	if (!target.ok) throw new ToolError(`${target.reason}; expected a regular workspace file up to 4 MiB.`);
+	const target = await resolveWorkspaceFile(session.cwd, absolute);
+	if ("reason" in target) throw new ToolError(`${target.reason}; expected a regular workspace file up to 4 MiB.`);
 	throwIfAborted(signal);
 	// An editor's buffer is authoritative. Never fall through to disk on a denied bridge read.
 	const bridge = routeReadThroughBridge(session, absolute);

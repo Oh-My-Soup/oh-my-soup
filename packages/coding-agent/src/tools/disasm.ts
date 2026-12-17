@@ -4,11 +4,9 @@ import type {
 	AgentToolContext,
 	AgentToolResult,
 	AgentToolUpdateCallback,
-	RenderResultOptions,
 	ToolApprovalDecision,
 } from "@oh-my-soup/pi-agent-core";
 import type { ToolExample } from "@oh-my-soup/pi-ai";
-import { type Component, Text } from "@oh-my-soup/pi-tui";
 import { prompt } from "@oh-my-soup/pi-utils";
 import {
 	createDisassemblerAdapter,
@@ -20,23 +18,11 @@ import {
 	type DisassemblerTarget,
 	listDisassemblerBackends,
 } from "../disasm";
-import type { Theme } from "@oh-my-soup/pi-tui/theme";
 import disasmDescription from "../prompts/tools/disasm.md" with { type: "text" };
-import { enforceInlineByteCap } from "@oh-my-soup/pi-tui/tools/streaming-output";
-import {
-	CachedOutputBlock,
-	formatExpandHint,
-	formatStatusIcon,
-	markFramedBlockComponent,
-	PREVIEW_LIMITS,
-	renderStatusLine,
-	replaceTabs,
-	TRUNCATE_LENGTHS,
-	truncateToWidth,
-} from "@oh-my-soup/pi-tui/render";
 import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
-import type { OutputMeta } from "@oh-my-soup/pi-tui/tools/output-meta";
+import type { OutputMeta } from "./output-meta-format";
+import { enforceInlineByteCap } from "./streaming-output";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout } from "./tool-timeouts";
@@ -95,78 +81,6 @@ export interface DisasmToolDetails {
 	execution?: DisassemblerExecutionResult;
 	meta?: OutputMeta;
 }
-
-interface DisasmRenderArgs extends Partial<DisasmParams> {}
-
-function summarizeDisasmCall(args: DisasmRenderArgs): string {
-	const action = args.action ?? "request";
-	const backend = args.backend ? ` ${args.backend}` : "";
-	if (args.target) return `${action}${backend} ${truncateToWidth(args.target, TRUNCATE_LENGTHS.TITLE)}`;
-	if (args.file) return `${action}${backend} ${truncateToWidth(args.file, TRUNCATE_LENGTHS.TITLE)}`;
-	if (args.sql) return `${action}${backend} ${truncateToWidth(firstLine(args.sql), TRUNCATE_LENGTHS.TITLE)}`;
-	if (args.code) return `${action}${backend} ${truncateToWidth(firstLine(args.code), TRUNCATE_LENGTHS.TITLE)}`;
-	return `${action}${backend}`;
-}
-
-export const disasmToolRenderer = {
-	animatedPartialResult: true,
-	renderCall(args: DisasmRenderArgs, _options: RenderResultOptions, theme: Theme): Component {
-		const text = renderStatusLine(
-			{ icon: "pending", title: "Disasm", description: summarizeDisasmCall(args) },
-			theme,
-		);
-		return new Text(text, 0, 0);
-	},
-
-	renderResult(
-		result: { content: Array<{ type: string; text?: string }>; details?: DisasmToolDetails; isError?: boolean },
-		options: RenderResultOptions,
-		theme: Theme,
-		args?: DisasmRenderArgs,
-	): Component {
-		const outputBlock = new CachedOutputBlock();
-		return markFramedBlockComponent({
-			render(width: number): readonly string[] {
-				// Static per component instance: expanded/isPartial/spinnerFrame
-				// changes recreate the tool block (and this cache) — revision 0.
-				const action = args?.action ?? result.details?.action ?? "request";
-				const success = !options.isPartial && !result.isError;
-				const statusIcon = success
-					? theme.styledSymbol("tool.debug", "accent")
-					: formatStatusIcon(options.isPartial ? "running" : "error", theme, options.spinnerFrame);
-				const backend = result.details?.backend ? ` (${result.details.backend})` : "";
-				const header = `${statusIcon} Disasm ${action}${backend}`;
-				const text = result.content.find(block => block.type === "text")?.text ?? "No output";
-				const rawLines = replaceTabs(text).split("\n");
-				const previewLimit = options.expanded ? PREVIEW_LIMITS.EXPANDED_LINES : PREVIEW_LIMITS.COLLAPSED_LINES;
-				const displayedLines = rawLines
-					.slice(0, previewLimit)
-					.map(line => truncateToWidth(line, TRUNCATE_LENGTHS.LINE));
-				const remaining = rawLines.length - displayedLines.length;
-				if (remaining > 0) {
-					displayedLines.push(
-						theme.fg("muted", `… ${remaining} more lines ${formatExpandHint(theme, options.expanded, true)}`),
-					);
-				}
-				return outputBlock.render(
-					{
-						header,
-						state: result.isError ? "error" : "success",
-						sections: [{ label: theme.fg("toolTitle", "Output"), lines: displayedLines }],
-						width,
-						applyBg: false,
-					},
-					theme,
-				);
-			},
-			invalidate() {
-				outputBlock.invalidate();
-			},
-		});
-	},
-	mergeCallAndResult: true,
-	inline: true,
-};
 
 export class DisasmTool implements AgentTool<typeof disasmSchema, DisasmToolDetails> {
 	readonly name = "disasm";
@@ -527,7 +441,7 @@ async function capDisasmOutput(session: ToolSession, fullText: string): Promise<
 	return enforceInlineByteCap(fullText, {
 		saveArtifact: async text => {
 			try {
-				const alloc = await session.allocateOutputArtifact?.("disasm-original");
+				const alloc = await session.allocateOutputArtifact?.();
 				if (!alloc?.path || !alloc.id) return undefined;
 				await Bun.write(alloc.path, text);
 				return alloc.id;

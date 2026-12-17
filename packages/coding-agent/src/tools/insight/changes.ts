@@ -1,12 +1,12 @@
 import { type } from "@oh-my-soup/omstype";
 import type { AgentTool, AgentToolResult } from "@oh-my-soup/pi-agent-core";
-import { singleLine } from "@oh-my-soup/pi-tui/utils";
-import { GAP, isPseudoActor, PRE, TAIL, UNRECORDED } from "../../commit/selective/attribution";
-import { countOps, createDraft, type DraftChange } from "../../commit/selective/draft";
+import { GAP, isPseudoActor, PRE, REORDERED, TAIL, UNRECORDED } from "../../commit/selective/attribution";
+import { countOps, createDraft, type DraftChange, lineAttribution } from "../../commit/selective/draft";
 import { ChangeJournal } from "../../commit/selective/journal";
 import { normalizeToLF, stripBom } from "../../edit/normalize";
 import changesDescription from "../../prompts/tools/changes.md" with { type: "text" };
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
+import { singleLine } from "../../utils/text-width";
 import type { ToolSession } from "..";
 import { approvalDirectoryKey } from "../approval-cache";
 import { approvalTreeSearchKey } from "../approval-targets";
@@ -37,6 +37,7 @@ function actor(id: string): string {
 		case TAIL:
 			return "unrecorded after edits (possible user)";
 		case UNRECORDED:
+		case REORDERED:
 			return "unrecorded (possible user)";
 		default:
 			return /^[\w.-]+$/.test(id) ? id : "unknown actor";
@@ -51,10 +52,6 @@ function provenance(file: DraftChange): string {
 	}
 	const notes: string[] = [];
 	if (tools.size) notes.push(`journal: ${[...tools].join(", ")}`);
-	if (file.hint) {
-		const { agent, tool } = file.hint;
-		notes.push(`timing only: ${actor(agent)}/${tool === "bash" || tool === "eval" ? tool : "other"}`);
-	}
 	return notes.length ? `; ${notes.join("; ")}` : "";
 }
 
@@ -62,7 +59,6 @@ interface HunkCount {
 	line: number;
 	added: number;
 	removed: number;
-	hint?: string;
 }
 
 interface FileReport {
@@ -74,11 +70,11 @@ interface FileReport {
 function summarize(file: DraftChange, conflicts: boolean): FileReport {
 	const counts = new Map<string, HunkCount[]>();
 	const notes: string[] = [];
-	const { attribution } = file;
-	if (!attribution) {
+	if (file.whole) {
 		counts.set(UNRECORDED, []);
 		return { file, counts, conflicts: notes };
 	}
+	const attribution = lineAttribution(file);
 	for (const hunk of attribution.hunks) {
 		const line = hunk.workStart + 1;
 		const units = Map.groupBy(hunk.ops, op => op.by);
@@ -86,7 +82,7 @@ function summarize(file: DraftChange, conflicts: boolean): FileReport {
 			notes.push(`shared hunk :${line}: ${[...units.keys()].map(actor).join(", ")}`);
 		}
 		for (const [id, ops] of units) {
-			const unit = { line, ...countOps(file, ops), hint: ops[0].hint };
+			const unit = { line, ...countOps(file, attribution, ops) };
 			const list = counts.get(id);
 			if (list) list.push(unit);
 			else counts.set(id, [unit]);
@@ -150,18 +146,17 @@ function* fileRows(report: FileReport, staged: boolean, symbols: boolean, group?
 	const mode = file.headMode && file.mode && file.headMode !== file.mode ? ` mode ${file.headMode}→${file.mode}` : "";
 	const path = singleLine(file.path);
 	yield `${change} ${path}${mode}${staged ? " (staged)" : ""}${provenance(file)}`;
-	if (file.whole) yield `  whole ${file.whole}; no line attribution; possible user work`;
+	if (file.whole) yield `  whole ${file.whole.reason}; no line attribution; possible user work`;
 	for (const [id, hunks] of counts) {
 		if (group !== undefined && id !== group) continue;
-		for (const { line, added, removed, hint } of hunks) {
-			const timing = hint && !file.hint ? `; timing only: ${actor(hint)}/bash or eval` : "";
-			yield `  :${line} +${added} -${removed}${group === undefined ? ` ${actor(id)}` : ""}${timing}`;
+		for (const { line, added, removed } of hunks) {
+			yield `  :${line} +${added} -${removed}${group === undefined ? ` ${actor(id)}` : ""}`;
 		}
 	}
 	// Symbols and overlaps describe the whole file, not one actor's share.
 	if (group !== undefined && group !== counts.keys().next().value) return;
 	for (const conflict of conflicts) yield `  ${conflict}`;
-	if (symbols && file.attribution) {
+	if (symbols && !file.whole) {
 		for (const symbol of changedSymbols(file)) yield `  ${singleLine(symbol)}`;
 	}
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-soup/pi-agent-core";
 import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
 import { BUILTIN_TOOLS, type ToolSession } from "@oh-my-soup/pi-coding-agent/tools";
@@ -13,7 +14,7 @@ function sessionFor(dir: TempDir): ToolSession {
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
-		settings: Settings.isolated({ "bash.autoBackground.enabled": false }),
+		settings: Settings.isolated(),
 	};
 }
 
@@ -81,7 +82,7 @@ describe("contract", () => {
 
 	it("checks structural types, generic aliases, function variance and missing exports without running modules", async () => {
 		// Keep the fixture under the repo so the real installed tsrs package resolves.
-		await using dir = await TempDir.create("contract-types-");
+		await using dir = await TempDir.create(path.join(import.meta.dir, "contract-types-"));
 		const session = sessionFor(dir);
 		const bash = (await BUILTIN_TOOLS.bash(session)) ?? undefined;
 		session.getToolForEvalBridge = name => (name === "bash" ? bash : undefined);

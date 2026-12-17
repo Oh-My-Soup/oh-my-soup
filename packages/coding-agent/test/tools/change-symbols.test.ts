@@ -12,6 +12,7 @@ function change(head: string | null, work: string | null, path = "src/example.ts
 		work,
 		headMode: head === null ? null : "100644",
 		mode: work === null ? null : "100644",
+		counts: { added: 0, removed: 0 },
 		editors: [],
 		records: [],
 	};
@@ -113,6 +114,7 @@ describe("read-only draft inspection", () => {
 			files,
 			staged: [],
 			skipped: [],
+			journaled: false,
 		});
 		expect(draft.inspect()).toBe(files);
 		expect(changedSymbols(draft.inspect()[0]!)).toEqual(["+ constant a src/example.ts:1"]);
@@ -127,13 +129,14 @@ describe("read-only draft inspection", () => {
 		const root = await fs.realpath(dir.join("repo"));
 		expect(await readInspectionFile(root, "link/out.ts", 1024)).toBeUndefined();
 		const journal = new ChangeJournal(dir.join("artifacts"));
-		journal.recordChange({ agent: "Main", tool: "edit", path: dir.join("repo/a.ts"), before: null, after: "text" });
+		// A first write of an existing file stores its prior content as a base blob.
+		journal.recordChange({ agent: "Main", tool: "edit", path: dir.join("repo/a.ts"), before: "old", after: "text" });
 		const [record] = await journal.read(true);
-		if (record?.type !== "change" || !record.after) throw new Error("Expected a journaled write");
-		expect(await journal.blob(record.after, true)).toBe("text");
+		if (typeof record?.base !== "string") throw new Error("Expected a journaled base blob");
+		expect((await journal.snapshots([record], true))?.[0]?.after).toBe("text");
 		await fs.rename(dir.join("artifacts/blobs"), dir.join("detached"));
 		await fs.symlink(await fs.realpath(dir.join("detached")), dir.join("artifacts/blobs"), "junction");
-		expect(await journal.blob(record.after, true)).toBeUndefined();
-		expect(await journal.blob(`../../detached/${record.after}`, true)).toBeUndefined();
+		expect(await journal.snapshots([record], true)).toBeUndefined();
+		expect(await journal.snapshots([{ ...record, base: `../../detached/${record.base}` }], true)).toBeUndefined();
 	});
 });

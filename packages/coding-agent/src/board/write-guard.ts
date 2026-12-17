@@ -1,6 +1,6 @@
-import { shortenPath } from "@oh-my-soup/pi-tui/render/render-utils";
 import { logger, prompt } from "@oh-my-soup/pi-utils";
 import boardWriteBlocked from "../prompts/system/board-write-blocked.md" with { type: "text" };
+import { shortenPath } from "../utils/render-utils";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
 import { boardSessionFor, boardTurfEnforced } from "./client";

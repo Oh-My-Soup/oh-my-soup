@@ -280,12 +280,14 @@ describe("github copilot model limits mapping", () => {
 		expect(model?.maxTokens).toBe(16_000);
 	});
 
-	it("inherits bundled GPT-5.4 mini reasoning metadata during discovery", async () => {
+	// The bundle no longer ships Copilot's GPT-5.4 mini; Claude Haiku 4.5 is the
+	// bundled row that still carries a premium multiplier and an effort ladder.
+	it("inherits bundled Claude Haiku 4.5 reasoning metadata during discovery", async () => {
 		const { models } = await discoverCopilotModels({
 			data: [
 				{
-					id: "gpt-5.4-mini",
-					name: "GPT-5.4 mini",
+					id: "claude-haiku-4.5",
+					name: "Claude Haiku 4.5",
 					context_length: 400_000,
 					max_completion_tokens: 128_000,
 					capabilities: {
@@ -299,8 +301,8 @@ describe("github copilot model limits mapping", () => {
 			],
 		});
 
-		const model = models.find(candidate => candidate.id === "gpt-5.4-mini");
-		expect(model?.api).toBe("openai-responses");
+		const model = models.find(candidate => candidate.id === "claude-haiku-4.5");
+		expect(model?.api).toBe("anthropic-messages");
 		expect(model?.reasoning).toBe(true);
 		// max_context_window_tokens is the model window; max_prompt_tokens is only
 		// Copilot's prompt/summarization budget.
@@ -308,8 +310,8 @@ describe("github copilot model limits mapping", () => {
 		expect(model?.maxTokens).toBe(128_000);
 		expect(model?.premiumMultiplier).toBe(0.33);
 		expect(model?.thinking).toEqual({
-			mode: "effort",
-			efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
+			mode: "budget",
+			efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
 		});
 	});
 
@@ -346,8 +348,8 @@ describe("github copilot model limits mapping", () => {
 					JSON.stringify({
 						data: [
 							{
-								id: "gpt-5.4",
-								name: "GPT-5.4",
+								id: "gpt-5.2",
+								name: "GPT-5.2",
 								capabilities: {
 									limits: {
 										max_context_window_tokens: 400_000,
@@ -368,9 +370,9 @@ describe("github copilot model limits mapping", () => {
 				cacheDbPath: path.join(tempDir, "models.db"),
 			});
 			const { models } = await manager.refresh("online");
-			const model = models.find(candidate => candidate.id === "gpt-5.4");
+			const model = models.find(candidate => candidate.id === "gpt-5.2");
 
-			expect(getBundledModel("github-copilot", "gpt-5.4")?.contextWindow).toBe(272_000);
+			expect(getBundledModel("github-copilot", "gpt-5.2")?.contextWindow).toBe(272_000);
 			expect(model?.contextWindow).toBe(400_000);
 			expect(model?.maxTokens).toBe(128_000);
 			expect(model?.reasoning).toBe(true);
@@ -384,13 +386,13 @@ describe("github copilot model limits mapping", () => {
 		const { models } = await discoverCopilotModels({
 			data: [
 				{
-					id: "gpt-5.4",
-					name: "GPT-5.4",
+					id: "gpt-6-sol",
+					name: "GPT-6 Sol",
 				},
 			],
 		});
 
-		const model = models.find(candidate => candidate.id === "gpt-5.4");
+		const model = models.find(candidate => candidate.id === "gpt-6-sol");
 		// Should use the Copilot-specific bundled reference (272k after models.json fix),
 		// not the OpenAI global reference (1050k).
 		expect(model?.contextWindow).toBe(272_000);
@@ -480,7 +482,7 @@ describe("github copilot model limits mapping", () => {
 			}
 		});
 	}
-	it("drops cached Grok 4.5 context variants when the migration refresh fails", async () => {
+	it("drops cached Grok 4.6 completion routes when the migration refresh fails", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-copilot-grok-variant-cache-"));
 		const cacheDbPath = path.join(tempDir, "models.db");
 		const cacheProviderId = "github-copilot-grok-variant-cache-test";
@@ -490,10 +492,10 @@ describe("github copilot model limits mapping", () => {
 				cacheProviderId,
 				cacheDbPath,
 				fetchDynamicModels: async () => [
-					cachedCopilotCompletionModel("grok-4.5", "Grok 4.5"),
+					cachedCopilotCompletionModel("grok-4.6", "Grok 4.6"),
 					{
-						...cachedCopilotCompletionModel("grok-4.5-1m", "Grok 4.5 (1M)"),
-						requestModelId: "grok-4.5",
+						...cachedCopilotCompletionModel("grok-4.6-1m", "Grok 4.6 (1M)"),
+						requestModelId: "grok-4.6",
 						contextWindow: 500_000,
 					},
 				],
@@ -509,13 +511,12 @@ describe("github copilot model limits mapping", () => {
 			const { models } = await manager.refresh("online-if-uncached");
 
 			expect(fetchMock).toHaveBeenCalledTimes(2);
-			// The bundled catalog now ships a responses-route grok-4.5, so the id
-			// resurfaces from the bundle after the failed refresh. The migration
-			// contract is that the stale cached COMPLETIONS route never comes
-			// back — and the cached long-context variant has no bundled entry,
-			// so it stays dropped.
-			expect(models.find(candidate => candidate.id === "grok-4.5")?.api).toBe("openai-responses");
-			expect(models.find(candidate => candidate.id === "grok-4.5-1m")).toBeUndefined();
+			// The bundled catalog ships responses-route grok-4.6 and grok-4.6-1m
+			// rows, so both ids resurface from the bundle after the failed refresh.
+			// The migration contract is that neither stale cached COMPLETIONS
+			// route comes back.
+			expect(models.find(candidate => candidate.id === "grok-4.6")?.api).toBe("openai-responses");
+			expect(models.find(candidate => candidate.id === "grok-4.6-1m")?.api).toBe("openai-responses");
 		} finally {
 			await fs.rm(tempDir, { recursive: true, force: true });
 		}

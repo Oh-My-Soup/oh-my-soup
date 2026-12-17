@@ -1,11 +1,10 @@
-import type { KnownProvider } from "@oh-my-soup/pi-catalog";
 import { authProviders } from "@oh-my-soup/pi-catalog/compat/auth";
-import type { AuthProviderId, LoginProviderId } from "@oh-my-soup/pi-catalog/compat/auth-ids";
 import { agyFetch } from "../providers/agy-fetch";
 import { amazonBedrockTransport } from "./amazon-bedrock";
 import { bedrockMantleTransport } from "./bedrock-mantle";
 import { buildProviderDefinition, type ProviderTransport } from "./build";
 import { cloudflareAiGatewayTransport } from "./cloudflare-ai-gateway";
+import { kiroTransport } from "./kiro";
 import { museCodeTransport } from "./muse-code";
 import { snowflakeTransport } from "./snowflake";
 import type { ProviderDefinition } from "./types";
@@ -20,6 +19,7 @@ const TRANSPORTS: Record<string, ProviderTransport> = {
 	"bedrock-mantle": bedrockMantleTransport,
 	"google-antigravity": { fetch: agyFetch },
 	"cloudflare-ai-gateway": cloudflareAiGatewayTransport,
+	kiro: kiroTransport,
 	"muse-code": museCodeTransport,
 	snowflake: snowflakeTransport,
 };
@@ -28,9 +28,8 @@ const TRANSPORTS: Record<string, ProviderTransport> = {
  * The single per-provider list, derived from the compiled auth stratum
  * (`@oh-my-soup/pi-catalog` `rules/auth/*.kdl`) in `/login` display order.
  * Adding a provider = one new `auth/<id>.kdl` (plus a `TRANSPORTS` entry when
- * it shapes requests in code). Every legacy structure (`OAuthProvider` union,
- * env map, login list, refresh/login dispatch, CLI callback maps) derives
- * from this registry.
+ * it shapes requests in code). Every legacy structure (env map, login list,
+ * refresh/login dispatch, CLI callback maps) derives from this registry.
  */
 export const PROVIDER_REGISTRY: readonly ProviderDefinition[] = authProviders().map(policy =>
 	buildProviderDefinition(policy, TRANSPORTS[policy.id]),
@@ -41,13 +40,3 @@ const BY_ID: Record<string, ProviderDefinition> = Object.fromEntries(PROVIDER_RE
 export function getProviderDefinition(id: string): ProviderDefinition | undefined {
 	return BY_ID[id];
 }
-
-/** Compile-time completeness: every catalog chat-model provider must have an auth policy. */
-type _MissingCatalogProviders = Exclude<KnownProvider, AuthProviderId>;
-type _CheckRegistryComplete = _MissingCatalogProviders extends never
-	? true
-	: ["auth rules are missing catalog providers", _MissingCatalogProviders];
-true satisfies _CheckRegistryComplete;
-
-/** Loginable providers (those whose auth policy declares a `login` flow). */
-export type OAuthProviderUnion = LoginProviderId;

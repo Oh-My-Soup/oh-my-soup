@@ -16,7 +16,8 @@ import {
 } from "../src/hindsight/content";
 import { loadMnemopiConfig } from "../src/mnemopi/config";
 import { shutdownMnemopiEmbedClient } from "../src/mnemopi/embed-client";
-import { loadMnemopi, loadMnemopiCore, MnemopiSessionState, setMnemopiSessionState } from "../src/mnemopi/state";
+import { loadMnemopi, loadMnemopiCore } from "../src/mnemopi/module";
+import { MnemopiSessionState, setMnemopiSessionState } from "../src/mnemopi/state";
 import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
@@ -60,7 +61,7 @@ async function seed(state: MnemopiSessionState) {
 	);
 	const { transcript, messageCount } = prepareRetentionTranscript(archive, true);
 	if (!transcript) throw new Error("Empty archive transcript");
-	state.rememberScoped(transcript, {
+	await state.rememberScoped(transcript, {
 		source: "coding-agent-transcript",
 		scope: "bank",
 		memoryType: "episode",
@@ -100,7 +101,7 @@ async function seed(state: MnemopiSessionState) {
 	);
 
 	// Structured retain and surrounding prose share a source, but only the primary region is a belief.
-	state.rememberScoped(
+	await state.rememberScoped(
 		"The booking database primary is in Dublin. Restore drills must use an empty tenant and reconcile the seat ledger before reopening sales.",
 		{
 			source: "coding-agent-retain",
@@ -122,7 +123,7 @@ async function seed(state: MnemopiSessionState) {
 		"The staging release job reads the manifest from the annotated tag, not the branch tip. Retagging leaves the old package in the mirror.",
 		"During a seating plan import, normalize row labels to NFC before checking uniqueness. Combining accents otherwise create duplicate rows.",
 	]) {
-		state.rememberScoped(lesson, {
+		await state.rememberScoped(lesson, {
 			source: "coding-agent-learn",
 			scope: "bank",
 			memoryType: "fact",
@@ -292,7 +293,7 @@ try {
 				throw new Error(`--local needs a working cached local encoder (${model}); downloads disabled`);
 		}
 		await seed(state);
-		const [{ stats, beliefs }] = state.getScopedStats();
+		const [{ stats, beliefs }] = await state.getScopedStats();
 		const result = await measure(state);
 		console.log(JSON.stringify({ model, sources: stats.sources, beliefs, ...result }, null, 2));
 	} finally {

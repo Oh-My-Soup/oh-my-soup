@@ -1,6 +1,6 @@
 import type { ReadableStreamDefaultReader } from "node:stream/web";
 import { ptree } from "@oh-my-soup/pi-utils";
-import type { OutputSink } from "@oh-my-soup/pi-tui/tools/streaming-output";
+import type { OutputSink } from "../tools/streaming-output";
 import { getSshTargetIdentity, type SSHConnectionTarget } from "./connection-manager";
 import { quotePosixArgument } from "../utils/shell-quote";
 

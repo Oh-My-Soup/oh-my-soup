@@ -1,21 +1,59 @@
+import { PhononTts } from "@oh-my-soup/pi-natives";
+import { runFramedStdioWorker } from "../daemon/modules/speech-frames";
 import { errorText, replayCachedReady, sendLog } from "../subprocess/worker-runtime";
 import { resolveTinyModelDevicePreference } from "../tiny/device";
 import { resolveTinyModelDtypeOverride } from "../tiny/dtype";
-import { type KokoroTtsInstance, openKokoro } from "./kokoro";
-import { getTtsLocalModelSpec, resolveTtsSpeed, resolveTtsVoice, type TtsLocalModelKey } from "./models";
-import type { TtsTransport, TtsWorkerInbound } from "./tts-protocol";
+import { ensureTtsCheckpoint } from "./checkpoint";
+import { openKokoro } from "./kokoro";
+import {
+	getTtsLocalModelSpec,
+	type KokoroTtsModelSpec,
+	type PhononTtsModelSpec,
+	resolveTtsSpeed,
+	resolveTtsVoice,
+	type TtsLocalModelKey,
+	type TtsLocalModelSpec,
+	ttsDurationDelta,
+} from "./models";
+import type { TtsTransport, TtsWorkerInbound, TtsWorkerOutbound } from "./tts-protocol";
 
 const TTS_TASK = "text-to-speech";
 const ttsDevicePreference = resolveTinyModelDevicePreference();
 const ttsDtypeOverride = resolveTinyModelDtypeOverride();
 
-const models = new Map<TtsLocalModelKey, Promise<KokoroTtsInstance>>();
+/**
+ * Text budget of one Phonon streaming synthesis call after the first. Segments
+ * already queued are joined up to it so the model paces the sentences itself:
+ * spoken one by one, short sentences come out slower and each trails ~0.6 s of
+ * silence. ~400 chars is ~1 s of compute, short enough that playback of the
+ * previous chunk never drains.
+ */
+const BATCH_CHARS = 400;
+/** A segment that already ends its sentence (optionally inside closing quotes/brackets). */
+const SENTENCE_END_RE = /[.!?…]["'”’)\]]*$/;
+
+/** Per-request options: a voice the model ships and the resolved speaking rate. */
+interface SpeechRequest {
+	voice: string;
+	speed: number;
+}
+
+/** A loaded local TTS model, whichever engine runs it. */
+interface LoadedTts {
+	/** Whether streaming sessions join queued segments ({@link takeBatch}). */
+	readonly batches: boolean;
+	synthesize(text: string, request: SpeechRequest): Promise<{ pcm: Float32Array; sampleRate: number }>;
+}
+
+const models = new Map<TtsLocalModelKey, Promise<LoadedTts>>();
 let synthesizeQueue = Promise.resolve();
 
 /**
- * `stream-start` opens a session keyed by request id. Each `stream-push`
- * carries one speakable segment. The run loop synthesizes queued segments in
- * arrival order, waking via `wake` when idle.
+ * In-flight streaming sessions keyed by request id. A session is created on
+ * `stream-start` and torn down when its run loop finishes. Each `stream-push`
+ * carries one complete speakable segment (the parent's `SpeakableStream` does
+ * all splitting and normalization); segments queue here and the run loop
+ * synthesizes them in arrival order, waking via `wake` when idle.
  */
 interface StreamSession {
 	modelKey: TtsLocalModelKey;
@@ -30,36 +68,104 @@ interface StreamSession {
 }
 const streamSessions = new Map<string, StreamSession>();
 
-async function loadModel(
+function requireSpec(modelKey: TtsLocalModelKey): TtsLocalModelSpec {
+	const spec = getTtsLocalModelSpec(modelKey);
+	if (!spec) throw new Error(`Unknown local TTS model: ${modelKey}`);
+	return spec;
+}
+
+function speechRequest(
+	modelKey: TtsLocalModelKey,
+	voice: string | undefined,
+	speed: number | undefined,
+): SpeechRequest {
+	requireSpec(modelKey);
+	return { voice: resolveTtsVoice(modelKey, voice), speed: resolveTtsSpeed(speed) };
+}
+
+/** Kokoro on the OMS kernels: the native Vulkan/CPU engine with the configured dtype. */
+async function loadKokoro(
+	spec: KokoroTtsModelSpec,
 	modelKey: TtsLocalModelKey,
 	transport: TtsTransport,
 	requestId: string,
-): Promise<KokoroTtsInstance> {
-	const spec = getTtsLocalModelSpec(modelKey);
-	if (!spec) throw new Error(`Unknown local TTS model: ${modelKey}`);
-	const cached = replayCachedReady(models, modelKey, transport, requestId, TTS_TASK, spec.repo);
-	if (cached) return cached;
-
-	const startedAt = performance.now();
+): Promise<LoadedTts> {
 	// MLX is a text-only backend. Speech uses the native Vulkan/CPU engine.
 	const device = ttsDevicePreference.device === "mlx" ? "auto" : ttsDevicePreference.device;
 	const dtype = ttsDtypeOverride ?? spec.dtype;
-	const loaded = openKokoro(spec.repo, device, dtype, event =>
+	const model = await openKokoro(spec.repo, device, dtype, event =>
 		transport.send({ type: "progress", id: requestId, event: { ...event, modelKey } }),
-	).then(
+	);
+	sendLog(transport, "debug", "tts: kokoro engine opened", {
+		modelKey,
+		repo: spec.repo,
+		device: model.device,
+		requestedDevice: ttsDevicePreference.device,
+		dtype,
+	});
+	return {
+		batches: false,
+		async synthesize(text, { voice, speed }) {
+			const output = await model.generate(text, { voice, speed });
+			return { pcm: output.audio, sampleRate: output.sampling_rate };
+		},
+	};
+}
+
+/** Phonon through the native binding: install the pinned checkpoint (streaming per-file byte progress), then load it. */
+async function loadPhonon(
+	spec: PhononTtsModelSpec,
+	modelKey: TtsLocalModelKey,
+	transport: TtsTransport,
+	requestId: string,
+): Promise<LoadedTts> {
+	const dir = await ensureTtsCheckpoint(spec, ({ target, loaded, size }) =>
+		transport.send({
+			type: "progress",
+			id: requestId,
+			event: {
+				modelKey,
+				status: loaded === 0 ? "download" : "progress",
+				file: target,
+				loaded,
+				total: size,
+				progress: (loaded / size) * 100,
+			},
+		}),
+	);
+	const model = await PhononTts.load(dir);
+	sendLog(transport, "debug", "tts: phonon engine opened", { modelKey, voices: model.voices.length });
+	return {
+		batches: true,
+		async synthesize(text, { voice, speed }) {
+			const pcm = await model.synthesize(text, { voice, durationDelta: ttsDurationDelta(spec, speed) });
+			return { pcm, sampleRate: model.sampleRate };
+		},
+	};
+}
+
+/** Load (first use downloads) the model through its engine; memoized per model. */
+function loadModel(modelKey: TtsLocalModelKey, transport: TtsTransport, requestId: string): Promise<LoadedTts> {
+	const spec = requireSpec(modelKey);
+	const cached = replayCachedReady(models, modelKey, transport, requestId, TTS_TASK, spec.label);
+	if (cached) return cached;
+
+	const startedAt = performance.now();
+	const opening =
+		spec.engine === "kokoro"
+			? loadKokoro(spec, modelKey, transport, requestId)
+			: loadPhonon(spec, modelKey, transport, requestId);
+	const loaded = opening.then(
 		model => {
 			sendLog(transport, "debug", "tts: local model loaded", {
 				modelKey,
-				repo: spec.repo,
-				device: model.device,
-				requestedDevice: ttsDevicePreference.device,
-				dtype,
+				engine: spec.engine,
 				elapsedMs: Math.round(performance.now() - startedAt),
 			});
 			transport.send({
 				type: "progress",
 				id: requestId,
-				event: { modelKey, status: "ready", task: TTS_TASK, model: spec.repo },
+				event: { modelKey, status: "ready", task: TTS_TASK, model: spec.label },
 			});
 			return model;
 		},
@@ -70,22 +176,6 @@ async function loadModel(
 	);
 	models.set(modelKey, loaded);
 	return loaded;
-}
-
-async function synthesize(
-	transport: TtsTransport,
-	requestId: string,
-	modelKey: TtsLocalModelKey,
-	text: string,
-	voice: string | undefined,
-	speed: number | undefined,
-): Promise<{ pcm: Float32Array; sampleRate: number }> {
-	const synthesizer = await loadModel(modelKey, transport, requestId);
-	const output = await synthesizer.generate(text, {
-		voice: resolveTtsVoice(modelKey, voice),
-		speed: resolveTtsSpeed(speed),
-	});
-	return { pcm: output.audio, sampleRate: output.sampling_rate };
 }
 
 function enqueueRequest(
@@ -112,14 +202,9 @@ async function handleQueuedRequest(
 			transport.send({ type: "downloaded", id: request.id });
 			return;
 		}
-		const { pcm, sampleRate } = await synthesize(
-			transport,
-			request.id,
-			request.modelKey,
-			request.text,
-			request.voice,
-			request.speed,
-		);
+		const options = speechRequest(request.modelKey, request.voice, request.speed);
+		const model = await loadModel(request.modelKey, transport, request.id);
+		const { pcm, sampleRate } = await model.synthesize(request.text, options);
 		transport.send({ type: "audio", id: request.id, pcm, sampleRate });
 	} catch (error) {
 		transport.send({ type: "error", id: request.id, error: errorText(error) });
@@ -127,20 +212,34 @@ async function handleQueuedRequest(
 }
 
 /**
+ * Take the next synthesis input off `queue`: the first segment of a session
+ * alone (fastest first audio), later ones joined with every queued segment that
+ * fits {@link BATCH_CHARS}. A joined segment without sentence-final punctuation
+ * (a list item or heading cut at a newline) gets a full stop, so the boundary
+ * is still spoken as one.
+ */
+function takeBatch(queue: string[], first: string, spoke: boolean): string {
+	let batch = first;
+	while (spoke && queue.length > 0 && batch.length + queue[0]!.length < BATCH_CHARS) {
+		batch = `${SENTENCE_END_RE.test(batch) ? batch : `${batch}.`} ${queue.shift()}`;
+	}
+	return batch;
+}
+
+/**
  * Drive one streaming session to completion: load the model, then synthesize
- * each queued segment in arrival order — one `audio-chunk` per segment,
- * followed by a single `stream-done`. Chunk sends are drained before the next
- * segment's inference (see the comment at the send site). Serialized through
+ * queued segments in arrival order (batched by {@link takeBatch} where the
+ * engine paces sentences itself) — one `audio-chunk` per synthesis call,
+ * followed by a single `stream-done`. Serialized through
  * {@link synthesizeQueue} so it never interleaves model access with a batch
  * synthesize/download.
  */
 async function runStreamSession(transport: TtsTransport, id: string, session: StreamSession): Promise<void> {
 	try {
 		if (session.cancelled) return;
-		const synthesizer = await loadModel(session.modelKey, transport, id);
+		const options = speechRequest(session.modelKey, session.voice, session.speed);
+		const model = await loadModel(session.modelKey, transport, id);
 		if (session.cancelled) return;
-		const voice = resolveTtsVoice(session.modelKey, session.voice);
-		const speed = resolveTtsSpeed(session.speed);
 		let index = 0;
 		while (!session.cancelled) {
 			const segment = session.queue.shift();
@@ -156,16 +255,19 @@ async function runStreamSession(transport: TtsTransport, id: string, session: St
 				await promise;
 				continue;
 			}
-			const output = await synthesizer.generate(segment, { voice, speed });
+			const text = model.batches ? takeBatch(session.queue, segment, index > 0) : segment;
+			const { pcm, sampleRate } = await model.synthesize(text, options);
 			if (session.cancelled) break;
-			// Drain IPC before the next synchronous inference so playback starts immediately.
+			if (pcm.length === 0) continue;
+			// Drain each chunk before the next segment so playback starts on the
+			// first segment instead of after a burst at the end of the session.
 			await transport.sendAndFlush({
 				type: "audio-chunk",
 				id,
 				index: index++,
-				text: segment,
-				pcm: output.audio,
-				sampleRate: output.sampling_rate,
+				text,
+				pcm,
+				sampleRate,
 			});
 		}
 		if (!session.cancelled) transport.send({ type: "stream-done", id });
@@ -249,4 +351,9 @@ export function startTtsWorker(transport: TtsTransport): void {
 				return;
 		}
 	});
+}
+
+/** Process entry of `__oms_worker_tts`: serve the daemon `speech` module over stdio frames. */
+export function runTtsWorker(): Promise<void> {
+	return runFramedStdioWorker<TtsWorkerInbound, TtsWorkerOutbound>(startTtsWorker);
 }

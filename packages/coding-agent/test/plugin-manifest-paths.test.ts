@@ -1,76 +1,58 @@
-import { describe, expect, it } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
+import { expect, it } from "bun:test";
 import {
 	resolvePluginExtensionPaths,
 	resolvePluginManifestEntries,
 	resolvePluginToolPaths,
 } from "@oh-my-soup/pi-coding-agent/extensibility/plugins/loader";
 import type { InstalledPlugin, PluginManifest } from "@oh-my-soup/pi-coding-agent/extensibility/plugins/types";
-import { removeSyncWithRetries } from "@oh-my-soup/pi-utils";
+import { TempDir } from "@oh-my-soup/pi-utils";
 
-function makePlugin(pluginPath: string, manifest: PluginManifest): InstalledPlugin {
+function plugin(dir: TempDir, entries: Partial<PluginManifest>): InstalledPlugin {
+	const name = "fixture-plugin";
+	const version = "1.0.0";
 	return {
-		name: "fixture-plugin",
-		version: "1.0.0",
-		path: pluginPath,
-		manifest,
+		name,
+		version,
+		path: dir.path(),
+		manifest: { name, version, ...entries },
 		enabledFeatures: null,
 		enabled: true,
 	};
 }
 
-describe("plugin manifest path resolution", () => {
-	it("resolves a directory tools entry to its index, not the oms.extensions modules", () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oms-manifest-paths-"));
-		try {
-			// The package declares both extensions and a directory-based tool entry.
-			// `oms.extensions` and the sub-extension scan are extensions-specific and
-			// must not hijack the `tools: "."` directory entry (regression: the shared
-			// directory resolver returned the extension module for every key).
-			fs.writeFileSync(
-				path.join(dir, "package.json"),
-				JSON.stringify({ name: "fixture-plugin", version: "1.0.0", oms: { extensions: ["./ext.ts"], tools: "." } }),
-			);
-			fs.writeFileSync(path.join(dir, "index.ts"), "export default {};");
-			fs.writeFileSync(path.join(dir, "ext.ts"), "export default function () {};");
-			const plugin = makePlugin(dir, {
-				name: "fixture-plugin",
-				version: "1.0.0",
-				extensions: ["./ext.ts"],
-				tools: ".",
-			});
+it("uses a tools directory's index instead of the declared extension modules", async () => {
+	using dir = TempDir.createSync("oms-manifest-paths-");
+	const entries = { extensions: ["./ext.ts"], tools: "." };
+	await Bun.write(
+		dir.join("package.json"),
+		JSON.stringify({ name: "fixture-plugin", version: "1.0.0", oms: entries }),
+	);
+	await Bun.write(dir.join("index.ts"), "export default {};");
+	await Bun.write(dir.join("ext.ts"), "export default function () {};");
+	const installed = plugin(dir, entries);
+	expect(resolvePluginToolPaths(installed)).toEqual([dir.join("index.ts")]);
+	expect(resolvePluginExtensionPaths(installed)).toEqual([dir.join("ext.ts")]);
+});
 
-			expect(resolvePluginToolPaths(plugin)).toEqual([path.join(dir, "index.ts")]);
-			expect(resolvePluginExtensionPaths(plugin)).toEqual([path.join(dir, "ext.ts")]);
-		} finally {
-			removeSyncWithRetries(dir);
-		}
-	});
+it("reports invalid manifest entries without aborting valid sibling resolution (#19569)", async () => {
+	using dir = TempDir.createSync("oms-manifest-paths-");
+	await Bun.write(dir.join("index.js"), "export default function () {};");
+	const installed = plugin(dir, { extensions: [{ path: "./index.js" }, null, "./index.js"] as unknown as string[] });
+	expect(resolvePluginManifestEntries(installed, "extensions")).toEqual([
+		{ entry: '{"path":"./index.js"}', resolvedPath: null },
+		{ entry: "null", resolvedPath: null },
+		{ entry: "./index.js", resolvedPath: dir.join("index.js") },
+	]);
+	expect(resolvePluginExtensionPaths(installed)).toEqual([dir.join("index.js")]);
+});
 
-	it("reports an unresolved extension directory whose authoritative manifest entries are missing", () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oms-manifest-paths-"));
-		try {
-			const extensionsDir = path.join(dir, "extensions");
-			fs.mkdirSync(extensionsDir);
-			fs.writeFileSync(
-				path.join(extensionsDir, "package.json"),
-				JSON.stringify({ oms: { extensions: ["./missing.ts"] } }),
-			);
-			fs.writeFileSync(path.join(extensionsDir, "index.ts"), "export default function () {};");
-			const plugin = makePlugin(dir, {
-				name: "fixture-plugin",
-				version: "1.0.0",
-				extensions: ["./extensions"],
-			});
-
-			expect(resolvePluginManifestEntries(plugin, "extensions")).toEqual([
-				{ entry: "./extensions", resolvedPath: null },
-			]);
-			expect(resolvePluginExtensionPaths(plugin)).toEqual([]);
-		} finally {
-			removeSyncWithRetries(dir);
-		}
-	});
+it("does not fall back to an index when authoritative extension entries are missing", async () => {
+	using dir = TempDir.createSync("oms-manifest-paths-");
+	await Bun.write(dir.join("extensions", "package.json"), JSON.stringify({ oms: { extensions: ["./missing.ts"] } }));
+	await Bun.write(dir.join("extensions", "index.ts"), "export default function () {};");
+	const installed = plugin(dir, { extensions: ["./extensions"] });
+	expect(resolvePluginManifestEntries(installed, "extensions")).toEqual([
+		{ entry: "./extensions", resolvedPath: null },
+	]);
+	expect(resolvePluginExtensionPaths(installed)).toEqual([]);
 });

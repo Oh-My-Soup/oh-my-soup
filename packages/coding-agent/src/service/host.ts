@@ -7,7 +7,7 @@ import { PtySession } from "@oh-my-soup/pi-natives";
 import { getActiveProfile } from "@oh-my-soup/pi-utils/dirs";
 import { TerminalQueryResponder } from "@oh-my-soup/pi-utils/vterm";
 import * as postmortem from "@oh-my-soup/pi-utils/postmortem";
-import { canonicalProjectDir } from "../launch/paths";
+import { canonicalProjectDir } from "../daemon/paths";
 import { resolveCliEntryCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import { probeEndpoint } from "./endpoint";
 import type { LiveServiceSession } from "./control";

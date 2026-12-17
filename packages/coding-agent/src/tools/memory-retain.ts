@@ -2,17 +2,17 @@ import * as path from "node:path";
 import { type } from "@oh-my-soup/omstype";
 import type { AgentTool, AgentToolResult } from "@oh-my-soup/pi-agent-core";
 import type { BeliefClaim } from "@oh-my-soup/pi-mnemopi/core/beliefs";
-import type { MemoryRetainDetails } from "@oh-my-soup/pi-tui/tools/memory";
-import { isRecord, prompt, withLoopPhase } from "@oh-my-soup/pi-utils";
-import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config";
+import { formatCount, isRecord, prompt } from "@oh-my-soup/pi-utils";
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { evidenceDigest } from "../mnemopi/evidence";
 import { cfgMnemopiContradictionMode } from "../mnemopi/settings";
 import retainDescription from "../prompts/tools/retain.md" with { type: "text" };
 import type { ToolSession } from ".";
+import type { MemoryRetainDetails } from "./details/memory";
+import { hasRecallBackend, requireHindsight, requireMnemopi } from "./memory-tool-support";
 
-const itemFields = {
+const retainItem = {
 	content: type("string").describe("information to remember"),
 	"context?": type("string").describe("source context"),
 };
@@ -36,22 +36,22 @@ const beliefSchema = type({
 });
 const beliefFields = { "belief?": beliefSchema, "+": "reject" } as const;
 const memoryRetainSchemaBase = type({
-	items: type(itemFields).array().atLeastLength(1).describe("memories to retain"),
+	items: type(retainItem).array().atLeastLength(1).describe("memories to retain"),
 });
 const memoryRetainSchemaWithScope = type({
-	items: type({ ...itemFields, ...scopeFields })
+	items: type({ ...retainItem, ...scopeFields })
 		.array()
 		.atLeastLength(1)
 		.describe("memories to retain"),
 });
 const projectBeliefSchema = type({
-	items: type({ ...itemFields, ...beliefFields })
+	items: type({ ...retainItem, ...beliefFields })
 		.array()
 		.atLeastLength(1)
 		.describe("memories to retain"),
 });
 const scopedBeliefSchema = type({
-	items: type({ ...itemFields, ...scopeFields, ...beliefFields })
+	items: type({ ...retainItem, ...scopeFields, ...beliefFields })
 		.array()
 		.atLeastLength(1)
 		.describe("memories to retain"),
@@ -121,104 +121,75 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): MemoryRetainTool | null {
-		const backend = cfgMemoryBackend.get(session.settings);
-		if (backend !== "hindsight" && backend !== "mnemopi") return null;
-		if (backend === "hindsight" && !isHindsightConfigured(loadHindsightConfig(session.settings))) return null;
-		return new MemoryRetainTool(session);
+		return hasRecallBackend(session) ? new MemoryRetainTool(session) : null;
 	}
 
 	async execute(toolCallId: string, params: MemoryRetainParams): Promise<AgentToolResult<MemoryRetainDetails>> {
-		const backend = cfgMemoryBackend.get(this.session.settings);
-		const beliefs = this.#beliefsEnabled;
-		if (params.items.some(item => item.belief !== undefined)) {
-			if (!beliefs) throw new Error("Structured beliefs require Mnemopi contradiction mode shadow or active.");
+		const { items } = params;
+		const count = items.length;
+		const anyGlobal = items.some(item => item.scope === "global");
+		if (items.some(item => item.belief !== undefined)) {
+			if (!this.#beliefsEnabled) {
+				throw new Error("Structured beliefs require Mnemopi contradiction mode shadow or active.");
+			}
 			if (!this.parameters.allows(params)) throw new Error("Invalid retain item or belief fields.");
-			if (params.items.some(item => item.scope === "global" && item.belief?.evidencePath !== undefined)) {
+			if (items.some(item => item.scope === "global" && item.belief?.evidencePath !== undefined)) {
 				throw new Error("A global belief cannot depend on a project evidencePath.");
 			}
 		}
-		if (backend === "mnemopi") {
-			const state = this.session.getMnemopiSessionState?.();
-			if (!state) {
-				throw new Error("Mnemopi backend is not initialised for this session.");
-			}
-			return withLoopPhase("mnemopi.retain", async () => {
-				// Resolve the global bank first, so an unsupported scoping mode rejects the batch before any item is stored.
-				const globalTarget = params.items.some(item => item.scope === "global")
-					? state.getGlobalRetainTarget()
-					: undefined;
-
-				// A failed write stored nothing. Stop there and say why, and what the batch
-				// kept, so the caller retries only what failed instead of trusting a
-				// success count.
-				const storedIds: string[] = [];
-				for (const [index, item] of params.items.entries()) {
-					let id: string;
-					try {
-						const cwd = state.session.sessionManager.getCwd();
-						const belief = item.belief ? await prepareBelief(this.session, cwd, item.belief) : undefined;
-						id = state.rememberScoped(
-							item.content,
-							{
-								source: "coding-agent-retain",
-								importance: 0.75,
-								metadata: {
-									session_id: state.sessionId,
-									cwd,
-									context: item.context ?? null,
-									tool: "retain",
-									...(belief && { belief }),
-									...(item.scope === "global" ? { beliefGlobal: true } : { rewardProject: true }),
-								},
-								scope: "bank",
-								extract: true,
-								extractEntities: true,
-								veracity: "tool",
-								memoryType: "fact",
+		if (cfgMemoryBackend.get(this.session.settings) === "mnemopi") {
+			const state = requireMnemopi(this.session);
+			// Resolve the global bank first, so an unsupported scoping mode rejects the batch before any item is stored.
+			const globalTarget = anyGlobal ? state.getGlobalRetainTarget() : undefined;
+			// A failed write stored nothing. Stop there and say why, and what the batch kept, so the caller retries
+			// only what failed instead of trusting a success count.
+			const storedIds: string[] = [];
+			for (const [index, item] of items.entries()) {
+				try {
+					const cwd = state.session.sessionManager.getCwd();
+					const belief = item.belief ? await prepareBelief(this.session, cwd, item.belief) : undefined;
+					const id = await state.rememberScoped(
+						item.content,
+						{
+							source: "coding-agent-retain",
+							importance: 0.75,
+							metadata: {
+								session_id: state.sessionId,
+								cwd,
+								context: item.context ?? null,
+								tool: "retain",
+								...(belief && { belief }),
+								...(item.scope === "global" ? { beliefGlobal: true } : { rewardProject: true }),
 							},
-							item.scope === "global" ? globalTarget : undefined,
-						);
-					} catch (error) {
-						const reason = error instanceof Error ? error.message : String(error);
-						const kept =
-							storedIds.length === 0
-								? "Nothing was stored."
-								: `Stored before the failure and kept: ${storedIds.map((storedId, storedIndex) => `item ${storedIndex + 1} (id ${storedId})`).join(", ")}.`;
-						const untried = index + 1 < params.items.length ? " Later items were not attempted." : "";
-						throw new Error(
-							`Mnemopi did not store item ${index + 1} of ${params.items.length}: ${reason}. ${kept}${untried}`,
-							{ cause: error },
-						);
-					}
+							scope: "bank",
+							extract: true,
+							extractEntities: true,
+							veracity: "tool",
+							memoryType: "fact",
+						},
+						item.scope === "global" ? globalTarget : undefined,
+					);
 					storedIds.push(id);
+				} catch (error) {
+					const reason = error instanceof Error ? error.message : String(error);
+					const kept =
+						storedIds.length === 0
+							? "Nothing was stored."
+							: `Stored before the failure and kept: ${storedIds.map((id, i) => `item ${i + 1} (id ${id})`).join(", ")}.`;
+					const untried = index + 1 < count ? " Later items were not attempted." : "";
+					throw new Error(`Mnemopi did not store item ${index + 1} of ${count}: ${reason}. ${kept}${untried}`, {
+						cause: error,
+					});
 				}
-
-				const count = params.items.length;
-				const noun = count === 1 ? "memory" : "memories";
-				return {
-					content: [{ type: "text", text: `${count} ${noun} stored.` }],
-					details: { count },
-				};
-			});
+			}
+			return { content: [{ type: "text", text: `${formatCount("memory", count)} stored.` }], details: { count } };
 		}
 
-		const state = this.session.getHindsightSessionState?.();
-		if (!state) {
-			throw new Error("Hindsight backend is not initialised for this session.");
-		}
+		const state = requireHindsight(this.session);
 		// Check before queueing anything, so a disabled or unsupported global scope rejects the whole batch.
-		if (params.items.some(item => item.scope === "global")) {
-			state.assertGlobalRetainAvailable();
-		}
-
+		if (anyGlobal) state.assertGlobalRetainAvailable();
 		// Acknowledge only once the whole call is on disk; delivery happens on a later flush.
-		await state.enqueueRetain(toolCallId, params.items);
-
-		const count = params.items.length;
-		const noun = count === 1 ? "memory" : "memories";
-		return {
-			content: [{ type: "text", text: `${count} ${noun} queued.` }],
-			details: { count },
-		};
+		await state.enqueueRetain(toolCallId, items);
+		return { content: [{ type: "text", text: `${formatCount("memory", count)} queued.` }], details: { count } };
 	}
 }

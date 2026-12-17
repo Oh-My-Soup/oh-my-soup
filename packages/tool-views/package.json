@@ -29,6 +29,7 @@
 		"@oh-my-soup/pi-utils": "catalog:",
 		"@oh-my-soup/pi-wire": "catalog:",
 		"katex": "catalog:",
+		"lucide-react": "catalog:",
 		"react": "catalog:",
 		"react-dom": "catalog:"
 	},

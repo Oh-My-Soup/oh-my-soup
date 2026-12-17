@@ -1,7 +1,9 @@
 <system-reminder>
-{{#if forced}}Before substantive work, call `{{toolRefs.beads}}` first to prime and inspect durable Beads work.{{else}}Before choosing substantive work, prime and inspect durable Beads work with `{{toolRefs.beads}}`.{{/if}}
-{{#if hasClaims}}
+{% if forced %}Before substantive work, call `{{toolRefs.beads}}` first to prime and inspect durable Beads work.{% else %}Before choosing substantive work, prime and inspect durable Beads work with `{{toolRefs.beads}}`.{% endif %}
+{% if hasClaims %}
 This session currently holds:
-{{#each claims}}- `{{id}}` — {{title}}
-{{/each}}{{/if}}
+{% for claim in claims %}
+- `{{claim.id}}` — {{claim.title}}
+{% endfor %}
+{% endif %}
 </system-reminder>

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { Message, Usage } from "@oh-my-soup/pi-ai";
 import { type Dialect, getDialectDefinition } from "@oh-my-soup/pi-ai/dialect";
+import { userMessage } from "./helpers/uai7";
 
 function usage(): Usage {
 	return {
@@ -14,7 +15,7 @@ function usage(): Usage {
 }
 
 const messages: Message[] = [
-	{ role: "user", content: "Find pi", timestamp: 1 },
+	userMessage("Find pi", 1),
 	{
 		role: "assistant",
 		content: [
@@ -100,6 +101,7 @@ describe("dialect transcript rendering", () => {
 
 		expect(new Set(outputs).size).toBe(outputs.length);
 	});
+
 	it("does not double-wrap thinking blocks already stored with literal envelopes", () => {
 		const wrapped: Message[] = [
 			{

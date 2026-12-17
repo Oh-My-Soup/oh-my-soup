@@ -1,11 +1,13 @@
 import { slangLibraryPath } from "@oh-my-soup/pi-mnemopi/core/slang-path";
+import { errorMessage } from "@oh-my-soup/pi-utils";
+import { runFramedStdioWorker } from "../daemon/modules/speech-frames";
 import { modelFile, type ModelProgress } from "../inference/checkpoint";
-import { errorMessage, errorText, replayCachedReady, sendLog } from "../subprocess/worker-runtime";
+import { errorText, replayCachedReady, sendLog } from "../subprocess/worker-runtime";
 import { resolveTinyModelDevicePreference, type TinyNativeDevice } from "../tiny/device";
 import { resolveTinyModelDtypeOverride } from "../tiny/dtype";
-import type { SttTransport, SttWorkerInbound } from "./asr-protocol";
+import type { SttTransport, SttWorkerInbound, SttWorkerOutbound } from "./asr-protocol";
 import { type EndpointerEvent, StreamEndpointer } from "./endpointer";
-import { getSttModelSpec, type SttModel, type SttModelKey, type TransducerSttModelSpec } from "./models";
+import { getSttModelSpec, type SttModel, type SttModelKey } from "./models";
 import type { OnlineRecognizer, OnlineStream } from "./recognizer-types";
 import { openSpeechRecognizer, type SpeechRecognizer } from "./vulkan/recognizer";
 import { openWhisper, type WhisperRecognizer } from "./whisper";
@@ -45,10 +47,11 @@ function localModelDevice(): TinyNativeDevice {
 }
 
 async function openTransducer(
-	spec: TransducerSttModelSpec,
+	spec: Extract<SttModel, { engine: "transducer" }>,
 	device: TinyNativeDevice,
 	progress: ModelProgress,
 	transport: SttTransport,
+	requestId: string,
 ): Promise<SpeechRecognizer> {
 	const { repo, files } = spec;
 	const paths = {
@@ -71,12 +74,25 @@ async function openTransducer(
 				repo,
 				error: errorMessage(error),
 			});
+			transport.send({
+				type: "device_fallback",
+				id: requestId,
+				modelKey: spec.key,
+				device: "vulkan",
+				fallbackDevice: "cpu",
+				error: errorMessage(error),
+			});
 		}
 	}
 	return openSpeechRecognizer(paths, online, "cpu");
 }
 
-async function openModel(spec: SttModel, transport: SttTransport, progress: ModelProgress): Promise<LoadedModel> {
+async function openModel(
+	spec: SttModel,
+	transport: SttTransport,
+	requestId: string,
+	progress: ModelProgress,
+): Promise<LoadedModel> {
 	const { key: modelKey, repo, engine } = spec;
 	const device = localModelDevice();
 	const startedAt = performance.now();
@@ -94,7 +110,7 @@ async function openModel(spec: SttModel, transport: SttTransport, progress: Mode
 		});
 		return { engine, recognizer };
 	}
-	const model = await openTransducer(spec, device, progress, transport);
+	const model = await openTransducer(spec, device, progress, transport, requestId);
 	sendLog(transport, "debug", "stt: local model loaded", {
 		modelKey,
 		repo,
@@ -114,7 +130,7 @@ async function loadModel(modelKey: SttModelKey, transport: SttTransport, request
 
 	const progress: ModelProgress = event =>
 		transport.send({ type: "progress", id: requestId, event: { ...event, modelKey } });
-	const loaded = openModel(spec, transport, progress).then(
+	const loaded = openModel(spec, transport, requestId, progress).then(
 		model => {
 			progress({ status: "ready", task: ASR_TASK, model: spec.repo });
 			return model;
@@ -429,4 +445,9 @@ export function startSttWorker(transport: SttTransport): void {
 				return;
 		}
 	});
+}
+
+/** Process entry of `__oms_worker_stt`: serve the daemon `speech` module over stdio frames. */
+export function runSttWorker(): Promise<void> {
+	return runFramedStdioWorker<SttWorkerInbound, SttWorkerOutbound>(startSttWorker);
 }

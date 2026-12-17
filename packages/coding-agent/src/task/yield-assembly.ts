@@ -1,6 +1,6 @@
 /** Derives per-label output-schema section shapes for incremental yield assembly. */
 import { dereferenceJsonSchema } from "@oh-my-soup/pi-ai/utils/schema";
-import type { YieldSectionShapes } from "@oh-my-soup/pi-tui/tools/task-yield-assembly";
+import type { YieldSectionShapes } from "./yield-sections";
 import { isRecord } from "@oh-my-soup/pi-utils";
 import { buildOutputValidator } from "../tools/output-schema-validator";
 

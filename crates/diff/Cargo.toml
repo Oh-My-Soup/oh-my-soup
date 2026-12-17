@@ -1,0 +1,18 @@
+[package]
+name = "oms-diff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+xutf.workspace = true
+
+[target.'cfg(all(any(target_os = "windows", target_os = "linux"), target_endian = "little"))'.dependencies]
+anyhow.workspace = true
+oms-vulkan.workspace = true

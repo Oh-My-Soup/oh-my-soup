@@ -15,7 +15,7 @@ import { createMockModel } from "@oh-my-soup/pi-ai/providers/mock";
 import type { CollabGuestLink } from "@oh-my-soup/pi-coding-agent/collab/guest";
 import { ModelRegistry } from "@oh-my-soup/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-soup/pi-coding-agent/config/settings";
-import type { ExtensionAPI, ExtensionUIContext } from "@oh-my-soup/pi-coding-agent/extensibility/extensions";
+import type { ExtensionAPI } from "@oh-my-soup/pi-coding-agent/extensibility/extensions";
 import { GuestLifecycleEmitter } from "@oh-my-soup/pi-coding-agent/extensibility/extensions/lifecycle-mirror";
 import {
 	ExtensionRuntime,
@@ -37,7 +37,7 @@ describe("collab guest extension turn guard", () => {
 	let session: AgentSession | undefined;
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-guest-ext-turn-guard-");
+		tempDir = TempDir.createSync("pi-guest-ext-turn-guard-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 	});
 
@@ -106,13 +106,14 @@ describe("collab guest extension turn guard", () => {
 			showError: (message: string) => errors.push(message),
 			syncComposerShape: () => {},
 			syncExtensionLinks: () => {},
+			setToolUIContext: () => {},
 		} as unknown as InteractiveModeContext;
-		new ExtensionUiController(ctx).initializeHookRunner({} as ExtensionUIContext, false);
+		await new ExtensionUiController(ctx).initHooksAndCustomTools();
 
 		const mirror = new GuestLifecycleEmitter();
 		const mirrorHostRun = async (): Promise<void> => {
 			mirror.emit(runner, { type: "agent_start" });
-			mirror.emit(runner, { type: "agent_end", messages: [], isTerminal: true });
+			mirror.emit(runner, { type: "agent_end", messages: [] });
 			await handled.promise;
 			// Every turn-starting action is admitted synchronously; wait for any
 			// admitted one to dispatch and its turn to finish.

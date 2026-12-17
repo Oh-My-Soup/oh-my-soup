@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { extractEmbeddedAddons, prepareNativeVersionDir } from "@oh-my-soup/pi-natives/loader-state";
+import { embeddedAddonPath, extractEmbeddedAddon } from "@oh-my-soup/pi-natives/loader-state";
 import { getNativesDir } from "@oh-my-soup/pi-utils/dirs";
 import { isCompiledBinary } from "@oh-my-soup/pi-utils/env";
 import { TempDir } from "@oh-my-soup/pi-utils/temp";
@@ -31,13 +31,12 @@ export interface AgyFetchHandle {
 
 function defaultExecutable(): string {
 	if (embeddedAgyTransport) {
-		const directory = path.join(getNativesDir(), "agy", embeddedAgyTransport.sha256);
-		prepareNativeVersionDir(directory);
-		extractEmbeddedAddons({
-			targetDir: directory,
-			files: [{ ...embeddedAgyTransport, variant: "default" }],
-		});
-		return path.join(directory, embeddedAgyTransport.filename);
+		// Extracts to `<natives>/agy/embedded-<sha256>/<filename>`, one path per build.
+		const targetDir = path.join(getNativesDir(), "agy");
+		const { sha256, filename, size, zstdPath } = embeddedAgyTransport;
+		const file = { filename, size, zstdPath, hash: sha256 };
+		extractEmbeddedAddon({ file, targetDir });
+		return embeddedAddonPath(targetDir, file);
 	}
 	return path.resolve(
 		isCompiledBinary() ? path.dirname(process.execPath) : path.resolve(import.meta.dir, "../../dist"),

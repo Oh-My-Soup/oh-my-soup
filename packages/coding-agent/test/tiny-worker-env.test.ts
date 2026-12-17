@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, test } from "bun:test";
 import * as path from "node:path";
 import { ipcEndpoint } from "@oh-my-soup/pi-natives";
 import { sharedWorkerLogPath } from "@oh-my-soup/pi-coding-agent/subprocess/shared-worker";
@@ -10,9 +10,7 @@ import { tinyWorkerName } from "@oh-my-soup/pi-coding-agent/tiny/title-protocol"
 
 describe("workerEnvFromParent", () => {
 	it("drops inherited git repo-location overrides but keeps an explicit overlay", () => {
-		// Managed PTY daemons are spawned from this snapshot; inheriting the
-		// agent's own GIT_DIR would make their shells target the wrong worktree
-		// (issue #11082). An explicit per-command value still wins.
+		// Managed PTY daemons spawn from this snapshot; an inherited GIT_DIR targets the wrong worktree (#11082).
 		const previous = process.env.GIT_DIR;
 		process.env.GIT_DIR = "/primary/.git";
 		try {
@@ -27,18 +25,12 @@ describe("workerEnvFromParent", () => {
 	});
 });
 
-describe("tinyWorkerEnvOverlay", () => {
-	it("maps non-default settings onto the worker env vars when neither is already set", () => {
-		expect(tinyWorkerEnvOverlay("vulkan", "fp16")).toEqual({
-			PI_TINY_DEVICE: "vulkan",
-			PI_TINY_DTYPE: "fp16",
-		});
-	});
-
-	it("omits a var when its setting is the default sentinel or unset", () => {
-		expect(tinyWorkerEnvOverlay("default", "default")).toEqual({});
-		expect(tinyWorkerEnvOverlay(undefined, undefined)).toEqual({});
-	});
+test.each([
+	["vulkan", "fp16", { PI_TINY_DEVICE: "vulkan", PI_TINY_DTYPE: "fp16" }],
+	["default", "default", {}],
+	[undefined, undefined, {}],
+])("tinyWorkerEnvOverlay(%p, %p) maps only non-default settings", (device, dtype, expected) => {
+	expect(tinyWorkerEnvOverlay(device, dtype)).toEqual(expected);
 });
 
 describe("PI_TINY_DEVICE", () => {
@@ -58,32 +50,25 @@ describe("PI_TINY_DEVICE", () => {
 	});
 });
 
-describe("nativeLibraryPathOverlay", () => {
-	it("appends the advertised dirs after an inherited LD_LIBRARY_PATH", () => {
-		expect(
-			nativeLibraryPathOverlay(
-				{ LD_LIBRARY_PATH: "/inherited", OMS_NATIVE_LIBRARY_PATH: "/store/gcc/lib" },
-				"linux",
-			),
-		).toEqual({ LD_LIBRARY_PATH: "/inherited:/store/gcc/lib" });
-	});
-
-	it("uses the advertised dirs alone when nothing is inherited", () => {
-		expect(
-			nativeLibraryPathOverlay({ OMS_NATIVE_LIBRARY_PATH: "/store/gcc/lib:/store/libgcc/lib" }, "linux"),
-		).toEqual({ LD_LIBRARY_PATH: "/store/gcc/lib:/store/libgcc/lib" });
-	});
-
-	it("stays out of the env on non-Linux platforms", () => {
-		const env = { OMS_NATIVE_LIBRARY_PATH: "/store/gcc/lib" };
-		expect(nativeLibraryPathOverlay(env, "darwin")).toEqual({});
-		expect(nativeLibraryPathOverlay(env, "win32")).toEqual({});
-	});
-
-	it("stays out of the env on Linux when no dirs are advertised", () => {
-		expect(nativeLibraryPathOverlay({ LD_LIBRARY_PATH: "/inherited" }, "linux")).toEqual({});
-		expect(nativeLibraryPathOverlay({ OMS_NATIVE_LIBRARY_PATH: "" }, "linux")).toEqual({});
-	});
+test.each<[string, Record<string, string>, NodeJS.Platform, Record<string, string>]>([
+	[
+		"appends advertised dirs after an inherited LD_LIBRARY_PATH",
+		{ LD_LIBRARY_PATH: "/inherited", OMS_NATIVE_LIBRARY_PATH: "/store/gcc/lib" },
+		"linux",
+		{ LD_LIBRARY_PATH: "/inherited:/store/gcc/lib" },
+	],
+	[
+		"uses the advertised dirs alone when nothing is inherited",
+		{ OMS_NATIVE_LIBRARY_PATH: "/store/gcc/lib:/store/libgcc/lib" },
+		"linux",
+		{ LD_LIBRARY_PATH: "/store/gcc/lib:/store/libgcc/lib" },
+	],
+	["stays out of the env on darwin", { OMS_NATIVE_LIBRARY_PATH: "/store/gcc/lib" }, "darwin", {}],
+	["stays out of the env on win32", { OMS_NATIVE_LIBRARY_PATH: "/store/gcc/lib" }, "win32", {}],
+	["stays out when no dirs are advertised", { LD_LIBRARY_PATH: "/inherited" }, "linux", {}],
+	["stays out when the advertised dirs are empty", { OMS_NATIVE_LIBRARY_PATH: "" }, "linux", {}],
+])("nativeLibraryPathOverlay %s", (_label, env, platform, expected) => {
+	expect(nativeLibraryPathOverlay(env, platform)).toEqual(expected);
 });
 
 describe("sharedWorkerLogPath", () => {

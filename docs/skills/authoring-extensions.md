@@ -78,7 +78,7 @@ export default function myExtension(pi: ExtensionAPI) {
 oms loads extension modules from these sources:
 
 1. Native `.oms` locations discovered through the capability system:
-   - project/ancestor `.oms/extensions/` directories within the discovery boundary
+   - `<cwd>/.oms/extensions/` (the launch directory only; ancestor `.oms/extensions/` directories are not scanned, so launch from that directory or pass a parent module explicitly with `--extension`)
    - `~/.oms/agent/extensions/`
    - legacy extension paths listed in `.oms/settings.json#extensions` or `~/.oms/agent/settings.json#extensions`
 2. Discovered JavaScript/TypeScript hook factories (`hooks/pre/` and `hooks/post/`), bound through the extension runner.
