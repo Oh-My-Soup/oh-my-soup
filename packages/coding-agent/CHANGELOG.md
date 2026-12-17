@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed npm installs exiting at startup on Bun 1.5 when an extension imports `@oh-my-soup/pi-natives`.
+- Fixed Tern and WebKit browser actions that run out of time reporting a bare read timeout instead of why the element could not be used.
 
 ## [19.2.0] - 2026-12-16
 
