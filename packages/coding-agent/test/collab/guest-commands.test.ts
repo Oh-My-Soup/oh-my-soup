@@ -475,12 +475,12 @@ describe("collab guest commands", () => {
 
 	it("runs concurrent /btw questions from two writable peers and delivers each peer its own answer", async () => {
 		const turns: {
-			args: EphemeralTurnArgs & { promptText?: string };
+			args: EphemeralTurnArgs & { promptText: string };
 			settle: (replyText: string) => void;
 		}[] = [];
 		const bothStarted = Promise.withResolvers<void>();
 		const turnSpy = spyOn(harness.ctx.session, "runEphemeralTurn").mockImplementation(rawArgs => {
-			const args = rawArgs as unknown as EphemeralTurnArgs & { promptText?: string };
+			const args = rawArgs as unknown as EphemeralTurnArgs & { promptText: string };
 			const { promise, resolve, reject } = Promise.withResolvers<{ replyText: string; assistantMessage: object }>();
 			args.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
 			turns.push({
@@ -499,8 +499,15 @@ describe("collab guest commands", () => {
 			await bothStarted.promise;
 			expect(turns).toHaveLength(2);
 
-			const [aliceTurn, bobTurn] = turns;
-			if (!aliceTurn || !bobTurn) throw new Error("expected two concurrent /btw turns");
+			// Two sockets give no order between peers (each seals its frames on WebCrypto's worker
+			// threads), so the host may start either question first: find each peer's turn by its question.
+			const turnAsking = (question: string): (typeof turns)[number] => {
+				const turn = turns.find(candidate => candidate.args.promptText.includes(question));
+				if (!turn) throw new Error(`no /btw turn asked ${JSON.stringify(question)}`);
+				return turn;
+			};
+			const aliceTurn = turnAsking("what is alice seeing?");
+			const bobTurn = turnAsking("what is bob seeing?");
 
 			// Finish Bob's turn first while Alice's is still running.
 			bobTurn.args.onTextDelta("Bob's ");

@@ -14,6 +14,7 @@
  * `goto` and `evaluate` stay uncapped: navigation and user code legitimately use the full
  * cell budget.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { untilAborted } from "@oh-my-soup/pi-utils";
 import { CELL_BUDGET_SLACK_MS } from "../run-scope";
 import { ToolError } from "../tool-errors";
@@ -30,6 +31,31 @@ const ACTION_OP_TIMEOUT_MS = 8_000;
 export const ZERO_MATCH_FAIL_FAST_MS = 2_000;
 /** Poll cadence for the zero-match watchdog. */
 export const ZERO_MATCH_POLL_MS = 250;
+
+/** What a selector op's zero-match watchdog shares with the op it guards. */
+export interface ZeroMatchWatch {
+	/** Set once the op has its element: the watchdog looks at the page no more. */
+	stopped: boolean;
+	/** The watchdog's latest look at the page. */
+	look?: Promise<unknown>;
+}
+
+/** The zero-match watchdog guarding the selector op that runs in this async context, if it has one. */
+export const zeroMatchWatch = new AsyncLocalStorage<ZeroMatchWatch>();
+
+/**
+ * Called by a selector op once it has the element it acts on: stops the op's zero-match watchdog and waits out its look
+ * in flight, so no look reaches the page while the op acts on it. A look is a Puppeteer query, whose evaluations carry a
+ * user gesture: one landing mid-action hands the page a user activation the user never gave, even one its input
+ * handler just spent (Chromium runs it inside that handler while a `window.open()` there waits for DevTools to attach
+ * the popup).
+ */
+export async function stopZeroMatchWatch(signal: AbortSignal): Promise<void> {
+	const watch = zeroMatchWatch.getStore();
+	if (!watch) return;
+	watch.stopped = true;
+	await untilAborted(signal, () => Promise.allSettled([watch.look]));
+}
 
 /** Per-op deadlines for one cell budget. */
 export interface OpTimeouts {

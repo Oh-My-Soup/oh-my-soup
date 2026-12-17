@@ -2236,6 +2236,10 @@ describe("update-cli concurrent binary updates", () => {
 	};
 
 	const verify = async () => ({ ok: true, actual: version });
+	// Without an explicit token the updater asks the host's `gh auth token`. A
+	// cold `gh` launch costs seconds on Windows runners (2.8-4.2s, once >10s),
+	// enough to time these tests out before either run starts its download.
+	const githubToken = "test-token";
 
 	async function prepare(): Promise<{ dir: string; targetPath: string }> {
 		vi.spyOn(console, "log").mockImplementation(() => {});
@@ -2277,12 +2281,14 @@ describe("update-cli concurrent binary updates", () => {
 		const runA = updateViaBinaryAt(targetPath, version, {
 			binaryName,
 			fetchImpl: slowFetch,
+			githubToken,
 			verifyInstalledVersion: verify,
 		});
 		await aWroteFirstChunk.promise;
 		await updateViaBinaryAt(targetPath, version, {
 			binaryName,
 			fetchImpl: fastFetch,
+			githubToken,
 			verifyInstalledVersion: verify,
 		});
 		letAFinish.resolve();
@@ -2311,12 +2317,14 @@ describe("update-cli concurrent binary updates", () => {
 		const runA = updateViaBinaryAt(targetPath, version, {
 			binaryName,
 			fetchImpl: fastFetch,
+			githubToken,
 			verifyInstalledVersion: failingVerify,
 		});
 		await enteredVerify.promise;
 		const runB = updateViaBinaryAt(targetPath, version, {
 			binaryName,
 			fetchImpl: fastFetch,
+			githubToken,
 			verifyInstalledVersion: verify,
 		});
 		releaseVerify.resolve();

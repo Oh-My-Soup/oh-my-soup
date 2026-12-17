@@ -54,8 +54,11 @@ import {
 	clickOpTimeout,
 	resolveOpTimeouts,
 	resolveWaitTimeout,
+	stopZeroMatchWatch,
 	ZERO_MATCH_FAIL_FAST_MS,
 	ZERO_MATCH_POLL_MS,
+	type ZeroMatchWatch,
+	zeroMatchWatch,
 } from "./op-timeouts";
 import { type BrowserA11yOptions, type BrowserA11yResult, formatA11ySummary, runA11yAudit } from "./a11y/audit";
 import {
@@ -3084,8 +3087,14 @@ export class WorkerCore {
 			if (opts?.awaitNavigation) await this.#awaitRequestedNavigation(opSignal, perOpTimeoutMs);
 			if (!watchdog && !dialogs) return await fn(opSignal);
 			const racedSignal = AbortSignal.any([opSignal, earlyAc.signal]);
-			const racers = [fn(racedSignal)];
-			if (watchdog) racers.push(this.#zeroMatchWatchdog(watchdog.selector, label, watchdog.afterMs, racedSignal));
+			let racers: Promise<T>[];
+			if (watchdog) {
+				const watch: ZeroMatchWatch = { stopped: false };
+				racers = [
+					zeroMatchWatch.run(watch, () => fn(racedSignal)),
+					this.#zeroMatchWatchdog(watchdog.selector, label, watchdog.afterMs, racedSignal, watch),
+				];
+			} else racers = [fn(racedSignal)];
 			if (dialogs) {
 				racers.push(
 					// The finally tears the call down once this settles the race.
@@ -3137,11 +3146,18 @@ export class WorkerCore {
 	 * nothing for the whole `afterMs` window, so a wrong selector or wrong page (consent
 	 * wall, pre-navigation document) costs ~2s instead of the full action deadline.
 	 * Disarms — hangs until the settled race drops it — the moment at least one element
-	 * matches; an inconclusive probe (mid-navigation, detached frame) never counts
-	 * toward the zero-match window. An endless window (`Number.POSITIVE_INFINITY`) only
-	 * refuses plain CSS the page cannot parse, and parses it without searching the page.
+	 * matches or the op has its element ({@link stopZeroMatchWatch}); an inconclusive probe
+	 * (mid-navigation, detached frame) never counts toward the zero-match window. An endless
+	 * window (`Number.POSITIVE_INFINITY`) only refuses plain CSS the page cannot parse, and
+	 * parses it without searching the page.
 	 */
-	async #zeroMatchWatchdog(selector: string, label: string, afterMs: number, signal: AbortSignal): Promise<never> {
+	async #zeroMatchWatchdog(
+		selector: string,
+		label: string,
+		afterMs: number,
+		signal: AbortSignal,
+		watch: ZeroMatchWatch,
+	): Promise<never> {
 		const page = this.#requirePage();
 		const resolved = normalizeSelector(selector);
 		const parseOnly = afterMs === Number.POSITIVE_INFINITY;
@@ -3149,17 +3165,20 @@ export class WorkerCore {
 		// read them, and a query here would repeat it in the top document rather than the wait's frame.
 		const probes = !parseOnly || getQueryHandlerAndSelector(resolved).QueryHandler === CSSQueryHandler;
 		const deadline = Date.now() + afterMs;
-		while (probes && !signal.aborted) {
+		while (probes && !signal.aborted && !watch.stopped) {
 			let count: number | null = null;
 			try {
 				if (parseOnly) {
-					await page
+					watch.look = page
 						.mainFrame()
 						.isolatedRealm()
 						.evaluate(css => void document.createDocumentFragment().querySelector(css), resolved);
+					await watch.look;
 					break;
 				}
-				const handles = await page.$$(resolved);
+				const look = page.$$(resolved);
+				watch.look = look;
+				const handles = await look;
 				count = handles.length;
 				for (const handle of handles) void handle.dispose().catch(() => undefined);
 			} catch (error) {
@@ -4610,13 +4629,21 @@ export class WorkerCore {
 	/**
 	 * Resolve a selector to an ElementHandle for handle-based actions. An
 	 * `aria-ref=eN` selector resolves against the latest ariaSnapshot's refs
-	 * (main world); anything else goes through the normal locator wait.
+	 * (main world); anything else goes through the normal locator wait, after which the op's
+	 * zero-match watchdog stops looking at the page ({@link stopZeroMatchWatch}).
 	 */
 	async #resolveActionHandle(selector: string, timeoutMs: number, sig: AbortSignal): Promise<ElementHandle> {
 		if (parseAriaRefSelector(selector) !== null) return this.#resolveAriaRef(selector);
-		return (await untilAborted(sig, () =>
+		const handle = (await untilAborted(sig, () =>
 			this.#requirePage().locator(normalizeSelector(selector)).setTimeout(timeoutMs).waitHandle({ signal: sig }),
 		)) as ElementHandle;
+		try {
+			await stopZeroMatchWatch(sig);
+		} catch (error) {
+			await handle.dispose().catch(() => undefined);
+			throw error;
+		}
+		return handle;
 	}
 
 	/**

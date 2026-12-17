@@ -615,13 +615,14 @@ jobs:
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
-      # The longest PR job, so PRs split it into three shards (two left the
-      # slower shard ~25 s behind every other job); main runs one.
+      # The longest test job, split into three shards on every event: as one
+      # job it no longer finishes inside the timeout on hosted runners (main
+      # was cancelled at the 25-minute limit after the 19.7.1 upstream sync).
       # Per-shard names stay stable for required-check configuration.
       strategy:
          fail-fast: false
          matrix:
-            shard: ${{ fromJSON(github.event_name == 'pull_request' && '["1/3","2/3","3/3"]' || '["1/1"]') }}
+            shard: ["1/3", "2/3", "3/3"]
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: ./.github/actions/bun-install
