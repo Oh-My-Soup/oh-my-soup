@@ -131,7 +131,11 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			throw: false,
 		});
 		if (!output.success) {
-			throw new Error(`Coding-agent binary bundle failed:\n${output.logs.map(log => log.message).join("\n")}`);
+			const lines = output.logs.map(log => {
+				const where = log.position ? ` (${log.position.file}:${log.position.line})` : "";
+				return `${log.level}: ${log.message}${where}`;
+			});
+			throw new Error(`Coding-agent binary bundle failed:\n${lines.join("\n")}`);
 		}
 		// Bun applies `compile.windows` only on a Windows host; this stamps cross-compiled release binaries too.
 		if (windows) {
