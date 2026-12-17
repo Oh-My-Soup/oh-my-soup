@@ -9,6 +9,9 @@ import { type FakeAnswer, type FakeDaemon, startFakeDaemon } from "./tern-fake-d
 
 type Fields = Record<string, unknown>;
 
+/** A `dom` handler's answer for a read the engine never replies to. */
+const SILENT = Symbol("silent");
+
 let daemon: FakeDaemon | undefined;
 let client: TernSocketClient | undefined;
 
@@ -29,7 +32,10 @@ async function nativeTab(
 ): Promise<{ fake: FakeDaemon; tab: TernTab }> {
 	daemon = await startFakeDaemon(
 		(op): FakeAnswer => {
-			if (op.op === "dom") return { ok: dom(op) };
+			if (op.op === "dom") {
+				const answer = dom(op);
+				return answer === SILENT ? null : { ok: answer };
+			}
 			if (op.op === "eval") {
 				const args = Array.isArray(op.args) ? op.args : [];
 				const stub = typeof args[0] === "string" ? kit[args[0]] : undefined;
@@ -234,6 +240,21 @@ describe("TernTab on native DOM reads", () => {
 		);
 		actionBudget(tab, 150);
 		await expect(tab.click("#x")).rejects.toThrow(why);
+		expect(trace(fake)).not.toContain("input");
+	});
+
+	it("names what the element was last seen as when the budget ends under a probe", async () => {
+		// Each read may run only for what is left of the run's budget, so the probe still waiting when the
+		// budget ends times out. The action must report the hidden element, not that read's timeout.
+		let resolves = 0;
+		const { fake, tab } = await nativeTab(request => {
+			if (request.read === "query") return { nodes: [BUTTON], total: 1 };
+			return resolves++ === 0 ? { state: "hidden", node: BUTTON } : SILENT;
+		});
+		actionBudget(tab, 150);
+		await expect(tab.click("#x")).rejects.toThrow(
+			/tab\.click\("#x"\) timed out after \d+ms: the element is not visible \(1 match\(es\)\)/,
+		);
 		expect(trace(fake)).not.toContain("input");
 	});
 

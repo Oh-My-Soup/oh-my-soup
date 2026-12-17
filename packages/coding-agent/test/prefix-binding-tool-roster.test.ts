@@ -433,10 +433,12 @@ describe("prefix-bound tool roster changes", () => {
 			await resumed.session.dispose();
 
 			// A WeakRef target stays alive until the current task ends; yield a task between collections.
-			for (let attempt = 0; attempt < 5 && reply.deref() !== undefined; attempt++) {
-				const nextTask = Promise.withResolvers<void>();
-				setImmediate(nextTask.resolve);
-				await nextTask.promise;
+			// Collecting needs real time: in about one run in twenty the heap's only path to the reply is an
+			// array of session entries held by a GC root, which no number of immediate collections drops and
+			// which goes away on its own within a second. A reply the session still holds outlasts the wait.
+			const deadline = Date.now() + 5_000;
+			while (reply.deref() !== undefined && Date.now() < deadline) {
+				await Bun.sleep(20);
 				Bun.gc(true);
 			}
 			expect(reply.deref()).toBeUndefined();

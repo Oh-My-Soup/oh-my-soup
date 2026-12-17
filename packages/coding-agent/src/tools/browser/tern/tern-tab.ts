@@ -154,6 +154,7 @@ import {
 	type DomReply,
 	type DomRequest,
 	type DomResolveAction,
+	type DomResolveRequest,
 	type DomWaitState,
 	describeDomNode,
 	domCandidateSelector,
@@ -749,6 +750,15 @@ export class TernTab implements InProcessRunTab {
 
 	get #cellMs(): number {
 		return this.#runContext ? Math.max(1, this.#runContext.deadline - Date.now()) : 30_000;
+	}
+
+	/**
+	 * Whether `error` is a read cut short because the run's budget is spent. Every op may run only for what is
+	 * left of it, so the last probe of an action that used the budget up times out however fast the page is: what
+	 * the element was last seen as says more than that timeout.
+	 */
+	#budgetSpent(error: unknown): boolean {
+		return error instanceof TernError && error.kind === "timeout" && resolveOpTimeouts(this.#cellMs).budgetBound <= 1;
 	}
 
 	/** Give a multi-stage read one deadline, including selector preparation and image processing. */
@@ -1818,13 +1828,20 @@ export class TernTab implements InProcessRunTab {
 				: resolveWaitTimeout(this.#cellMs, explicitTimeout);
 		const started = Date.now();
 		let delay = 30;
-		let last: TernTarget;
+		let last: TargetFailure | undefined;
 		for (;;) {
-			last = await this.#kit<TernTarget>("target", [spec, action], frame);
-			if (last.ok) {
-				const offset = await this.#frameOffset(frame);
-				return { x: last.x + offset.x, y: last.y + offset.y, width: last.width, height: last.height };
+			let target: TernTarget;
+			try {
+				target = await this.#kit<TernTarget>("target", [spec, action], frame);
+			} catch (error) {
+				if (!last || !this.#budgetSpent(error)) throw error;
+				break;
 			}
+			if (target.ok) {
+				const offset = await this.#frameOffset(frame);
+				return { x: target.x + offset.x, y: target.y + offset.y, width: target.width, height: target.height };
+			}
+			last = target;
 			const elapsed = Date.now() - started;
 			if (elapsed >= timeoutMs) break;
 			if (last.reason === "missing" && explicitTimeout === undefined && elapsed >= ZERO_MATCH_FAIL_FAST_MS) break;
@@ -1960,20 +1977,29 @@ export class TernTab implements InProcessRunTab {
 		let delay = 30;
 		let wheels = 0;
 		let recentred = false;
-		let last: TargetFailure;
+		let last: TargetFailure | undefined;
 		for (;;) {
-			const found = await this.#locate(spec, frame);
-			if (!found) {
+			let found: { ref: DomRef; count: number } | null;
+			let resolved: DomReply<DomResolveRequest> | undefined;
+			try {
+				found = await this.#locate(spec, frame);
+				resolved = found
+					? await this.#dom({
+							read: "resolve",
+							ref: found.ref,
+							action: resolveAction,
+							// A wheel oms just sent may still be moving the page under a read that checks nothing else.
+							stable: resolveAction !== "none" || wheels > 0 ? RESOLVE_STABLE_UPDATES : 0,
+							timeout: Math.max(1, Math.min(RESOLVE_SETTLE_MS, timeoutMs - (Date.now() - started))),
+						})
+					: undefined;
+			} catch (error) {
+				if (!last || !this.#budgetSpent(error)) throw error;
+				break;
+			}
+			if (!found || !resolved) {
 				last = { reason: "missing", count: 0 };
 			} else {
-				const resolved = await this.#dom({
-					read: "resolve",
-					ref: found.ref,
-					action: resolveAction,
-					// A wheel oms just sent may still be moving the page under a read that checks nothing else.
-					stable: resolveAction !== "none" || wheels > 0 ? RESOLVE_STABLE_UPDATES : 0,
-					timeout: Math.max(1, Math.min(RESOLVE_SETTLE_MS, timeoutMs - (Date.now() - started))),
-				});
 				if (resolved.state === "ok") {
 					if (!resolved.point || !resolved.node) {
 						throw new TernError(
