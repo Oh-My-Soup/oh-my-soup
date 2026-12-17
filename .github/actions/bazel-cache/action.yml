@@ -63,6 +63,19 @@ outputs:
 runs:
    using: composite
    steps:
+      # Bazel's autodetected host C toolchain links with lld when it exists and
+      # falls back to gold otherwise. Gold is deprecated for Rust (rustc warns on
+      # every host link) and rejects //crates/natives' second --version-script;
+      # GitHub's Ubuntu images ship gold but not lld.
+      - name: Install lld for the host C toolchain
+        if: runner.os == 'Linux' && env.VMON_CI != '1'
+        shell: bash
+        run: |
+           set -euo pipefail
+           if command -v ld.lld >/dev/null; then exit 0; fi
+           sudo apt-get install -y --no-install-recommends lld \
+             || { sudo apt-get update -q && sudo apt-get install -y --no-install-recommends lld; }
+           ld.lld --version
       - name: Detect bazel cache backend
         id: backend
         shell: bash
