@@ -36,6 +36,8 @@ const REMOVE_TAB_RETRY_MS = 500;
 declare const OMS_INSTALL_VERSION: string | undefined;
 
 let ws: WebSocket | null = null;
+/** Calls that got past {@link connect}'s liveness check; only the latest may dial once its settings are read. */
+let dials = 0;
 let reconnectDelay = RECONNECT_MIN_MS;
 let pingTimer: NodeJS.Timeout | null = null;
 /** Tabs whose next onDetach event was caused by a relay detach RPC. */
@@ -323,7 +325,13 @@ function scheduleReconnect(): void {
 
 async function connect(): Promise<void> {
 	if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+	// Callers overlap (script load, onInstalled, onStartup, a settings change), and each passes the check above
+	// before any has read its settings. Were each to dial, every socket would send a hello: one built before a
+	// tab opened but delivered after it makes the relay forget that tab while Chrome keeps the debugger attached,
+	// so every later attach is refused. The latest call read settings at least as fresh as the others.
+	const dial = ++dials;
 	const settings = await loadSettings();
+	if (dial !== dials) return;
 	const url = `ws://127.0.0.1:${settings.port}/ext${settings.token ? `?token=${encodeURIComponent(settings.token)}` : ""}`;
 	const socket = new WebSocket(url);
 	ws = socket;
@@ -410,8 +418,10 @@ chrome.alarms.onAlarm.addListener(alarm => {
 	if (alarm.name === "oms-relay-keepalive") void connect();
 });
 
-chrome.storage.onChanged.addListener((_changes, areaName) => {
+chrome.storage.onChanged.addListener((changes, areaName) => {
 	if (areaName !== "local") return;
+	// The instance id is stored in this area too, and writing it on a first run is not a new relay address.
+	if (!("port" in changes) && !("token" in changes)) return;
 	// Settings changed: drop the current connection and re-dial with new ones.
 	ws?.close();
 	void connect();

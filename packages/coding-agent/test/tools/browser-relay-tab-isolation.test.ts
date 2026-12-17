@@ -433,6 +433,21 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 		}
 	}, 60_000);
 
+	it("dials the relay once when the extension starts", async () => {
+		// Startup connects from several listeners at once. A second socket sends a second hello, and one built
+		// before a tab opened but delivered after it made the relay forget that tab: every later attach was
+		// refused with "Another debugger is already attached", so the tab could never be borrowed.
+		let sockets = 0;
+		const fixture = await launchRelayFixture(message => {
+			if (message === "extension socket connected") sockets++;
+		});
+		try {
+			expect(sockets).toBe(1);
+		} finally {
+			await fixture.close();
+		}
+	}, 60_000);
+
 	it("closes an owned tab Chrome refuses to close at first", async () => {
 		const fixture = await launchRelayFixture();
 		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });

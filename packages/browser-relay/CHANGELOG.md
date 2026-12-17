@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the extension opening several relay connections at startup, which could leave a tab opened moments later unreachable ("Another debugger is already attached").
+
 ## [18.18.2] - 2026-11-08
 
 ### Added

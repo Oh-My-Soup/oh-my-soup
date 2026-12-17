@@ -139,6 +139,7 @@ var RECONNECT_MAX_MS = 1e4;
 var REMOVE_TAB_ATTEMPTS = 3;
 var REMOVE_TAB_RETRY_MS = 500;
 var ws = null;
+var dials = 0;
 var reconnectDelay = RECONNECT_MIN_MS;
 var pingTimer = null;
 var relayInitiatedDetachTabs = new Set;
@@ -379,7 +380,10 @@ function scheduleReconnect() {
 async function connect() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))
     return;
+  const dial = ++dials;
   const settings = await loadSettings();
+  if (dial !== dials)
+    return;
   const url = `ws://127.0.0.1:${settings.port}/ext${settings.token ? `?token=${encodeURIComponent(settings.token)}` : ""}`;
   const socket = new WebSocket(url);
   ws = socket;
@@ -456,8 +460,10 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "oms-relay-keepalive")
     connect();
 });
-chrome.storage.onChanged.addListener((_changes, areaName) => {
+chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== "local")
+    return;
+  if (!("port" in changes) && !("token" in changes))
     return;
   ws?.close();
   connect();
