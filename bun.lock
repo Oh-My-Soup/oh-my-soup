@@ -16,7 +16,7 @@
     },
     "packages/agent": {
       "name": "@oh-my-soup/pi-agent-core",
-      "version": "19.7.1",
+      "version": "19.8.0",
       "dependencies": {
         "@oh-my-soup/pi-ai": "catalog:",
         "@oh-my-soup/pi-catalog": "catalog:",
@@ -35,7 +35,7 @@
     },
     "packages/ai": {
       "name": "@oh-my-soup/pi-ai",
-      "version": "19.7.1",
+      "version": "19.8.0",
       "dependencies": {
         "@oh-my-soup/omstype": "catalog:",
         "@oh-my-soup/pi-catalog": "catalog:",
@@ -69,7 +69,7 @@
     },
     "packages/catalog": {
       "name": "@oh-my-soup/pi-catalog",
-      "version": "19.7.1",
+      "version": "19.8.0",
       "dependencies": {
         "@oh-my-soup/omstype": "catalog:",
         "@oh-my-soup/pi-utils": "catalog:",
@@ -82,7 +82,7 @@
     },
     "packages/coding-agent": {
       "name": "@oh-my-soup/pi-coding-agent",
-      "version": "19.7.1",
+      "version": "19.8.0",
       "bin": {
         "oms": "src/cli.ts",
       },
@@ -149,7 +149,7 @@
     },
     "packages/mnemopi": {
       "name": "@oh-my-soup/pi-mnemopi",
-      "version": "19.7.1",
+      "version": "19.8.0",
       "bin": {
         "mnemopi": "src/cli.ts",
       },
@@ -167,7 +167,7 @@
     },
     "packages/natives": {
       "name": "@oh-my-soup/pi-natives",
-      "version": "19.7.1",
+      "version": "19.8.0",
       "devDependencies": {
         "@napi-rs/cli": "catalog:",
         "@types/bun": "catalog:",
@@ -181,7 +181,7 @@
     },
     "packages/omstype": {
       "name": "@oh-my-soup/omstype",
-      "version": "19.7.1",
+      "version": "19.8.0",
       "devDependencies": {
         "@sinclair/typebox": "^0.34.0",
         "@types/bun": "catalog:",
@@ -189,7 +189,7 @@
     },
     "packages/snapcompact": {
       "name": "@oh-my-soup/snapcompact",
-      "version": "19.7.1",
+      "version": "19.8.0",
       "dependencies": {
         "@oh-my-soup/omstype": "catalog:",
         "@oh-my-soup/pi-ai": "catalog:",
@@ -204,7 +204,7 @@
     },
     "packages/stats": {
       "name": "@oh-my-soup/oms-stats",
-      "version": "19.7.1",
+      "version": "19.8.0",
       "bin": {
         "oms-stats": "./src/index.ts",
       },
@@ -242,7 +242,7 @@
     },
     "packages/tui": {
       "name": "@oh-my-soup/pi-tui",
-      "version": "19.7.1",
+      "version": "19.8.0",
       "dependencies": {
         "@oh-my-soup/pi-natives": "catalog:",
         "@oh-my-soup/pi-utils": "catalog:",
@@ -274,7 +274,7 @@
     },
     "packages/utils": {
       "name": "@oh-my-soup/pi-utils",
-      "version": "19.7.1",
+      "version": "19.8.0",
       "dependencies": {
         "@oh-my-soup/omstype": "catalog:",
         "@oh-my-soup/pi-natives": "catalog:",
@@ -285,7 +285,7 @@
     },
     "packages/wire": {
       "name": "@oh-my-soup/pi-wire",
-      "version": "19.7.1",
+      "version": "19.8.0",
       "devDependencies": {
         "@types/bun": "catalog:",
       },
@@ -319,18 +319,18 @@
     "@huggingface/tokenizers": "0.2.0",
     "@napi-rs/cli": "3.11.1",
     "@noble/ciphers": "2.4.0",
-    "@oh-my-soup/oms-stats": "19.7.1",
-    "@oh-my-soup/omstype": "19.7.1",
-    "@oh-my-soup/pi-agent-core": "19.7.1",
-    "@oh-my-soup/pi-ai": "19.7.1",
-    "@oh-my-soup/pi-catalog": "19.7.1",
-    "@oh-my-soup/pi-coding-agent": "19.7.1",
-    "@oh-my-soup/pi-mnemopi": "19.7.1",
-    "@oh-my-soup/pi-natives": "19.7.1",
-    "@oh-my-soup/pi-tui": "19.7.1",
-    "@oh-my-soup/pi-utils": "19.7.1",
-    "@oh-my-soup/pi-wire": "19.7.1",
-    "@oh-my-soup/snapcompact": "19.7.1",
+    "@oh-my-soup/oms-stats": "19.8.0",
+    "@oh-my-soup/omstype": "19.8.0",
+    "@oh-my-soup/pi-agent-core": "19.8.0",
+    "@oh-my-soup/pi-ai": "19.8.0",
+    "@oh-my-soup/pi-catalog": "19.8.0",
+    "@oh-my-soup/pi-coding-agent": "19.8.0",
+    "@oh-my-soup/pi-mnemopi": "19.8.0",
+    "@oh-my-soup/pi-natives": "19.8.0",
+    "@oh-my-soup/pi-tui": "19.8.0",
+    "@oh-my-soup/pi-utils": "19.8.0",
+    "@oh-my-soup/pi-wire": "19.8.0",
+    "@oh-my-soup/snapcompact": "19.8.0",
     "@opentelemetry/api": "^1.10.0",
     "@opentelemetry/context-async-hooks": "3.1.1",
     "@opentelemetry/exporter-logs-otlp-proto": "^0.301.2",

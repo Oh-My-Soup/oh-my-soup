@@ -1,6 +1,6 @@
 {
 	"name": "@oh-my-soup/oms-stats",
-	"version": "19.7.1",
+	"version": "19.8.0",
 	"description": "Local observability dashboard for Oh My Soup AI usage statistics",
 	"keywords": [
 		"ai",
