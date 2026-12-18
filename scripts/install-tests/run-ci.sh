@@ -121,13 +121,18 @@ bun --cwd=packages/natives run gen:npm --tag "$host_tag" >/dev/null
 )
 
 # 2. Pack the core with its *published* manifest: the same rewrite release uses
-#    drops `.node` from `files` and adds the leaf `optionalDependencies`. Always
-#    restore the working-tree manifest so local runs aren't left mutated.
+#    drops `.node` from `files` and adds the leaf `optionalDependencies`. Only
+#    the host leaf exists here (no leaf is on the registry), so the others are
+#    dropped instead of 404ing during install. Always restore the working-tree
+#    manifest so local runs aren't left mutated.
 natives_pkg_backup="$WORK_DIR/natives-package.json.orig"
 cp "$ROOT_DIR/packages/natives/package.json" "$natives_pkg_backup"
 core_rc=0
 {
    bun -e 'import { prepareNativeCorePackage } from "./scripts/ci-release-publish.ts"; await prepareNativeCorePackage("packages/natives", true);' &&
+      jq --arg leaf "@oh-my-soup/pi-natives-$host_tag" '.optionalDependencies |= with_entries(select(.key == $leaf))' \
+         "$ROOT_DIR/packages/natives/package.json" > "$WORK_DIR/natives-package.host.json" &&
+      mv "$WORK_DIR/natives-package.host.json" "$ROOT_DIR/packages/natives/package.json" &&
       (cd "$ROOT_DIR/packages/natives" && bun pm pack --destination "$TARBALL_DIR" --quiet >/dev/null)
 } || core_rc=$?
 cp "$natives_pkg_backup" "$ROOT_DIR/packages/natives/package.json"
