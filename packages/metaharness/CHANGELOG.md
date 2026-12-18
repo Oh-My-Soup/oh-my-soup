@@ -2,12 +2,7 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- oms trials on Docker no longer lose the agent to the out-of-memory killer when it kills a second process right after the program that ran out of memory.
-- `--resume` keeps the job's original Docker Compose overlay, so Harbor no longer rejects the resume after deleting the trials selected for re-run.
-
-## [19.7.1] - 2026-12-17
+## [19.7.1] - 2026-12-18
 
 ### Added
 
@@ -24,6 +19,8 @@
 - Harbor now grades tasks that restrict access to `/logs/verifier` consistently across Linux, macOS, OrbStack, and Docker Desktop. Use `--isolate-verifier-logs auto|on|off` to control verifier log isolation.
 - Fixed Harbor source installs (`--install source`) under `DOCKER_DEFAULT_PLATFORM=linux/amd64` on ARM hosts and restored compatibility with the repository’s Bun 1.4.4 minimum across source, published, and local installs.
 - Harbor no longer automatically passes host `PI_*` variables, including secrets and prompt overrides loaded from oms’s `.env` files, into task containers. Use `--env` to pass values explicitly.
+- oms trials on Docker no longer lose the agent to the out-of-memory killer when it kills a second process right after the program that ran out of memory.
+- `--resume` keeps the job's original Docker Compose overlay, so Harbor no longer rejects the resume after deleting the trials selected for re-run.
 
 ## [19.6.0] - 2026-12-12
 

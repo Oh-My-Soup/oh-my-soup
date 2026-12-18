@@ -2,21 +2,7 @@
 
 ## [Unreleased]
 
-### Added
-
-- Share your favourite oms Wrapped cards as an animated GIF: press `s` to star a card, then `g` to save the starred cards (or the card shown) to `oms-wrapped-<year>.gif` in your Downloads folder. The GIF leaves out your prompts, session titles, project names and the names of MCP and other non-oms tools; projects appear as Project A, Project B and so on ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch))
-
-### Changed
-
-- Spotlight `:raw` reads now come back exactly as read. A multi-line `:raw` read over ~12k characters shows its first lines verbatim and names the range to read next, instead of being cut by relevance.
-
-### Fixed
-
-- Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
-- Fixed npm installs exiting at startup on Bun 1.5 when an extension imports `@oh-my-soup/pi-natives`.
-- Fixed Tern and WebKit browser actions that run out of time reporting a bare read timeout instead of why the element could not be used.
-
-## [19.7.1] - 2026-12-17
+## [19.7.1] - 2026-12-18
 
 ### Breaking Changes
 
@@ -32,13 +18,18 @@
 - Batch background `task` results into one follow-up with `wake: "all"`, set for the whole call or per item. Results wait briefly for one another without letting a slow agent hold up the rest ([#21446](https://github.com/can1357/oh-my-pi/pull/21446) by [@Xytronix](https://github.com/Xytronix)).
 - Set `providers.antigravity-cli.conversationSweep: false` in the config file to keep Antigravity CLI conversations beyond the default 14 idle days.
 - On Linux, the agent's workstation context now reports container memory and CPU limits when they are lower than the host's available resources.
+- Share your favourite oms Wrapped cards as an animated GIF: press `s` to star a card, then `g` to save the starred cards (or the card shown) to `oms-wrapped-<year>.gif` in your Downloads folder. The GIF leaves out your prompts, session titles, project names and the names of MCP and other non-oms tools; projects appear as Project A, Project B and so on ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Changed
 
 - `/refresh` is now `/reload`, with `/refresh` retained as an alias. Reload updates system prompt files (including those supplied on the command line), skills, task agents, custom commands, plugins, and TUI MCP servers. It also updates skills and custom commands in print mode. Run `/reload` from a subagent's view, or use `/reload tree` to include all live descendant subagents. The completion message tells you when context changes are held back to preserve the prompt cache.
+- Spotlight `:raw` reads now come back exactly as read. A multi-line `:raw` read over ~12k characters shows its first lines verbatim and names the range to read next, instead of being cut by relevance.
 
 ### Fixed
 
+- Fixed Spotlight collapsing a file the agent wrote (a heredoc, `eval` code, an `edit`) as already seen when the agent later reads or prints it.
+- Fixed npm installs exiting at startup on Bun 1.5 when an extension imports `@oh-my-soup/pi-natives`.
+- Fixed Tern and WebKit browser actions that run out of time reporting a bare read timeout instead of why the element could not be used.
 - History search (Ctrl+R) no longer lags while you type in a large history: results update once you pause, and the sheet keeps its height as the matches narrow.
 - Fixed the browser relay cursor lagging during drags and showing “Dragging” after a drag was canceled ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz)).
 - Spawning an `m<N>` agent for a model tagged with `^` no longer silently falls back to the session model when the requested model is unavailable. The error names the model and tells you which `/login` to run if sign-in has expired.

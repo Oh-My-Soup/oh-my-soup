@@ -2,14 +2,11 @@
 
 ## [Unreleased]
 
+## [19.7.1] - 2026-12-18
+
 ### Fixed
 
 - Fixed the extension opening several relay connections at startup, which could leave a tab opened moments later unreachable ("Another debugger is already attached").
-
-## [19.7.1] - 2026-12-17
-
-### Fixed
-
 - Fixed a lagging cursor in the browser relay during clicks and drags, including after a drop ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.6.0] - 2026-12-12
