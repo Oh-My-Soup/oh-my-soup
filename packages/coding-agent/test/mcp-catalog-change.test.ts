@@ -137,7 +137,14 @@ describe("MCP catalog-change after connect", () => {
 		expect(paints()).toBeGreaterThan(paintsBeforeReconnect);
 
 		fs.writeFileSync(gate, "go");
-		await waitUntil(() => catalogs.length >= catalogsBeforeRelease + 2, "reconnect catalogs");
+		// The restart also announces list changes to this session, so the manager
+		// refreshes on those besides reloading for the reconnect: a kind can be
+		// announced twice (both resource listings share one reply) before the
+		// other kind is announced at all. Wait for each kind, not for a count.
+		await waitUntil(() => {
+			const kinds = new Set(catalogs.slice(catalogsBeforeRelease).map(event => event.kind));
+			return kinds.has("resources") && kinds.has("prompts");
+		}, "reconnect catalogs");
 		expect(manager.getServerPrompts(SERVER)?.[0]?.name).toBe(PROMPT_NAME);
 		const paintsAfterReconnectCatalogs = paints();
 		expect(paintsAfterReconnectCatalogs).toBeGreaterThan(paintsBeforeReconnect);
