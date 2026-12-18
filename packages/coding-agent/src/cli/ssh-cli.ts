@@ -63,7 +63,7 @@ async function handleAdd(cmd: SSHCommandArgs): Promise<void> {
 		process.stdout.write(
 			chalk.dim(
 				"Usage: oms ssh add <name> --host <address> [--user <user>] [--port <port>] [--key <path>] [--password <value>]\n" +
-					"--password: ${ENV_VAR} references are expanded when the host is loaded; prefer them over literal passwords, especially in project-scope ssh.json.\n",
+					`--password: \${ENV_VAR} references are expanded when the host is loaded; prefer them over literal passwords, especially in project-scope ssh.json.\n`,
 			),
 		);
 		process.exitCode = 1;

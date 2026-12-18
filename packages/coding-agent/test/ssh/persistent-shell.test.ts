@@ -18,6 +18,8 @@ import { quotePosixArgument } from "../../src/utils/shell-quote";
 const candidate = process.platform === "win32" ? resolveWindowsShell() : ($which("bash") ?? $which("sh"));
 const executable = candidate && isPosixShell(candidate) ? candidate : undefined;
 const hostInfo: SSHHostInfo = { version: 4, os: "linux", shell: "bash", compatEnabled: false };
+// Shell parameter expansion (not a JS template): prints the variable or "unset" when it is not set.
+const PRINT_TEST_STATE = `printf '%s' "\${OMS_TRAMP_TEST_STATE-unset}"`;
 
 interface RunOptions {
 	ownerId?: string;
@@ -117,11 +119,11 @@ describe.skipIf(!executable)("retained SSH shell protocol", () => {
 		});
 		expect(retained.summary.output).toBe(`left|fn|${pid}|${cwd}\n`);
 		const isolatedOwner = await run(
-			"printf '%s|' \"${OMS_TRAMP_TEST_STATE-unset}\"; command -v oms_test_fn >/dev/null 2>&1 && printf found || printf missing; printf '|'; pwd",
+			`printf '%s|' "\${OMS_TRAMP_TEST_STATE-unset}"; command -v oms_test_fn >/dev/null 2>&1 && printf found || printf missing; printf '|'; pwd`,
 			{ ownerId: "owner-b" },
 		);
 		expect(isolatedOwner.summary.output).toBe(`unset|missing|${root}\n`);
-		const isolatedTarget = await run("printf '%s' \"${OMS_TRAMP_TEST_STATE-unset}\"", {
+		const isolatedTarget = await run(PRINT_TEST_STATE, {
 			target: { ...target, name: `${target.name}-other`, host: "other-local-shell-transport" },
 		});
 		expect(isolatedTarget.summary.output).toBe("unset");
@@ -189,7 +191,7 @@ describe.skipIf(!executable)("retained SSH shell protocol", () => {
 		expect(timedOut.outcome.timedOut).toBe(true);
 		expect(timedOut.outcome.exitCode).toBeUndefined();
 		expect(timedOut.summary.output).toContain("started");
-		const next = await run("printf '%s' \"${OMS_TRAMP_TEST_STATE-unset}\"");
+		const next = await run(PRINT_TEST_STATE);
 		expect(next.summary.output).toBe("unset");
 		expect(await Bun.file(log).text()).toBe("once");
 	}, 10_000);
@@ -210,7 +212,7 @@ describe.skipIf(!executable)("retained SSH shell protocol", () => {
 		);
 		expect(cancelled.outcome.cancelled).toBe(true);
 		expect(cancelled.outcome.timedOut).toBeUndefined();
-		const next = await run("printf '%s' \"${OMS_TRAMP_TEST_STATE-unset}\"");
+		const next = await run(PRINT_TEST_STATE);
 		expect(next.summary.output).toBe("unset");
 		expect(await Bun.file(log).text()).toBe("once");
 	});
@@ -255,7 +257,7 @@ describe.skipIf(!executable)("retained SSH shell protocol", () => {
 		expect(stale.outcome.cancelled).toBe(true);
 		expect(stale.summary.output).not.toContain("resurrected");
 		expect((await run("printf '%s' \"$OMS_TRAMP_TEST_STATE\"", { ownerId: "owner-b" })).summary.output).toBe("b");
-		expect((await run("printf '%s' \"${OMS_TRAMP_TEST_STATE-unset}\"")).summary.output).toBe("unset");
+		expect((await run(PRINT_TEST_STATE)).summary.output).toBe("unset");
 	});
 
 	it.skipIf(!$which("ssh"))(
@@ -272,10 +274,8 @@ describe.skipIf(!executable)("retained SSH shell protocol", () => {
 				const epoch = sessions.getExecutionEpoch("owner-a", target.name);
 				await closeConnection(target.name);
 				expect((await run("printf stale", { epoch })).outcome.cancelled).toBe(true);
-				expect((await run("printf '%s' \"${OMS_TRAMP_TEST_STATE-unset}\"")).summary.output).toBe("unset");
-				expect(
-					(await run("printf '%s' \"${OMS_TRAMP_TEST_STATE-unset}\"", { ownerId: "owner-b" })).summary.output,
-				).toBe("unset");
+				expect((await run(PRINT_TEST_STATE)).summary.output).toBe("unset");
+				expect((await run(PRINT_TEST_STATE, { ownerId: "owner-b" })).summary.output).toBe("unset");
 				expect((await run("printf '%s' \"$OMS_TRAMP_TEST_STATE\"", { target: other })).summary.output).toBe(
 					"other",
 				);
@@ -291,7 +291,7 @@ describe.skipIf(!executable)("retained SSH shell protocol", () => {
 		await run("export OMS_TRAMP_TEST_STATE=b", { target: oldTarget, ownerId: "owner-b" });
 		const oldChildren = children.slice();
 		const replacement = { ...target, password: "new-test-password" };
-		const next = await run("printf '%s' \"${OMS_TRAMP_TEST_STATE-unset}\"; export OMS_TRAMP_TEST_STATE=new", {
+		const next = await run(`${PRINT_TEST_STATE}; export OMS_TRAMP_TEST_STATE=new`, {
 			target: replacement,
 		});
 		expect(next.summary.output).toBe("unset");

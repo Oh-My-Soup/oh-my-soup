@@ -11,8 +11,7 @@ interface ParsedSshAddArgs {
 	host?: SSHHostConfig;
 }
 
-const SSH_PASSWORD_HELP =
-	"--password: ${ENV_VAR} references are expanded when the host is loaded; prefer them over literal passwords, especially in project-scope ssh.json.";
+const SSH_PASSWORD_HELP = `--password: \${ENV_VAR} references are expanded when the host is loaded; prefer them over literal passwords, especially in project-scope ssh.json.`;
 const SSH_ADD_USAGE =
 	"Usage: /ssh add <name> --host <host> [--user <user>] [--port <port>] [--key <keyPath>] [--password <value>] [--scope project|user]\n" +
 	SSH_PASSWORD_HELP;

@@ -16,8 +16,7 @@ import type { InteractiveModeContext } from "../types";
 import { groupBySource, readScopeFlag, type ScopeValue, showCommandMessage } from "./command-controller-shared";
 import { currentTheme } from "@oh-my-soup/pi-tui/theme/runtime";
 
-const SSH_PASSWORD_HELP =
-	"--password: ${ENV_VAR} references are expanded when the host is loaded; prefer them over literal passwords, especially in project-scope ssh.json.";
+const SSH_PASSWORD_HELP = `--password: \${ENV_VAR} references are expanded when the host is loaded; prefer them over literal passwords, especially in project-scope ssh.json.`;
 const SSH_ADD_USAGE =
 	"Usage: /ssh add <name> --host <host> [--user <user>] [--port <port>] [--key <keyPath>] [--password <value>] [--desc <description>] [--compat] [--scope project|user]\n" +
 	SSH_PASSWORD_HELP;

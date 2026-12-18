@@ -1139,14 +1139,15 @@ describe("settings, MCP, SSH, plugins, and context commands", () => {
 		const { runtime } = createRuntime();
 		runtime.cwd = dir.path();
 		await run(
-			"/ssh add password-host --host 10.0.0.1 --user root --password '${PROD_SSH_PASSWORD}' --scope project",
+			`/ssh add password-host --host 10.0.0.1 --user root --password '\${PROD_SSH_PASSWORD}' --scope project`,
 			runtime,
 		);
 		const config = await sshConfigWriter.readSSHConfigFile(getSSHConfigPath("project", dir.path()));
 		expect(config.hosts?.["password-host"]).toMatchObject({
 			host: "10.0.0.1",
 			username: "root",
-			password: "${PROD_SSH_PASSWORD}",
+			// Stored verbatim: the env reference is expanded only when the host is loaded.
+			password: `\${PROD_SSH_PASSWORD}`,
 		});
 	});
 

@@ -463,5 +463,5 @@ export async function unforwardSessionPorts(
 
 /** Close every ad hoc session (process shutdown). */
 export async function closeAllSessions(): Promise<void> {
-	for (const name of [...sessions.keys()]) await closeSession(name);
+	for (const name of sessions.keys()) await closeSession(name);
 }
