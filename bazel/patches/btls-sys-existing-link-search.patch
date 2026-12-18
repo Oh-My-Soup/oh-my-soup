@@ -1,0 +1,19 @@
+btls-sys 0.5.6 adds link-search paths for every BoringSSL layout it knows
+(lib, crypto, ssl and the build root). The bundled CMake build writes both
+archives to the build root and creates no lib/ or crypto/ directory, so the
+Zig linker warns about each nonexistent search path. Search only directories
+that exist after the build.
+
+--- a/build/main.rs
++++ b/build/main.rs
+@@ -702,7 +702,9 @@
+             .map(|s| dir.join(s))
+             .filter(|d| d.exists())
+             .unwrap_or(dir);
+-        println!("cargo:rustc-link-search=native={}", dir.display());
++        if dir.exists() {
++            println!("cargo:rustc-link-search=native={}", dir.display());
++        }
+     }
+ 
+     if let Some(cpp_lib) = get_cpp_runtime_lib(config) {

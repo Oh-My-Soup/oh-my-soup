@@ -226,6 +226,9 @@ crate.annotation(
 # Ninja generator (cmake-rs otherwise probes for Visual Studio and panics), and
 # win32-x64 takes @msvc_cc's toolchain-no-asm.cmake: BoringSSL's x86 Windows asm
 # is NASM-only and no NASM is available, so it builds the portable C crypto.
+# Its build script also adds BoringSSL layouts' lib/ and crypto/ link-search
+# dirs, which the bundled CMake build never creates; the Zig linker warns about
+# each missing one, so only existing dirs are searched.
 crate.annotation(
     build_script_env = {
         "CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc": "$${pwd}/external/+msvc_cc_repository+msvc_cc/toolchain-no-asm.cmake",
@@ -242,6 +245,9 @@ crate.annotation(
         "PATH": "$${pwd}/external/+darwin_cc_repository+darwin_cc_arm64/bin:$${pwd}/external/+darwin_cc_repository+darwin_cc_x64/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin:/run/current-system/sw/bin",
     },
     crate = "btls-sys",
+    patch_args = ["-p1"],
+    patches = ["//bazel/patches:btls-sys-existing-link-search.patch"],
+    version = "0.5.6",
 )
 
 # wasmtime-c-api-impl (tree-sitter's `wasm` feature) runs `cmake -P` to install

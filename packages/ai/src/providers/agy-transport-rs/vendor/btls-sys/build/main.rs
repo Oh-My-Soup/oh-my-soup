@@ -805,6 +805,13 @@ fn generate_bindings(config: &Config) -> Result<PathBuf, Box<dyn std::error::Err
         .merge_extern_blocks(true)
         .prepend_enum_name(true)
         .blocklist_type("max_align_t") // Not supported by bindgen on all targets, not used by BoringSSL
+        // stdlib.h's allocator reaches the bindings with `size_t` resolved to
+        // `c_ulong`, which rustc flags as a mismatched redefinition of the
+        // runtime symbols std uses. BoringSSL's API does not expose them.
+        .blocklist_function("malloc|calloc|realloc")
+        // BoringSSL only passes `FILE *`; recent glibc gives `_IO_FILE` a
+        // bitfield whose generated accessors trip `unnecessary_transmutes`.
+        .opaque_type("_IO_FILE")
         .clang_args(get_extra_clang_args_for_bindgen(config))
         .clang_arg("-I")
         .clang_arg(include_path.display().to_string());
