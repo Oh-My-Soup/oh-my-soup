@@ -178,7 +178,7 @@ jobs:
 
    check:
       name: Lint, type check & web build
-      runs-on: ${{ vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
+      runs-on: ${{ github.event_name != 'pull_request' && vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: ./.github/actions/bun-install
@@ -266,7 +266,7 @@ jobs:
    rust_validate:
       name: Validate Rust workspace (bazel)
       if: github.event_name != 'pull_request'
-      runs-on: ${{ vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
+      runs-on: ${{ github.event_name != 'pull_request' && vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: ./.github/actions/bun-install
@@ -329,7 +329,7 @@ jobs:
    # Job name says "bazel" for continuity with required checks.
    native_addons:
       name: Build native addons (bazel)
-      runs-on: ${{ vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
+      runs-on: ${{ github.event_name != 'pull_request' && vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
       # actions: write lets main prune superseded addon cache entries.
       permissions:
          contents: read
@@ -523,7 +523,7 @@ jobs:
       name: Build native addon (bazel, ${{ matrix.target }})
       needs: release_metadata
       if: github.event_name != 'pull_request'
-      runs-on: ${{ vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
+      runs-on: ${{ github.event_name != 'pull_request' && vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
       strategy:
          fail-fast: false
          matrix:
@@ -611,7 +611,7 @@ jobs:
 
    test_coding_agent_native:
       name: "Test coding-agent native/unit (TS) ${{ matrix.shard }}"
-      runs-on: ${{ vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
+      runs-on: ${{ github.event_name != 'pull_request' && vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
@@ -642,7 +642,7 @@ jobs:
 
    test_workspace:
       name: Test TS workspace fast
-      runs-on: ${{ vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
+      runs-on: ${{ github.event_name != 'pull_request' && vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 20
@@ -661,7 +661,7 @@ jobs:
 
    test_coding_agent_singleton:
       name: Test coding-agent singleton/global-state (TS)
-      runs-on: ${{ vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
+      runs-on: ${{ github.event_name != 'pull_request' && vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 20
@@ -678,7 +678,7 @@ jobs:
 
    test_ts_native:
       name: Test TS native/integration packages
-      runs-on: ${{ vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
+      runs-on: ${{ github.event_name != 'pull_request' && vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
@@ -697,7 +697,7 @@ jobs:
 
    test_coding_agent_ui:
       name: Test coding-agent UI/TUI (TS)
-      runs-on: ${{ vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
+      runs-on: ${{ github.event_name != 'pull_request' && vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
@@ -714,7 +714,7 @@ jobs:
 
    test_coding_agent_runtime:
       name: Test coding-agent runtime/session (TS)
-      runs-on: ${{ vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
+      runs-on: ${{ github.event_name != 'pull_request' && vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
@@ -734,7 +734,7 @@ jobs:
 
    test_smoke:
       name: Test CLI smoke (TS)
-      runs-on: ${{ vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
+      runs-on: ${{ github.event_name != 'pull_request' && vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 15
@@ -749,7 +749,7 @@ jobs:
 
    install_methods:
       name: Install method smoke tests
-      runs-on: ${{ vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
+      runs-on: ${{ github.event_name != 'pull_request' && vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       steps:
