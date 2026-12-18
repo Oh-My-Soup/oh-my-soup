@@ -911,7 +911,7 @@ Scheme names are trimmed and lowercased and must match `[a-z][a-z0-9+.-]*`.
 replaces the entire previous set — schemes missing from the new list are
 unregistered; an empty list clears all host schemes.
 
-Every built-in scheme (`local://`, `skill://`, `artifact://`, `security://`, `mcp://`, …) is reserved: RPC hosts cannot register or shadow one, and the request fails with `Host URI scheme is reserved by OMS: <scheme>://`. `security://` is OMS's producer-neutral, read-only security-analysis store.
+Every built-in scheme (`local://`, `skill://`, `security://`, `mcp://`, …) is reserved: RPC hosts cannot register or shadow one, and the request fails with `Host URI scheme is reserved by OMS: <scheme>://`. `security://` is OMS's producer-neutral, read-only security-analysis store.
 
 ## Event Stream Schema
 

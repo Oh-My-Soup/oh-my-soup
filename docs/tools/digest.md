@@ -7,10 +7,10 @@ Read `xd://digest` for the schema. Write one JSON object per call to `xd://diges
 ## Choose a view
 
 ```json
-{"source":"artifact://7"}
+{"source":"local://7.log"}
 ```
 
-Use a bare numeric `artifact://` URL from this session. Each input must be a completed UTF-8 text artifact (≤8 MiB and ≤200,000 lines), without NULs or an artifact truncation marker. Paths, selectors, linked files and live streams are not inputs. For larger logs or retained fragments, use `read` with a range such as `artifact://7:raw:1-100`.
+Use a bare session spill URL (`local://<N>.log`) from this session. Each input must be a completed UTF-8 text spill (≤8 MiB and ≤200,000 lines), without NULs or an artifact truncation marker. Paths, selectors, linked files and live streams are not inputs. For larger logs or retained fragments, use `read` with a range such as `local://7.log:raw:1-100`.
 
 | `mode` | Result |
 | --- | --- |
@@ -22,7 +22,7 @@ Use a bare numeric `artifact://` URL from this session. Each input must be a com
 | `expand` | Pages through one group's original occurrences in source order. |
 
 ```json
-{"source":"artifact://7","mode":"errors","budget":600}
+{"source":"local://7.log","mode":"errors","budget":600}
 ```
 
 `budget` limits the report in tokens (integer 64–16,000; default 1,200). Check omission notices: filtered groups also count as omitted. Raise the budget for more groups or statistics. Summaries can clip samples and collapse shared stack frames; use the reported `L` line number to read the original directly.
@@ -30,7 +30,7 @@ Use a bare numeric `artifact://` URL from this session. Each input must be a com
 ## Compare runs
 
 ```json
-{"source":"artifact://7","compare":"artifact://3"}
+{"source":"local://7.log","compare":"local://3.log"}
 ```
 
 Read counts from baseline **3** to current **7**. Groups are new, changed in count, resolved or unchanged. Matching uses normalized records, not exact lines or root causes. A resolved group is absent from the current capture, not proof of a fix. Only `auto` and `delta` accept `compare`.
@@ -38,13 +38,13 @@ Read counts from baseline **3** to current **7**. Groups are new, changed in cou
 ## Expand a group
 
 ```json
-{"source":"artifact://7","mode":"expand","group":2}
+{"source":"local://7.log","mode":"expand","group":2}
 ```
 
-Copy the positive `#N` from the report, not its row number. IDs are local to each artifact: for `resolved baseline #2`, use `artifact://3` instead. Omit `compare` when expanding.
+Copy the positive `#N` from the report, not its row number. IDs are local to each artifact: for `resolved baseline #2`, use `local://3.log` instead. Omit `compare` when expanding.
 
 ```json
-{"source":"artifact://7","mode":"expand","group":2,"offset":4,"budget":2400}
+{"source":"local://7.log","mode":"expand","group":2,"offset":4,"budget":2400}
 ```
 
 Continue only when the page reports `next offset=4` (substitute the returned value). `offset` counts occurrences skipped, defaults to zero and must be below the group count. Only `expand` accepts `group` and `offset`. If a single occurrence is clipped, increase the budget at the same offset or read its raw line range; the next offset advances past it.

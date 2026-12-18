@@ -73,10 +73,10 @@ When Mnemopi [reward learning](../mnemosyne-memory-backend.md#reward-learning) i
 
 ## Inspect a failure without rerunning
 
-Long failing output can include a grouped digest with a raw `artifact://` link. Diagnostics and comparisons use the original output, not the preview. Read the linked artifact directly or write to `xd://digest` with the returned artifact and group numbers:
+Long failing output can include a grouped digest with a raw `local://<N>.log` link. Diagnostics and comparisons use the original output, not the preview. Read the linked artifact directly or write to `xd://digest` with the returned artifact and group numbers:
 
 ```json
-{"source":"artifact://7","mode":"expand","group":1}
+{"source":"local://7.log","mode":"expand","group":1}
 ```
 
 Use the returned `offset` to continue through occurrences. A clipped digest preview alone does not invalidate the underlying report.

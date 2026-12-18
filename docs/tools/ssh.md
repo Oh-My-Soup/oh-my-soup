@@ -103,7 +103,7 @@ After connecting `build`, run a command with the `bash` tool:
 {"command":"uname -a","target":"build","cwd":"/srv/app"}
 ```
 
-`target` is the session/configured-host name, not an arbitrary new destination. A plain `cwd` must be an absolute remote path. Omit it to retain the POSIX shell's working directory (the login directory on first use). Remote calls are foreground-only: `name` and `async: true` are rejected, while `pty: true` is ignored with a notice. Results include `[ran on <target>: <address>]` and use the same output truncation/artifact behavior as local Bash. See [bash](bash.md#ssh-targets) for the full contract.
+`target` is the session/configured-host name, not an arbitrary new destination. A plain `cwd` must be an absolute remote path. Omit it to retain the POSIX shell's working directory (the login directory on first use). Remote calls reject a service `name` and `environment`, run a trailing `&` as a background job on the target, and ignore `pty: true` with a notice. Results include `[ran on <target>: <address>]` and use the same output truncation/artifact behavior as local Bash. See [bash](bash.md#ssh-targets) for the full contract.
 
 A TRAMP-style `cwd` selects the remote destination and connects lazily:
 

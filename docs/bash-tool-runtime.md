@@ -344,7 +344,7 @@ Only a matching model-scheduled `bash` call can request a [digest](tools/digest.
 
 The last automatic report for the same session, cwd, command, environment handle and overrides can supply a baseline (32-key conversation cache). Its unpruned Bash result must still be visible and its report and raw artifact must match their saved hashes. Otherwise the current report stands alone. This is not a snapshot of shell variables or workspace state.
 
-`[raw output: artifact://N]` points to the current capture. `[baseline: artifact://M]` identifies the source for resolved groups only. `details.meta.minimized.filter` is `digest` or `<filter>+digest`; the artifact ID always refers to the current original.
+`[raw output: local://N.log]` points to the current capture. `[baseline: local://M.log]` identifies the source for resolved groups only. `details.meta.minimized.filter` is `digest` or `<filter>+digest`; the artifact ID always refers to the current original.
 
 ## Live tool updates and async jobs
 

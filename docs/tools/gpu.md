@@ -10,7 +10,7 @@ const result = JSON.parse(await tool.gpu({
 print(result.device, result.values); // [58, 64, 139, 154]
 ```
 
-Use `json.loads(await tool.gpu({...}))` in Python. Up to 64 values are returned as `{device, values}`. Larger results include `count`, a `preview` and an `artifact://` address for the full JSON instead of `values`.
+Use `json.loads(await tool.gpu({...}))` in Python. Up to 64 values are returned as `{device, values}`. Larger results include `count`, a `preview` and an `artifact` field holding the `local://<N>.log` spill with the full JSON instead of `values`.
 
 | Operation | Flat row-major inputs | Result |
 | --- | --- | --- |

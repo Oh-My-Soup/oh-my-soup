@@ -190,7 +190,7 @@ Expensive relations require the owner/range predicates advertised in `sql_tables
 
 - A query returns a row-count line followed by JSON containing `columns`, `rows`, and optional backend `truncated`; the same result is available in `details.query`.
 - Native execution returns any `result`, `stdout`, and `stderr`, plus an explicit marker when the backend reports truncated execution output. Assign `_result_` in IDAPython/Ghidra Java or `result` in Binary Ninja Python.
-- Tool text has a 50 KiB UTF-8 inline cap. Oversized output becomes a head/tail excerpt with a byte-elision marker; when artifact storage is available, a `raw output: artifact://...` link retains the full pre-cap text.
+- Tool text has a 50 KiB UTF-8 inline cap. Oversized output becomes a head/tail excerpt with a byte-elision marker; when artifact storage is available, a `[raw output: local://<N>.log:raw]` link retains the full pre-cap text.
 - There is no fixed 50-row preview and no guarantee that an elided JSON excerpt remains parseable. The returned row count is not a count of all matching rows beyond a SQL `LIMIT`.
 - Select only needed columns, filter by function/address, and use a modest `LIMIT`. Missing rows in limited, truncated, or byte-elided output do not prove absence; refine the query or read the advertised artifact.
 

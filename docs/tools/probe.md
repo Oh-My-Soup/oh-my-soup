@@ -46,6 +46,6 @@ This is a restricted replay surface, not a general-purpose sandbox. No arbitrary
 
 ## Results and limits
 
-Rows show step number, output tokens and status. A failed assertion marks the replay failed but allows later steps to run. Read the returned `artifact://` URI for the input JSON and raw device response text; the first line can be replayed. The fixture directory is removed, **not** the transcript. Omit secrets. Session artifact storage is required.
+Rows show step number, output tokens and status. A failed assertion marks the replay failed but allows later steps to run. Read the returned `local://<N>.log` spill for the input JSON and raw device response text; the first line can be replayed. The fixture directory is removed, **not** the transcript. Omit secrets. Session artifact storage is required.
 
 Limits: 48 initial files, 1–24 steps, 256 KiB serialized input, 30 seconds. Crossing 4 MiB cumulative response text stops the replay with a failure; the oversized response is not recorded.

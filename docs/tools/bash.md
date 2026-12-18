@@ -79,7 +79,7 @@ A TRAMP-style `cwd` selects and connects to a remote destination without a separ
 - A simultaneous `target` must resolve to the same destination and credentials as `cwd`; conflicts are rejected before execution. Named targets cannot have their user or port overridden in a path.
 - POSIX commands reuse a retained shell per agent owner, authenticated destination, and selected shell, on both Windows and Unix clients. Calls to the same shell serialize; environment variables, functions, and working directory survive. A supplied `cwd` changes it; omission starts in the login directory on the first call and retains it thereafter. Plain `~` paths with `target` are refused; use a TRAMP `~/` path instead.
 - Timeout, cancellation, shell exit, disconnect, credential replacement, or owner disposal closes the retained shell. The next call creates a fresh one; commands are never replayed automatically. Native cmd/PowerShell remote commands remain one-shot.
-- SSH execution is foreground only: a service `name` or `async: true` is rejected. `pty: true` is ignored, with the notice `pty is local-only; ran the remote command without a terminal.`
+- Services and `environment` run locally: a remote call with a service `name` or `environment` is rejected. A trailing `&` runs the command as a background job on the target in its own shell, and a long foreground command auto-backgrounds as it does locally. `pty: true` is ignored, with the notice `[pty ignored: remote commands run without a terminal]`.
 - Completed results include `[ran on <target>: <address>]`. Timeout clamping, merged stdout/stderr, output truncation, and full-output `local://<N>.log` spill behave as for local execution.
 
 ## Builtins
