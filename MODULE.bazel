@@ -195,11 +195,14 @@ crate.from_cargo(
 # opusic-sys builds its bundled Opus via `cmake` and selects Ninja from PATH.
 # The target-specific toolchain keeps MSVC cross builds on the wrapper
 # compiler/linker; CFLAGS keeps Zig cross builds free of host UBSan links.
+# rules_rust gives build scripts NUM_JOBS=1, which cmake-rs passes on as a
+# serial `make -j1`; NUM_JOBS=8 builds with the CI runner's 8 vCPUs.
 crate.annotation(
     build_script_env = {
         "CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc": "$${pwd}/external/+msvc_cc_repository+msvc_cc/toolchain.cmake",
         "CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc": "$${pwd}/external/+msvc_cc_repository+msvc_cc_arm64/toolchain.cmake",
         "CFLAGS": "-fno-sanitize=undefined",
+        "NUM_JOBS": "8",
         "PATH": "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin:/run/current-system/sw/bin",
     },
     crate = "opusic-sys",
@@ -228,7 +231,8 @@ crate.annotation(
 # is NASM-only and no NASM is available, so it builds the portable C crypto.
 # Its build script also adds BoringSSL layouts' lib/ and crypto/ link-search
 # dirs, which the bundled CMake build never creates; the Zig linker warns about
-# each missing one, so only existing dirs are searched.
+# each missing one, so only existing dirs are searched. NUM_JOBS as opusic-sys:
+# a serial BoringSSL build was the last ~8 minutes of a cold native build.
 crate.annotation(
     build_script_env = {
         "CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc": "$${pwd}/external/+msvc_cc_repository+msvc_cc/toolchain-no-asm.cmake",
@@ -242,6 +246,7 @@ crate.annotation(
         "BINDGEN_EXTRA_CLANG_ARGS_aarch64_pc_windows_msvc": "-isystem $${pwd}/external/+xwin_sysroot_repository+xwin_sysroot_arm64/splat/crt/include -isystem $${pwd}/external/+xwin_sysroot_repository+xwin_sysroot_arm64/splat/sdk/include/ucrt -isystem $${pwd}/external/+xwin_sysroot_repository+xwin_sysroot_arm64/splat/sdk/include/um -isystem $${pwd}/external/+xwin_sysroot_repository+xwin_sysroot_arm64/splat/sdk/include/shared",
         "CFLAGS": "-fno-sanitize=undefined",
         "CXXFLAGS": "-fno-sanitize=undefined",
+        "NUM_JOBS": "8",
         "PATH": "$${pwd}/external/+darwin_cc_repository+darwin_cc_arm64/bin:$${pwd}/external/+darwin_cc_repository+darwin_cc_x64/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin:/run/current-system/sw/bin",
     },
     crate = "btls-sys",
