@@ -138,9 +138,14 @@ type GitHubCliTokenRunner = (ghPath: string) => Promise<string | undefined>;
 
 async function readGitHubCliToken(ghPath: string): Promise<string | undefined> {
 	try {
-		const result = await $`${ghPath} auth token --hostname github.com`.quiet().nothrow();
-		if (result.exitCode !== 0) return undefined;
-		const token = result.text().trim();
+		// A hung `gh` (keyring prompt, stalled credential helper) must not hang the
+		// update: past the probe timeout, ptree kills it and we fall back to anonymous.
+		const result = await ptree.exec([ghPath, "auth", "token", "--hostname", "github.com"], {
+			timeout: UPDATE_PROBE_TIMEOUT_MS,
+			allowNonZero: true,
+		});
+		if (!result.ok) return undefined;
+		const token = result.stdout.trim();
 		return token.length > 0 ? token : undefined;
 	} catch {
 		return undefined;
