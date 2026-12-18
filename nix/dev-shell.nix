@@ -12,6 +12,9 @@ let
     stdenv.cc.cc.lib
     zlib
   ];
+  # Bazel's autodetected host C toolchain links with lld when it exists
+  # (gold or bfd otherwise, which reject //crates/natives' export map).
+  linuxTools = with pkgs; [ lld ];
 in
 pkgs.mkShell (
   {
@@ -55,7 +58,7 @@ pkgs.mkShell (
         pcre2
         zlib
       ])
-      ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxLibraries;
+      ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux (linuxLibraries ++ linuxTools);
 
     PCRE2_SYS_STATIC = "1";
     RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
