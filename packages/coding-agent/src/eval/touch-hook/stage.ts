@@ -22,11 +22,8 @@ import * as path from "node:path";
 import { getAgentCacheDir } from "@oh-my-soup/pi-utils";
 import { stageRunnerFiles } from "../runner-cache";
 import PYHOOK from "./_oms_pyhook.py" with { type: "text" };
-// @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
 import PRELOAD from "./_oms_preload.cjs" with { type: "text" };
-// @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
 import TRACKER from "./_oms_touch.cjs" with { type: "text" };
-// @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
 import WORKER from "./_oms_touch_worker.cjs" with { type: "text" };
 import SITECUSTOMIZE from "./sitecustomize.py" with { type: "text" };
 import { TOUCH_PRELOAD, TOUCH_TRACKER, TOUCH_WORKER } from "./env";

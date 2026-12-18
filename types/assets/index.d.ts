@@ -69,6 +69,29 @@ declare module "*.css" {
 	export default content;
 }
 
+// MCP eval namespace runtime, imported as text (coding-agent src/mcp/eval-namespaces.ts).
+declare module "*/eval-namespace.js" {
+	const content: string;
+	export default content;
+}
+
+// Touch-hook Node preload, tracker and worker sources staged to disk as text
+// (coding-agent src/eval/touch-hook/stage.ts).
+declare module "*/_oms_preload.cjs" {
+	const content: string;
+	export default content;
+}
+
+declare module "*/_oms_touch.cjs" {
+	const content: string;
+	export default content;
+}
+
+declare module "*/_oms_touch_worker.cjs" {
+	const content: string;
+	export default content;
+}
+
 declare module "*/template.js" {
 	const content: string;
 	export default content;
@@ -84,4 +107,16 @@ declare module "*.generated.js" {
 declare module "axe-core/axe.min.js" {
 	const content: string;
 	export default content;
+}
+
+// Camoufox data files embedded with { type: "file" } (coding-agent src/tools/browser/launch.ts);
+// the default export is the on-disk path of the asset.
+declare module "camoufox-js/dist/data-files/territoryInfo.xml" {
+	const path: string;
+	export default path;
+}
+
+declare module "camoufox-js/dist/data-files/webgl_data.db" {
+	const path: string;
+	export default path;
 }
