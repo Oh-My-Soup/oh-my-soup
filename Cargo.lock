@@ -6583,7 +6583,6 @@ dependencies = [
  "regex",
  "serde_json",
  "smallvec",
- "unicode-width",
  "url",
  "zstd",
 ]

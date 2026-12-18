@@ -3259,8 +3259,8 @@ mod tests {
 	#[test]
 	fn latex_delimiters_preserve_source_but_leave_code_and_currency_alone() {
 		assert_eq!(
-			md(r#"<p>At \(a_i &lt; b\), pay $5 or $10.</p>
-				<p>\[\frac{a}{b} + c_{t}\]</p><p><code>\(a\)</code> and $$x^2$$.</p>"#),
+			md(r"<p>At \(a_i &lt; b\), pay $5 or $10.</p>
+				<p>\[\frac{a}{b} + c_{t}\]</p><p><code>\(a\)</code> and $$x^2$$.</p>"),
 			"At $a_i < b$, pay $5 or $10.\n\n$$\n\\frac{a}{b} + c_{t}\n$$\n\n`\\(a\\)` \
 			 and\n\n$$\nx^2\n$$\n\n.\n",
 		);
