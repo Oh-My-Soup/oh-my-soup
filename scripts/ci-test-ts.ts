@@ -76,8 +76,10 @@ const validModes: Record<Mode, true> = {
 // one alphabetical run (ten `cli-*` files once made a 67s chunk beside a 5s
 // median), and chunks are numbered heaviest-first. With no history for any of a
 // bucket's files the plan falls back to consecutive alphabetical runs. The
-// singleton/global-state bucket is left whole: its suites co-locate in one
-// process to exercise process-wide state, so they must not split.
+// singleton/global-state bucket chunks like the rest: its suites mutate
+// process-wide state (Settings, env, fake timers), so files within a process
+// run one at a time (`parallel: 1`), while separate chunk processes cannot
+// share that state. As one 166-file process it outgrew the 600 s chunk watchdog.
 //
 // The UI/TUI bucket uses a smaller chunk (5) than the others: its suites build up
 // native ghostty-vt cells, and bun 1.3.14's GC aborts (SIGTRAP/SIGABRT, exit
@@ -87,7 +89,7 @@ const validModes: Record<Mode, true> = {
 // 10-file chunk aborts ~50% of runs while either 5-file half is 0/20; halving the
 // chunk keeps each process under the threshold.
 const codingAgentBucketPlans: Record<CodingAgentBucket, { label: string; parallel: number; chunkSize?: number }> = {
-	singleton: { label: "singleton/global-state bucket", parallel: 1 },
+	singleton: { label: "singleton/global-state bucket", parallel: 1, chunkSize: 10 },
 	ui: { label: "UI/TUI bucket", parallel: 1, chunkSize: 5 },
 	runtime: { label: "runtime/session bucket", parallel: 1, chunkSize: 10 },
 	native: { label: "native/tooling/browser/unit bucket", parallel: 1, chunkSize: 10 },
