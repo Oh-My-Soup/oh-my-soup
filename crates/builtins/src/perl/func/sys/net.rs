@@ -395,21 +395,34 @@ mod unix {
 		}
 	}
 
+	// A `struct timeval`: `tv_sec` then `tv_usec`, each as wide as the platform's
+	// field. The widths come from the struct itself rather than libc's
+	// `time_t`/`suseconds_t` aliases, which libc deprecates on musl.
 	fn pack_time(time: Option<Duration>) -> Vec<u8> {
 		let d = time.unwrap_or_default();
+		let tv = libc::timeval { tv_sec: d.as_secs() as _, tv_usec: d.subsec_micros() as _ };
+		let (sec, usec) = (tv.tv_sec.to_ne_bytes(), tv.tv_usec.to_ne_bytes());
 		let mut bytes = vec![0; size_of::<libc::timeval>()];
-		let sec = (d.as_secs() as libc::time_t).to_ne_bytes();
-		let usec = (d.subsec_micros() as libc::suseconds_t).to_ne_bytes();
 		bytes[..sec.len()].copy_from_slice(&sec);
 		bytes[sec.len()..sec.len() + usec.len()].copy_from_slice(&usec);
 		bytes
 	}
 
 	fn unpack_time(bytes: &[u8]) -> io::Result<Option<Duration>> {
-		let sec = libc::time_t::from_ne_bytes(take(bytes, 0)?);
-		let usec = libc::suseconds_t::from_ne_bytes(take(bytes, size_of::<libc::time_t>())?);
+		let tv = libc::timeval { tv_sec: 0, tv_usec: 0 };
+		let sec_width = size_of_val(&tv.tv_sec);
+		let sec = int_at(bytes, 0, sec_width)?;
+		let usec = int_at(bytes, sec_width, size_of_val(&tv.tv_usec))?;
 		if sec < 0 || !(0..1_000_000).contains(&usec) { return Err(invalid()); }
 		let duration = Duration::new(sec as u64, usec as u32 * 1_000);
 		Ok((!duration.is_zero()).then_some(duration))
+	}
+
+	fn int_at(bytes: &[u8], at: usize, width: usize) -> io::Result<i64> {
+		match width {
+			4 => take::<4>(bytes, at).map(|b| i32::from_ne_bytes(b).into()),
+			8 => take::<8>(bytes, at).map(i64::from_ne_bytes),
+			_ => Err(invalid()),
+		}
 	}
 }

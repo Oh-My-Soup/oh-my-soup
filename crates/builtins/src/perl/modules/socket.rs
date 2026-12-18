@@ -131,8 +131,10 @@ const LINUX: &[(&str, i64)] = &[
 	("IPV6_ADD_MEMBERSHIP", libc::IPV6_ADD_MEMBERSHIP as i64), ("IPV6_DROP_MEMBERSHIP", libc::IPV6_DROP_MEMBERSHIP as i64), ("IPV6_MTU", libc::IPV6_MTU as i64),
 	("IPV6_MTU_DISCOVER", libc::IPV6_MTU_DISCOVER as i64), ("IPV6_RECVERR", libc::IPV6_RECVERR as i64), ("IPV6_ROUTER_ALERT", libc::IPV6_ROUTER_ALERT as i64),
 	("SO_LOCK_FILTER", libc::SO_LOCK_FILTER as i64), ("SO_RCVBUFFORCE", libc::SO_RCVBUFFORCE as i64), ("SO_SNDBUFFORCE", libc::SO_SNDBUFFORCE as i64),
-	("NI_IDN", libc::NI_IDN as i64),
 ];
+// musl has no NI_IDN.
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+const GLIBC: &[(&str, i64)] = &[("NI_IDN", libc::NI_IDN as i64)];
 
 /// Packed IPv4 constants (`inet_aton` form).
 const INET_ADDRESSES: &[(&str, Ipv4Addr)] = &[
@@ -148,6 +150,8 @@ fn platform_constants() -> impl Iterator<Item = (&'static str, i64)> {
 	tables.push(APPLE);
 	#[cfg(target_os = "linux")]
 	tables.push(LINUX);
+	#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+	tables.push(GLIBC);
 	tables.into_iter().flatten().copied()
 }
 
