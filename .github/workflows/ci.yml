@@ -631,8 +631,9 @@ jobs:
               targets: linux-x64
          - name: Test coding-agent native/unit bucket
            env:
-              # Real CLI chunks spawn child processes; four workers starve event delivery on 4-core runners.
-              OMS_TEST_CONCURRENCY: "2"
+              # Real CLI chunks spawn child processes; four workers starve event delivery on 4-core
+              # hosted runners, while 8-vCPU vmon runners take four.
+              OMS_TEST_CONCURRENCY: ${{ github.event_name != 'pull_request' && vars.OMS_CI_RUNNER && '4' || '2' }}
               OMS_TEST_SHARD: ${{ matrix.shard }}
               # mupdf/PDF extraction took ~7 minutes under a full 8-wide fan-out;
               # the default 600 s watchdog killed it. Keep the watchdog for hangs
