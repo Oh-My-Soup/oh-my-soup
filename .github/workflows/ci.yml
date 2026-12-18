@@ -277,27 +277,20 @@ jobs:
          - name: Rust tests
            # The ulimit guard runs in the step that launches the bazel server
            # (limits are per-process and the server persists across steps).
+           # `--config=rust-checks` gives the tests the build settings of the
+           # clippy and rustfmt steps, so the server keeps its analysis cache.
            run: |
               if [ "$(ulimit -Sn)" != unlimited ] && [ "$(ulimit -Sn)" -lt 65536 ]; then ulimit -Sn 65536 || true; fi
-              bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" test //crates/...
-         # Clippy scope mirrors `cargo clippy --workspace` (libraries plus
-         # oms-shell's obash binary, no tests), split by lint policy: crates with
-         # `[lints] workspace = true` get the workspace policy.
-         # oms-builtins allows every clippy group in its own manifest (ported
-         # uutils/jaq code) but is still held to zero rustc warnings;
-         # Cargo honors that via `[lints]`, Bazel via the clippy-ported config.
-         - name: Clippy (workspace lint policy on opted-in crates)
+              bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" test --config=rust-checks //crates/...
+         # Clippy scope mirrors `cargo clippy --workspace`: libraries plus the
+         # natives and oms-shell binaries, no tests. Each crate's `lint_config`
+         # carries its Cargo `[lints]` policy (the workspace policy, or the
+         # clippy allows of the ported oms-builtins code), so one build checks
+         # every policy while `-Dwarnings` keeps rustc warnings at zero.
+         - name: Clippy
            run: |
-              bazelisk query "kind('rust_library|rust_shared_library|rust_binary', //crates/ast/... + //crates/diff/... + //crates/edit/... + //crates/iso/... + //crates/natives/... + //crates/shell/... + //crates/vcs/... + //crates/voice/... + //crates/vulkan/... + //crates/xfs/...)" \
-                | xargs bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=clippy-strict --
-         - name: Clippy (default lints elsewhere)
-           run: |
-              bazelisk query "kind('rust_library|rust_shared_library', //crates/... - (//crates/ast/... + //crates/diff/... + //crates/edit/... + //crates/iso/... + //crates/natives/... + //crates/shell/... + //crates/vcs/... + //crates/voice/... + //crates/vulkan/... + //crates/xfs/...) - //crates/builtins/...)" \
+              bazelisk query "kind('rust_library|rust_shared_library|rust_binary', //crates/...)" \
                 | xargs bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=clippy --
-         - name: Clippy (manifest allows on ported oms-builtins)
-           run: |
-              bazelisk query "kind('rust_library|rust_shared_library', //crates/builtins/...)" \
-                | xargs bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=clippy-ported --
          - name: Rustfmt
            run: bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=rustfmt //crates/...
          # The bazel-cache action only restores; without an explicit save every
@@ -795,7 +788,8 @@ jobs:
            with:
               targets: ${{ matrix.native_targets }}
          - name: Install pinned Rust toolchain
-           run: rustup show active-toolchain
+           # Reads rust-toolchain.toml; rustup deprecates implicit installs on first use.
+           run: rustup toolchain install
          - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2
            with:
               tool: nextest

@@ -51,33 +51,32 @@ build:macos --@rules_rust//rust/settings:extra_exec_rustc_flag=-Clink-arg=-Wl,-S
 
 
 # --- Rust validation (replaces cargo clippy/nextest in CI) --------------------
-# Mirrors cargo semantics. Crates with `[lints] workspace = true` set
-# `lint_config = "//bazel/lints:workspace_lints"` (generated from Cargo.toml).
-# The clippy aspect applies that policy before command-line flags, so
-# `--config=clippy` (`-Dwarnings`) still enforces workspace lints when the CI
-# strict query omits an opted-in crate. `--config=clippy-strict` repeats the
-# same policy from bazel/clippy.bazelrc. oms-builtins allows every clippy group
-# in its manifest (ported uutils/jaq code) while keeping rustc warnings at
-# zero; the aspect ignores Cargo `[lints]`, so clippy-ported re-states those
-# allows on top of -Dwarnings.
+# Mirrors cargo semantics: the aspect ignores Cargo `[lints]`, so each crate's
+# policy is a `lint_config`. Crates with `[lints] workspace = true` set
+# `lint_config = "//bazel/lints:workspace_lints"` (generated from Cargo.toml);
+# oms-builtins re-states its manifest's clippy allows (ported uutils/jaq code)
+# in `//crates/builtins:lints`. The clippy aspect applies `lint_config` before
+# command-line flags, so one `--config=clippy` (`-Dwarnings`) build holds every
+# crate to its own policy and keeps rustc warnings at zero.
+# `--config=clippy-strict` repeats the workspace policy from
+# bazel/clippy.bazelrc.
+# Changing a build setting between commands discards the server's analysis
+# cache, so clippy and rustfmt share one set (`--config=rust-checks`), which
+# CI also passes to the Rust tests.
+build:rust-checks --@rules_rust//rust/settings:clippy_flag=-Dwarnings
+build:rust-checks --@rules_rust//rust/settings:rustfmt.toml=//:rustfmt.toml
+build:clippy --config=rust-checks
 build:clippy --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
 build:clippy --output_groups=+clippy_checks
-build:clippy --@rules_rust//rust/settings:clippy_flag=-Dwarnings
 # CI passes `bazelisk query` results as explicit targets; platform-only ones
 # (the macOS input_release_helper on Linux) are skipped instead of failing.
 build:clippy --skip_incompatible_explicit_targets
 build:clippy-strict --config=clippy
-build:clippy-ported --config=clippy
-build:clippy-ported --@rules_rust//rust/settings:clippy_flag=-Aclippy::all
-build:clippy-ported --@rules_rust//rust/settings:clippy_flag=-Aclippy::pedantic
-build:clippy-ported --@rules_rust//rust/settings:clippy_flag=-Aclippy::nursery
-build:clippy-ported --@rules_rust//rust/settings:clippy_flag=-Aclippy::cargo
-build:clippy-ported --@rules_rust//rust/settings:clippy_flag=-Aunfulfilled_lint_expectations
 import %workspace%/bazel/clippy.bazelrc
 # rustfmt check via aspect, against the workspace rustfmt.toml.
+build:rustfmt --config=rust-checks
 build:rustfmt --aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect
 build:rustfmt --output_groups=+rustfmt_checks
-build:rustfmt --@rules_rust//rust/settings:rustfmt.toml=//:rustfmt.toml
 test --test_output=errors
 test --test_summary=terse
 # Forward the CI marker through the scrubbed test env; see the CI-skip guard

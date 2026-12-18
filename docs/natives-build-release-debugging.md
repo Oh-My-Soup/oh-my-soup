@@ -185,23 +185,18 @@ build --disk_cache=~/.cache/bazel-disk
 On non-PR events all three jobs use `vars.OMS_CI_RUNNER` when configured, otherwise `ubuntu-22.04`; pull requests always run on `ubuntu-22.04`, so PR code never reaches the self-hosted runners. Hosted runners restore the fork's disk cache; selecting `vmon-large/from=oms-ci` uses the fork's vmon node (`oms-ci` template and node Bazel cache) instead. On non-PR events, `rust_validate` runs:
 
 ```bash
-bazelisk --bazelrc="$rc" test //crates/...                 # Bazel Rust test targets
-# clippy scope mirrors `cargo clippy --workspace` (libraries, plus oms-shell's
-# `obash` binary in the strict set), split by
-# lint policy via a query kind filter:
-bazelisk query "kind('rust_library|rust_shared_library|rust_binary', //crates/ast/... + //crates/diff/... + //crates/edit/... + //crates/iso/... + //crates/natives/... + //crates/shell/... + //crates/vcs/... + //crates/voice/... + //crates/xfs/...)" \
-  | xargs bazelisk --bazelrc="$rc" build --config=clippy-strict --
-bazelisk query "kind('rust_library|rust_shared_library', //crates/... - (…strict set…) - //crates/builtins/...)" \
+bazelisk --bazelrc="$rc" test --config=rust-checks //crates/...   # Bazel Rust test targets
+# clippy scope mirrors `cargo clippy --workspace` (libraries, plus the natives
+# and oms-shell binaries); each crate's lint_config carries its lint policy:
+bazelisk query "kind('rust_library|rust_shared_library|rust_binary', //crates/...)" \
   | xargs bazelisk --bazelrc="$rc" build --config=clippy --
-bazelisk query "kind('rust_library|rust_shared_library', //crates/builtins/...)" \
-  | xargs bazelisk --bazelrc="$rc" build --config=clippy-ported --
 bazelisk --bazelrc="$rc" build --config=rustfmt //crates/...
 ```
 
 - `--config=clippy` = rules_rust clippy aspect + `-Dwarnings`; `--config=clippy-strict` layers the generated `bazel/clippy.bazelrc` for crates with `[lints] workspace = true`.
-- Opted-in crates also set `lint_config = "//bazel/lints:workspace_lints"`. The clippy aspect applies that policy before `-Dwarnings`, so `--config=clippy` enforces workspace lints on any scheduled target even when the strict query omits a crate. `bun scripts/gen-clippy-bazelrc.ts --check` fails if a `crates/*/Cargo.toml` with `[lints] workspace = true` is missing `lint_config` or defines a target (such as a `rust_binary` outside the strict list) that `.github/workflows/ci.yml` does not schedule for Clippy.
-- `--config=clippy-ported` retains zero rustc warnings while allowing the clippy groups permitted by the ported `oms-builtins` manifest.
-- `--config=rustfmt` = rustfmt aspect against the workspace `rustfmt.toml`.
+- Opted-in crates also set `lint_config = "//bazel/lints:workspace_lints"`. The clippy aspect applies that policy before `-Dwarnings`, so `--config=clippy` enforces workspace lints on any scheduled target. `bun scripts/gen-clippy-bazelrc.ts --check` fails if a `crates/*/Cargo.toml` with `[lints] workspace = true` is missing `lint_config` or defines a target that `.github/workflows/ci.yml` does not schedule for Clippy.
+- `oms-builtins` sets `lint_config = ":lints"`, which allows the clippy groups its ported manifest allows; `-Dwarnings` still keeps its rustc warnings at zero.
+- `--config=rustfmt` = rustfmt aspect against the workspace `rustfmt.toml`. Tests, clippy and rustfmt share `--config=rust-checks`, so the Bazel server keeps its analysis cache between them.
 
 On non-PR events, `native_addons` builds `NATIVES_X64_TARGETS` one at a time to avoid concurrent-link OOMs and uploads the pair as `natives-linux-x64`. In parallel, `native_addons_cross` uses the target list from `release_metadata` to build the other seven targets, each on a separate Linux runner. CI checks once that the pair and matrix together cover exactly the `//:natives-all` srcs. Only the darwin-arm64 leg checks that its addon embeds the Apple Foundation Models bridge dylib while linking neither the Swift runtime nor FoundationModels (the addon dlopens the bridge only on macOS 27+).
 

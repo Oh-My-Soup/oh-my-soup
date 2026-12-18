@@ -92,9 +92,10 @@ test("coverage ignores stray files and requires a real top-level lint_config att
 test("coverage flags opted-in binaries not scheduled by ci.yml and passes once scheduled", async () => {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "oms-clippy-ci-schedule-"));
 	try {
+		// Binaries scheduled for one crate only, libraries everywhere.
 		const ciYamlPath = path.join(root, ".github", "workflows", "ci.yml");
-		const repoCiYaml = await Bun.file(path.join(repoRoot, ".github", "workflows", "ci.yml")).text();
-		await Bun.write(ciYamlPath, repoCiYaml);
+		const splitCi = `jobs:\n  rust_validate:\n    steps:\n      - name: Clippy\n        run: |\n          bazelisk query "kind('rust_binary', //crates/shell/...) + kind('rust_library|rust_shared_library', //crates/...)" \\\n            | xargs bazelisk build --config=clippy --\n`;
+		await Bun.write(ciYamlPath, splitCi);
 
 		await writeCrate(
 			root,

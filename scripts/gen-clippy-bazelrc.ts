@@ -604,7 +604,7 @@ function extractClippyMatchersFromRun(run: string): CiClippyTargetMatcher[] {
 	for (const rawLine of normalized.split("\n")) {
 		const line = rawLine.trim();
 		if (line.length === 0 || line.startsWith("#")) continue;
-		// Match `--config=clippy` and `--config=clippy-strict` (not `--config=clippy-ported`).
+		// Match `--config=clippy` and `--config=clippy-strict`.
 		if (!/--config=clippy(?:-strict)?(?:\s|$)/.test(line)) continue;
 
 		const queryCmd = /\b(?:bazelisk|bazel)\s+query\b/.exec(line);

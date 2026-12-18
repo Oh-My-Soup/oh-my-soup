@@ -1,6 +1,6 @@
 load("@bazel_skylib//rules:native_binary.bzl", "native_test")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_lint_config", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -112,6 +112,21 @@ _BUILTINS_FEATURES = [
     "utils",
 ]
 
+# The `[lints]` table of Cargo.toml: the ported uutils/jaq code allows every
+# clippy group, while `--config=clippy` still holds rustc warnings at zero.
+rust_lint_config(
+    name = "lints",
+    clippy = {
+        "all": "allow",
+        "cargo": "allow",
+        "nursery": "allow",
+        "pedantic": "allow",
+    },
+    rustc = {
+        "unfulfilled_lint_expectations": "allow",
+    },
+)
+
 # First-party: the in-process command-line utilities and process builtins the
 # shell ships.
 rust_library(
@@ -132,6 +147,7 @@ rust_library(
     crate_features = _BUILTINS_FEATURES,
     crate_name = "oms_builtins",
     edition = "2024",
+    lint_config = ":lints",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     version = "0.2.0",
     deps = all_crate_deps(normal = True) + [
