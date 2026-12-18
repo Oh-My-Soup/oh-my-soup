@@ -82,6 +82,8 @@ fn credential(name: &[u8]) -> bool {
 }
 
 /// Shared credential basename policy for host change tracking and jfind.
+/// Test builds compile out napi registration, this export's only caller.
+#[cfg(not(test))]
 #[napi]
 pub fn is_credential_file_name(name: String) -> bool {
 	credential(name.as_bytes())

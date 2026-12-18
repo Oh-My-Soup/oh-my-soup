@@ -6130,7 +6130,7 @@ impl<'a> BlockIndex<'a> {
 
 	/// The source with `text` inserted before 0-based `row`, reparsed from
 	/// this tree (a `row` past the last one appends).
-	fn edited(&self, row: usize, text: &str) -> Result<Edited> {
+	fn edited(&self, row: usize, text: &str) -> Result<Edited<'_>> {
 		let (at, insert, appended) = match self.line_starts.get(row) {
 			Some(start) if *start < self.code.len() || self.code.ends_with('\n') => {
 				(*start, format!("{text}\n"), false)

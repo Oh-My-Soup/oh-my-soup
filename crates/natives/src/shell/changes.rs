@@ -532,7 +532,9 @@ impl TouchSession {
 
 /// Whether the embedded shell traces external writes through Linux
 /// `seccomp_unotify`, requiring no `PYTHONPATH`/`NODE_OPTIONS`/`BUN_OPTIONS`
-/// hook injection for bash runs.
+/// hook injection for bash runs. Test builds compile out napi registration,
+/// which is this export's only caller.
+#[cfg(not(test))]
 #[napi]
 pub fn has_seccomp_tracking() -> bool {
 	oms_shell::has_seccomp_tracking()
