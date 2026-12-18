@@ -599,7 +599,10 @@ async fn endless_nul_input_is_not_kept() {
 	assert!(result.timed_out, "{result:?}");
 	let read = read1 - read0;
 	let grew = rss1.saturating_sub(rss0);
-	assert!(read >= 1 << 20, "the read did not run: {read} bytes read in 1 s");
+	// Enough input for the memory bound below to mean something. Hosted CI
+	// runners have read just under 1 MiB in this second, so the floor is
+	// 256 KiB: a `read` that stalls still reads nothing.
+	assert!(read >= 1 << 18, "the read did not run: {read} bytes read in 1 s");
 	assert!(grew < read / 4, "kept {grew} bytes of {read} read");
 }
 
