@@ -42,9 +42,36 @@ jobs:
               "$HOME/.local/bin/oms" --version
               "$HOME/.local/bin/oms" --smoke-test
 
+   install_sh_rhel:
+      name: "install.sh: ${{ matrix.image }} (${{ matrix.os }})"
+      strategy:
+         fail-fast: false
+         matrix:
+            os: [ubuntu-22.04, ubuntu-24.04-arm]
+            image: [almalinux:8, almalinux:9]
+      runs-on: ${{ matrix.os }}
+      container: ${{ matrix.image }}
+      steps:
+         - name: curl install.sh | sh
+           run: |
+              set -euo pipefail
+              curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/scripts/install.sh" \
+                | sh -s -- ${TAG:+--ref "$TAG"}
+         - name: Run the installed binary
+           env:
+              OMS_SMOKE_REQUIRE_AGY_TRANSPORT: "1"
+           run: |
+              set -euo pipefail
+              "$HOME/.local/bin/oms" --version
+              "$HOME/.local/bin/oms" --smoke-test
+
    install_sh_musl:
-      name: "install.sh: alpine (musl)"
-      runs-on: ubuntu-22.04
+      name: "install.sh: alpine (musl, ${{ matrix.os }})"
+      strategy:
+         fail-fast: false
+         matrix:
+            os: [ubuntu-22.04, ubuntu-24.04-arm]
+      runs-on: ${{ matrix.os }}
       container: alpine:3.22
       steps:
          # curl is what the installer runs on; libstdc++/libgcc are what the
@@ -59,6 +86,8 @@ jobs:
               curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/scripts/install.sh" \
                 | sh -s -- ${TAG:+--ref "$TAG"}
          - name: Run the installed binary
+           env:
+              OMS_SMOKE_REQUIRE_AGY_TRANSPORT: "1"
            run: |
               set -eu
               "$HOME/.local/bin/oms" --version

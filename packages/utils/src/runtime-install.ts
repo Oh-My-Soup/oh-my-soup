@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as Module from "node:module";
 import * as path from "node:path";
+import { resolveBunCliInvocation } from "./bun-cli";
 import { getManagedBunEnv } from "./env";
 import { withFileLock } from "./file-lock";
 import { isEexist, isEnoent } from "./fs-error";
@@ -438,11 +439,13 @@ export async function runAsBun(
 	// also keeps a terminal's Ctrl-C from reaching it: our exit must end that tree itself, or it keeps
 	// installing beside the next attempt.
 	const abort = new AbortController();
-	// `process.execPath` is plain bun in source/bundle mode and the compiled
-	// binary otherwise; BUN_BE_BUN makes the compiled binary act as bun.
-	const run = ptree.exec([process.execPath, ...args], {
+	// Source runs invoke bun directly; non-AOT compiled binaries re-enter with
+	// BUN_BE_BUN=1; AOT binaries resolve an external `bun` CLI executable.
+	const baseEnv = { ...getManagedBunEnv(Bun.env), ...options.env };
+	const invocation = resolveBunCliInvocation({ env: baseEnv });
+	const run = ptree.exec([invocation.executable, ...args], {
 		cwd: options.cwd,
-		env: { ...getManagedBunEnv(Bun.env), BUN_BE_BUN: "1", ...options.env },
+		env: { ...baseEnv, ...invocation.env },
 		timeout: options.timeoutMs,
 		signal: abort.signal,
 		detached: true,

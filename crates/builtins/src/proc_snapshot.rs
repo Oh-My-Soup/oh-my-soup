@@ -175,10 +175,17 @@ fn procargs2_strings(buffer: &[u8]) -> Option<(usize, impl Iterator<Item = &[u8]
 #[cfg(target_os = "linux")]
 pub mod sys {
 	use std::{
-		fs,
+		fs, io,
 		os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
 		str::{FromStr, SplitWhitespace},
 	};
+
+	#[cfg(test)]
+	thread_local! {
+		/// Forces [`open_pidfd_result`] to report `ENOSYS` on this thread, as on
+		/// Linux kernels older than 5.3 (e.g. RHEL 8's 4.18).
+		pub static FORCE_PIDFD_ENOSYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+	}
 
 	/// Every pid `/proc` lists.
 	pub fn pids() -> impl Iterator<Item = i32> {
@@ -189,15 +196,30 @@ pub mod sys {
 			.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
 	}
 
+	/// Opens a pidfd on whichever process holds `pid` now, preserving the kernel
+	/// errno so callers can distinguish `ENOSYS` (kernels predating Linux 5.3,
+	/// such as RHEL 8's 4.18) from `ESRCH` or permission errors.
+	///
+	/// # Errors
+	/// Returns the `pidfd_open(2)` OS error on failure.
+	pub fn open_pidfd_result(pid: i32) -> io::Result<OwnedFd> {
+		#[cfg(test)]
+		if FORCE_PIDFD_ENOSYS.get() {
+			return Err(io::Error::from_raw_os_error(libc::ENOSYS));
+		}
+		// SAFETY: pidfd_open takes scalar arguments and returns a new owned fd.
+		let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+		if fd < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		// SAFETY: a successful pidfd_open returned a uniquely owned descriptor.
+		Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+	}
+
 	/// Opens a pidfd on whichever process holds `pid` now; callers pin identity
 	/// by re-checking [`start_time`] after the open.
 	pub fn open_pidfd(pid: i32) -> Option<OwnedFd> {
-		// SAFETY: pidfd_open takes scalar arguments and returns a new owned fd.
-		let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-		(fd >= 0).then(|| {
-			// SAFETY: a successful pidfd_open returned a uniquely owned descriptor.
-			unsafe { OwnedFd::from_raw_fd(fd as i32) }
-		})
+		open_pidfd_result(pid).ok()
 	}
 
 	/// Sends `signal` through `pidfd`, which can never reach a recycled pid.
@@ -233,6 +255,16 @@ pub mod sys {
 	/// with the pid it identifies a process across pid reuse.
 	pub fn start_time(pid: i32) -> Option<u64> {
 		stat_field(pid, 19)
+	}
+
+	/// Process state (`state`, field 3) and start time (`starttime`, field 22)
+	/// from a single read of `/proc/<pid>/stat`.
+	pub fn state_and_start_time(pid: i32) -> Option<(char, u64)> {
+		let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+		let mut fields = stat_fields(&stat)?;
+		let state = fields.next()?.chars().next()?;
+		let start_time = fields.nth(18)?.parse().ok()?;
+		Some((state, start_time))
 	}
 
 	/// The recorded parent pid (`ppid`, field 4).
@@ -459,8 +491,12 @@ mod proc_snapshot {
 			if signal == 0 {
 				return alive();
 			}
-			let Some(pidfd) = sys::open_pidfd(self.pid) else {
-				return false;
+			let pidfd = match sys::open_pidfd_result(self.pid) {
+				Ok(fd) => Some(fd),
+				// Linux kernels before 5.3 (e.g. RHEL 8's 4.18) lack pidfd_open;
+				// fall back to start-time validation plus kill(2).
+				Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => None,
+				Err(_) => return false,
 			};
 			if !alive() {
 				return false;
@@ -474,7 +510,12 @@ mod proc_snapshot {
 					return libc::sigqueue(self.pid, signal, value_arg) == 0;
 				}
 			}
-			sys::pidfd_send_signal(pidfd.as_fd(), signal)
+			match pidfd {
+				Some(pidfd) => sys::pidfd_send_signal(pidfd.as_fd(), signal),
+				// SAFETY: `self.pid` was just matched against `self.stat.start_time`
+				// and `libc::kill` accepts scalar integers only.
+				None => unsafe { libc::kill(self.pid, signal) == 0 },
+			}
 		}
 
 		pub fn cpu_times(&self) -> Option<CpuTimes> {
@@ -2615,5 +2656,44 @@ mod tests {
 			host.pids.len(),
 			host.pgids.len()
 		);
+	}
+
+	/// On Linux kernels without `pidfd_open` (e.g. RHEL 8's 4.18), `ProcInfo::signal`
+	/// must still deliver signals using start-time pinning plus `kill(2)` rather than
+	/// returning `false` on `ENOSYS`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn signal_falls_back_to_kill_when_pidfd_open_is_enosys() {
+		use std::process::{Child, Command, Stdio};
+
+		struct ReapOnDrop(Child);
+		impl Drop for ReapOnDrop {
+			fn drop(&mut self) {
+				let _ = self.0.kill();
+				let _ = self.0.wait();
+			}
+		}
+
+		let mut child = ReapOnDrop(
+			Command::new(std::env::current_exe().expect("test binary"))
+				.args([SLEEPER_TEST, "--exact", "--ignored"])
+				.env(SLEEPER, "1")
+				.stdin(Stdio::null())
+				.stdout(Stdio::null())
+				.stderr(Stdio::null())
+				.spawn()
+				.expect("spawn sleeper"),
+		);
+		let pid = i32::try_from(child.0.id()).expect("pid fits in i32");
+		let proc = ProcInfo::all()
+			.into_iter()
+			.find(|entry| entry.pid() == pid)
+			.expect("child process in snapshot");
+		super::sys::FORCE_PIDFD_ENOSYS.set(true);
+		let signaled = proc.signal(libc::SIGKILL, None);
+		super::sys::FORCE_PIDFD_ENOSYS.set(false);
+		assert!(signaled, "signal must succeed via kill(2) fallback on ENOSYS");
+		let status = child.0.wait().expect("reap signaled child");
+		assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGKILL));
 	}
 }

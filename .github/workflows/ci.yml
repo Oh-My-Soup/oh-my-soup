@@ -446,6 +446,12 @@ jobs:
               if command -v bun >/dev/null 2>&1; then loader=bun; fi
               "$loader" "$RUNNER_TEMP/smoke-addons.js" \
                 "$PWD/ci-natives/natives-linux-x64/pi_natives.linux-x64.node"
+         - name: Setup Bun for ELF verification
+           uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version: 1.4.5
+         - name: Verify Linux native addon ELF portability
+           run: bun scripts/check-linux-elf.ts --mode=addon "$PWD/ci-natives/natives-linux-x64/pi_natives.linux-x64.node"
          # Only main saves: an entry saved on any other ref is readable by
          # that ref alone yet counts against the shared 10 GB repo quota,
          # whose LRU eviction has already cost the darwin release archives.
@@ -559,6 +565,14 @@ jobs:
                 diff <(echo "$expected") <(echo "$actual") || true
                 exit 1
               fi
+         - name: Setup Bun for Linux addon ELF verification
+           if: startsWith(matrix.target, 'natives-linux-')
+           uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version: 1.4.5
+         - name: Verify Linux native addon ELF portability
+           if: startsWith(matrix.target, 'natives-linux-')
+           run: bun scripts/check-linux-elf.ts --mode=addon ci-natives/${{ matrix.target }}/*.node
          - name: Verify Apple Foundation Models bridge
            if: matrix.target == 'natives-darwin-arm64'
            run: |
@@ -651,7 +665,7 @@ jobs:
               OMS_TEST_CONCURRENCY: "4"
            run: |
               bun run ci:test:ts:workspace
-              bun test scripts/bazel-crate-features.test.ts
+              bun test scripts/bazel-crate-features.test.ts scripts/check-linux-elf.test.ts
 
    test_coding_agent_singleton:
       name: Test coding-agent singleton/global-state (TS)
@@ -752,11 +766,6 @@ jobs:
          - uses: ./.github/actions/native-artifacts
            with:
               targets: linux-x64
-         # Host builds require AOT.
-         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-           with:
-              bun-version: canary
-              no-cache: true
          - name: Install method smoke tests
            env:
               OMS_INSTALL_TEST_SKIP_NATIVE_BUILD: "1"
@@ -832,8 +841,8 @@ jobs:
          fail-fast: false
          matrix:
             include:
-               - { os: ubuntu-22.04, target_id: linux-x64, triple: x86_64-unknown-linux-gnu, image: "ubuntu:22.04", filename: agy-transport }
-               - { os: ubuntu-24.04-arm, target_id: linux-arm64, triple: aarch64-unknown-linux-gnu, image: "ubuntu:22.04", filename: agy-transport }
+               - { os: ubuntu-22.04, target_id: linux-x64, triple: x86_64-unknown-linux-gnu, image: "almalinux:8", filename: agy-transport }
+               - { os: ubuntu-24.04-arm, target_id: linux-arm64, triple: aarch64-unknown-linux-gnu, image: "almalinux:8", filename: agy-transport }
                - { os: ubuntu-22.04, target_id: linux-musl-x64, triple: x86_64-unknown-linux-musl, image: "alpine:3.22", filename: agy-transport }
                - { os: ubuntu-24.04-arm, target_id: linux-musl-arm64, triple: aarch64-unknown-linux-musl, image: "alpine:3.22", filename: agy-transport }
                - { os: macos-15-intel, target_id: darwin-x64, triple: x86_64-apple-darwin, filename: agy-transport }
@@ -854,8 +863,9 @@ jobs:
               RUST_TARGET: ${{ matrix.triple }}
            run: |
               set -euo pipefail
-              # Both GNU architectures use Jammy so the ARM runner's newer
-              # glibc does not silently raise the helper's runtime requirement.
+              # Both GNU architectures build in AlmaLinux 8 (glibc 2.28 / RHEL 8
+              # floor) so neither Ubuntu 22.04 (2.35) nor 24.04-arm (2.39)
+              # raises the helper's runtime glibc requirement above RHEL 8.
               docker run --rm -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
                 -e RUST_TARGET "$BUILD_IMAGE" sh -ec '
                   case "$RUST_TARGET" in
@@ -868,9 +878,10 @@ jobs:
                       export LIBCLANG_PATH=/usr/lib/llvm20/lib
                       ;;
                     *-gnu)
-                      apt-get update
-                      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                        build-essential ca-certificates clang cmake curl git libclang-dev llvm-dev ninja-build perl pkg-config
+                      dnf install -y --enablerepo=powertools \
+                        binutils ca-certificates clang clang-devel cmake gcc gcc-c++ git llvm-devel make ninja-build perl pkgconf-pkg-config
+                      export CC=clang
+                      export CXX=clang++
                       export LIBCLANG_PATH="$(llvm-config --libdir)"
                       ;;
                   esac
@@ -942,6 +953,14 @@ jobs:
                 codesign --force --sign - "ci-agy-transport/${{ matrix.filename }}"
               fi
               printf '%s\n' "${{ matrix.triple }}" > ci-agy-transport/target-triple
+         - name: Setup Bun for Linux transport ELF verification
+           if: runner.os == 'Linux'
+           uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version: 1.4.5
+         - name: Verify Linux transport ELF portability
+           if: runner.os == 'Linux'
+           run: bun scripts/check-linux-elf.ts --mode=transport "ci-agy-transport/${{ matrix.filename }}"
          - name: Upload target transport artifact
            uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
            with:
@@ -949,10 +968,11 @@ jobs:
               path: ci-agy-transport/
               if-no-files-found: error
 
-   # Bun cross-compiles every release binary on Linux. The native_addons jobs
-   # supply addons and release_agy_transport supplies target-checked helpers.
-   # macOS binaries are signed/notarized here via rcodesign. release_smoke
-   # runs each binary and helper on its own platform before publication.
+   # Bun builds standalone executables (non-AOT) for every release target on
+   # Linux. native_addons supplies addons and release_agy_transport supplies
+   # RHEL 8-compatible helpers. macOS binaries are signed/notarized here via
+   # rcodesign. release_smoke runs each binary and helper on its own platform
+   # (plus RHEL 8/9 containers for Linux GNU) before publication.
    release_binary:
       name: "Release binary: ${{ matrix.target_id }}"
       if: ${{ needs.release_metadata.outputs.is-release == 'true' && !cancelled() &&
@@ -1034,9 +1054,9 @@ jobs:
            uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
            with:
               path: ~/.bun/install/cache
-              key: bun-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
+              key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/bun.lock') }}
               restore-keys: |
-                 bun-${{ runner.os }}-
+                 bun-${{ runner.os }}-${{ runner.arch }}-
          - run: bun install --frozen-lockfile
          - name: Install prebuilt native addon(s)
            uses: ./.github/actions/native-artifacts
@@ -1086,6 +1106,9 @@ jobs:
               APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
               APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
            run: bash scripts/ci-macos-sign.sh "${{ matrix.binary_path }}"
+         - name: Verify Linux release binary ELF portability
+           if: matrix.platform == 'linux'
+           run: bun scripts/check-linux-elf.ts --mode=binary "${{ matrix.binary_path }}"
          - name: Upload release binary artifact
            uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
            with:
@@ -1100,7 +1123,7 @@ jobs:
            uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
            with:
               path: ~/.bun/install/cache
-              key: bun-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
+              key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/bun.lock') }}
 
    # Every release binary is cross-built on Linux (release_binary); this runs
    # each one on its own platform before anything publishes: download the
@@ -1141,6 +1164,7 @@ jobs:
            if: runner.os != 'Windows' && !matrix.alpine
            env:
               BINARY: binaries/${{ matrix.binary }}
+              OMS_SMOKE_REQUIRE_AGY_TRANSPORT: "1"
            run: |
               set -euo pipefail
               chmod +x "$BINARY"
@@ -1148,6 +1172,21 @@ jobs:
               runtime_dir="$(mktemp -d)"
               HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" "$BINARY" --version
               HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" "$BINARY" --smoke-test
+         - name: Smoke release binary (RHEL 8 / 9 containers)
+           if: runner.os == 'Linux' && !matrix.alpine
+           env:
+              BINARY: binaries/${{ matrix.binary }}
+           run: |
+              set -euo pipefail
+              chmod +x "$BINARY"
+              for image in almalinux:8 almalinux:9; do
+                echo "=== Smoking $BINARY in $image ==="
+                docker run --rm -v "$(realpath "$BINARY"):/usr/local/bin/oms:ro" "$image" sh -ec '
+                  runtime_dir="$(mktemp -d)"
+                  HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" OMS_SMOKE_REQUIRE_AGY_TRANSPORT=1 oms --version
+                  HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" OMS_SMOKE_REQUIRE_AGY_TRANSPORT=1 oms --smoke-test
+                '
+              done
          - name: Smoke release binary (Alpine)
            if: matrix.alpine
            env:
@@ -1159,8 +1198,8 @@ jobs:
               docker run --rm -v "$(realpath "$BINARY"):/usr/local/bin/oms:ro" alpine:3.22 sh -ec '
                 apk add --no-cache ca-certificates libstdc++ libgcc >/dev/null
                 runtime_dir="$(mktemp -d)"
-                HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" oms --version
-                HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" oms --smoke-test
+                HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" OMS_SMOKE_REQUIRE_AGY_TRANSPORT=1 oms --version
+                HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" OMS_SMOKE_REQUIRE_AGY_TRANSPORT=1 oms --smoke-test
               '
          - name: Smoke release binary (Windows)
            if: runner.os == 'Windows'
@@ -1236,7 +1275,7 @@ jobs:
               if json.loads(result.stdout) != json.loads(payload):
                   raise RuntimeError(f"transport serializer changed smoke request: {result.stdout!r}")
 
-              child = subprocess.Popen([helper], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+              child = subprocess.Popen([helper], stdin=subprocess.PIPE, stdout=subprocess.PIPE, universal_newlines=True)
               handshake = queue.Queue()
               threading.Thread(target=lambda: handshake.put(child.stdout.readline()), daemon=True).start()
               try:
@@ -1276,6 +1315,17 @@ jobs:
                   '
               elif [ "$RUNNER_OS" = Windows ]; then
                 python "$probe" "$helper"
+              elif [ "$RUNNER_OS" = Linux ]; then
+                python3 "$probe" "$helper"
+                for image in almalinux:8 almalinux:9; do
+                  echo "=== Smoking $helper in $image ==="
+                  docker run --rm \
+                    -v "$(realpath "$helper"):/usr/local/bin/agy-transport:ro" \
+                    -v "$probe:/tmp/agy-transport-smoke.py:ro" "$image" sh -ec '
+                      py="$(command -v python3 || echo /usr/libexec/platform-python)"
+                      "$py" /tmp/agy-transport-smoke.py /usr/local/bin/agy-transport
+                    '
+                done
               else
                 python3 "$probe" "$helper"
               fi

@@ -468,16 +468,14 @@ bun dev       # run the CLI from source
 | `bun dev -- --version` | Non-interactive smoke check |
 | `bun check` | Typecheck (never use `tsc` directly) |
 | `bun run build:native` | Rebuild the Rust/N-API addon after crate changes |
-| `bun --cwd=packages/coding-agent run build` | Build the host executable at `packages/coding-agent/dist/oms` (`oms.exe` on Windows) with Bun's [ahead-of-time compiler](https://bun.com/docs/compiler/aot), production minification and [unused runtime API trimming](https://bun.com/docs/compiler/size) |
+| `bun --cwd=packages/coding-agent run build` | Build the host standalone executable at `packages/coding-agent/dist/oms` (`oms.exe` on Windows); set `OMS_AOT=1` with Bun 1.5.0+ to opt into experimental [ahead-of-time compilation](https://bun.com/docs/compiler/aot) |
 | `bun run test:rs` | Rust tests (`cargo nextest` plus a doctest pass) |
 | `bun run gen:compat` | Recompile the KDL model-policy tree into `rules.json` |
 | `bash crates/edit/fuzz/run.sh smoke 50` | Regenerate fixture-based edit seeds, sample staging success, and run both coverage-guided fuzz targets |
 
-After `bun setup`, the default binary build requires Bun with `--aot` and `--trim` support. Use Bun canary if your version lacks those flags. Windows builds use Visual Studio C++ Build Tools with the Windows SDK, CMake, Ninja, LLVM and (on x64) NASM. No WSL is required. Run `packages/coding-agent/dist/oms --smoke-test` to check the embedded assets and workers.
+After `bun setup`, `bun --cwd=packages/coding-agent run build` produces a standard standalone executable (AOT is disabled by default; set `OMS_AOT=1` on Bun 1.5.0+ to opt in). Windows builds use Visual Studio C++ Build Tools with the Windows SDK, CMake, Ninja, LLVM and (on x64) NASM. No WSL is required. Run `packages/coding-agent/dist/oms --smoke-test` to check the embedded assets and workers.
 
-Bun AOT only builds for the host. Leave `CROSS_TARGET` and `BUN_COMPILE_EXECUTABLE_PATH` unset for AOT. Explicit cross-target builds (including the release matrix) and Nix's custom runtime template still use the deprecated JIT build.
-
-For a hosted build, select **Actions → Build native OMS binary → Run workflow** and choose a native runner. The workflow uses Bun canary, builds the native addon and transport, and uploads the smoke-tested executable as a seven-day artifact (`.exe` on Windows, `.tar.gz` on Linux and macOS). It does not publish a release.
+For a hosted build, select **Actions → Build native OMS binary → Run workflow** and choose a native runner. The workflow builds portable Linux native addons (Bazel, glibc 2.17) and transport helpers (AlmaLinux 8, glibc 2.28), verifies ELF symbol/alignment floors, and uploads the smoke-tested executable as a seven-day artifact (`.exe` on Windows, `.tar.gz` on Linux and macOS). It does not publish a release.
 
 Nix users get the pinned toolchains and native build dependencies with `nix develop`; `bun run gen:nix` regenerates `nix/bun.nix` after dependency changes.
 

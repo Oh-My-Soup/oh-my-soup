@@ -1,10 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
+	type BunCliInvocation,
 	getAgentCacheDir,
 	getManagedBunEnv,
 	isEnoent,
 	ptree,
+	resolveBunCliInvocation,
 	withFileLock,
 	writeRuntimeManifest,
 } from "@oh-my-soup/pi-utils";
@@ -152,12 +154,22 @@ export async function installJsPackages(options: InstallJsPackagesOptions): Prom
 			options.signal?.throwIfAborted();
 			if (mode === "managed") await ensureManagedManifest(environment, options.autoProvision, options.signal);
 			const tracker = trackDownload("npm packages", { detail: packages.join(" ") });
+			const baseEnv = mode === "managed" ? getManagedBunEnv() : Bun.env;
+			let invocation: BunCliInvocation;
+			try {
+				invocation = resolveBunCliInvocation({
+					compiledExecutable: resolveExecutablePath(),
+					env: baseEnv,
+				});
+			} catch (error) {
+				tracker.fail(error);
+				throw error;
+			}
 			const result = await ptree
-				.exec([resolveExecutablePath(), "add", "--cwd", environment.root, "--ignore-scripts", ...packages], {
-					// In a compiled distribution the resolved executable is oms.
-					// BUN_BE_BUN re-enters Bun's real package-manager
-					// CLI instead of recursively dispatching oms's command parser.
-					env: { ...(mode === "managed" ? getManagedBunEnv() : Bun.env), BUN_BE_BUN: "1" },
+				.exec([invocation.executable, "add", "--cwd", environment.root, "--ignore-scripts", ...packages], {
+					// Source runs use bun directly; non-AOT compiled binaries re-enter
+					// with BUN_BE_BUN=1; AOT binaries resolve an external `bun` CLI.
+					env: { ...baseEnv, ...invocation.env },
 					signal: options.signal,
 					allowNonZero: true,
 					stderr: "full",

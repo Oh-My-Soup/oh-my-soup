@@ -23,17 +23,20 @@ mod platform {
 		os::fd::{AsFd, AsRawFd, OwnedFd},
 		path::PathBuf,
 		sync::Arc,
+		time::Duration,
 	};
 
 	use oms_builtins::proc_sys as sys;
 
 	use super::ProcessStatus;
 
-	/// Stable Linux process reference backed by a pidfd.
+	/// Stable Linux process reference backed by a pidfd when the kernel supports
+	/// `pidfd_open` (5.3+), or pinned by `(pid, start_time)` on older kernels
+	/// such as RHEL 8's 4.18.
 	#[derive(Clone)]
 	pub struct Process {
 		pid:        i32,
-		pidfd:      Arc<OwnedFd>,
+		pidfd:      Option<Arc<OwnedFd>>,
 		start_time: u64,
 	}
 
@@ -42,7 +45,13 @@ mod platform {
 			if pid <= 0 {
 				return None;
 			}
-			let pidfd = Arc::new(sys::open_pidfd(pid)?);
+			let pidfd = match open_pidfd(pid) {
+				Ok(fd) => Some(Arc::new(fd)),
+				// Linux kernels before 5.3 (e.g. RHEL 8's 4.18) lack pidfd_open;
+				// fall back to start-time pinning via /proc/<pid>/stat.
+				Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => None,
+				Err(_) => return None,
+			};
 			let start_time = sys::start_time(pid)?;
 			Some(Self { pid, pidfd, start_time })
 		}
@@ -194,7 +203,16 @@ mod platform {
 		}
 
 		pub fn kill(&self, signal: i32) -> bool {
-			sys::pidfd_send_signal(self.pidfd.as_fd(), signal)
+			if let Some(pidfd) = &self.pidfd {
+				sys::pidfd_send_signal(pidfd.as_fd(), signal)
+			} else {
+				if !self.live_identity() {
+					return false;
+				}
+				// SAFETY: `self.pid` was just matched against `self.start_time`
+				// and `libc::kill` accepts scalar integers only.
+				unsafe { libc::kill(self.pid, signal) == 0 }
+			}
 		}
 
 		pub fn group_id(&self) -> Option<i32> {
@@ -203,16 +221,27 @@ mod platform {
 			}
 
 			// SAFETY: `self.pid` names the process currently referenced by
-			// `self.pidfd` unless it exits concurrently. If it exits, `getpgid`
-			// reports failure rather than dereferencing caller-owned memory.
+			// `self.pidfd` (or pinned by `self.start_time`) unless it exits
+			// concurrently. If it exits, `getpgid` reports failure rather than
+			// dereferencing caller-owned memory.
 			let pgid = unsafe { libc::getpgid(self.pid) };
 			if pgid > 0 { Some(pgid) } else { None }
 		}
 
 		pub fn status(&self) -> ProcessStatus {
+			let Some(pidfd) = &self.pidfd else {
+				return match sys::state_and_start_time(self.pid) {
+					Some((state, start_time))
+						if start_time == self.start_time && state != 'Z' && state != 'X' =>
+					{
+						ProcessStatus::Running
+					},
+					_ => ProcessStatus::Exited,
+				};
+			};
 			loop {
 				let mut pollfd =
-					libc::pollfd { fd: self.pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+					libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
 				// SAFETY: `pollfd` points to one initialized `pollfd` element, and
 				// the pidfd remains open for the duration of the call. Timeout
 				// zero makes this a non-blocking readiness probe.
@@ -240,13 +269,21 @@ mod platform {
 			}
 		}
 
-		/// Resolves once the process exits: its pidfd becomes readable then.
+		/// Resolves once the process exits: its pidfd becomes readable then, or
+		/// `/proc/<pid>/stat` stops reporting the pinned process on pre-5.3
+		/// kernels.
 		pub async fn exited(&self) -> std::io::Result<()> {
+			let Some(pidfd) = &self.pidfd else {
+				while self.status() == ProcessStatus::Running {
+					tokio::time::sleep(Duration::from_millis(25)).await;
+				}
+				return Ok(());
+			};
 			// SAFETY: the cloned `OwnedFd` keeps its descriptor open and
 			// unchanged for the `AsyncFd`'s lifetime.
 			let pidfd = unsafe {
 				tokio::io::unix::AsyncFd::register_with_interest(
-					self.pidfd.try_clone()?,
+					pidfd.try_clone()?,
 					tokio::io::Interest::READABLE,
 				)
 			}?;
@@ -285,6 +322,10 @@ mod platform {
 
 	#[cfg(test)]
 	thread_local! {
+		/// Forces [`open_pidfd`] to fail with `ENOSYS` on this thread, matching
+		/// Linux kernels before 5.3 (e.g. RHEL 8's 4.18).
+		pub static FORCE_PIDFD_ENOSYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
 		/// Listing the threads of the paired pid on this thread fails with
 		/// the paired `errno` while the process is still there, as gVisor
 		/// answers `ENOENT` once the process's leader thread has exited,
@@ -297,6 +338,14 @@ mod platform {
 		/// thread list and the read.
 		pub static FAIL_CHILDREN_READS: std::cell::RefCell<Vec<(i32, i32)>> =
 			const { std::cell::RefCell::new(Vec::new()) };
+	}
+
+	fn open_pidfd(pid: i32) -> io::Result<OwnedFd> {
+		#[cfg(test)]
+		if FORCE_PIDFD_ENOSYS.get() {
+			return Err(io::Error::from_raw_os_error(libc::ENOSYS));
+		}
+		sys::open_pidfd_result(pid)
 	}
 
 	/// `Err` with the `errno` a test hook pairs with `id` in `fails`.
@@ -1735,11 +1784,53 @@ mod tests {
 				.stdout(std::process::Stdio::null())
 				.spawn()
 				.unwrap();
-			// SAFETY: gettid takes no arguments.
-			let tid = unsafe { libc::gettid() };
+			// SAFETY: SYS_gettid takes no arguments and works on glibc 2.17+
+			// (including RHEL 8).
+			let tid = unsafe { libc::syscall(libc::SYS_gettid) };
 			println!("FORKED {tid} {}", sleep.id());
 			let _ = sleep.wait();
 		});
 		std::thread::sleep(Duration::from_secs(60));
+	}
+
+	/// On Linux kernels predating `pidfd_open` (e.g. RHEL 8's 4.18), `Process`
+	/// must still pin processes, walk their children, report liveness, wait for
+	/// exit, and kill the tree using start-time pinning plus `kill(2)`.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn pidfd_enosys_falls_back_to_procfs_pinning() {
+		let (mut root, sleep_pid) = sh_with_a_sleep();
+		let root_pid = i32::try_from(root.id()).unwrap();
+		platform::FORCE_PIDFD_ENOSYS.set(true);
+		let pinned = Process::from_pid(root_pid);
+		let sleep = Process::from_pid(sleep_pid);
+		let children = pinned.as_ref().map_or_default(Process::children);
+		let killed = pinned
+			.as_ref()
+			.map_or(0, |proc| proc.kill_tree(Some(KILL_SIGNAL)));
+		platform::FORCE_PIDFD_ENOSYS.set(false);
+
+		let pinned = pinned.expect("pin root without pidfd_open");
+		let sleep = sleep.expect("pin child without pidfd_open");
+		assert!(
+			children.iter().any(|child| child.pid() == sleep_pid),
+			"children walk should discover sleep child without pidfd"
+		);
+		if killed != 2 {
+			let _ = sleep.signal(KILL_SIGNAL);
+		}
+		assert_eq!(killed, 2, "root and its sleep child should both be killed");
+		let status = root.wait().unwrap();
+		assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(KILL_SIGNAL));
+		tokio::time::timeout(Duration::from_secs(5), pinned.inner.exited())
+			.await
+			.expect("exited() should resolve once root is gone")
+			.expect("exited() polling fallback should succeed");
+		assert_eq!(pinned.status(), ProcessStatus::Exited);
+		tokio::time::timeout(Duration::from_secs(5), sleep.inner.exited())
+			.await
+			.expect("exited() should resolve once sleep is gone")
+			.expect("exited() polling fallback should succeed");
+		assert_eq!(sleep.status(), ProcessStatus::Exited);
 	}
 }

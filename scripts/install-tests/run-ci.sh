@@ -92,6 +92,9 @@ bun --cwd=packages/coding-agent run build
 BINARY_DIR="$WORK_DIR/binary-bin"
 mkdir -p "$BINARY_DIR"
 cp packages/coding-agent/dist/oms "$BINARY_DIR/oms"
+if [ "$(uname -s)" = "Linux" ]; then
+   bun "$ROOT_DIR/scripts/check-linux-elf.ts" --mode=binary "$BINARY_DIR/oms"
+fi
 smoke_cli "$BINARY_DIR/oms"
 
 section "Source install smoke"

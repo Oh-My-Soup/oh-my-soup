@@ -35,7 +35,10 @@ use anyhow::Context;
 use anyhow::Result;
 use tree_sitter::{Language, Parser, Tree};
 #[cfg(feature = "wasm")]
-use tree_sitter::{WasmStore, wasmtime::Engine};
+use tree_sitter::{
+	WasmStore,
+	wasmtime::{Config, Engine},
+};
 
 /// Where a language's grammar comes from.
 #[derive(Clone, Copy, Debug)]
@@ -103,7 +106,47 @@ impl fmt::Display for GrammarError {
 impl Error for GrammarError {}
 
 #[cfg(feature = "wasm")]
-static ENGINE: LazyLock<Engine> = LazyLock::new(Engine::default);
+const fn pulley_target() -> &'static str {
+	#[cfg(target_pointer_width = "64")]
+	{
+		if cfg!(target_endian = "big") {
+			"pulley64be"
+		} else {
+			"pulley64"
+		}
+	}
+	#[cfg(target_pointer_width = "32")]
+	{
+		if cfg!(target_endian = "big") {
+			"pulley32be"
+		} else {
+			"pulley32"
+		}
+	}
+}
+
+#[cfg(feature = "wasm")]
+fn pulley_engine() -> Option<Engine> {
+	let mut config = Config::new();
+	config.target(pulley_target()).ok()?;
+	Engine::new(&config).ok()
+}
+
+#[cfg(feature = "wasm")]
+fn init_engine() -> Engine {
+	let default_engine = Engine::default();
+	if WasmStore::new(&default_engine).is_ok() {
+		return default_engine;
+	}
+	// Executable JIT mappings can be refused by the kernel or host policy
+	// (Linux PR_SET_MDWE under Bun AOT executables, RHEL SELinux deny_execmem,
+	// or PaX MPROTECT). Fall back to Wasmtime's Pulley bytecode interpreter,
+	// which executes WebAssembly grammars without PROT_EXEC mappings.
+	pulley_engine().unwrap_or(default_engine)
+}
+
+#[cfg(feature = "wasm")]
+static ENGINE: LazyLock<Engine> = LazyLock::new(init_engine);
 static GRAMMAR_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 /// Serializes module loads: compiling one takes tens of milliseconds, which
 /// every thread needing the grammar would otherwise repeat.
@@ -269,4 +312,19 @@ fn parse_wasm(language: &Language, source: &str, old_tree: Option<&Tree>) -> Res
 		*slot = Some(wasm);
 		Ok(tree?)
 	})
+}
+
+#[cfg(all(test, feature = "wasm"))]
+mod tests {
+	use super::*;
+
+	/// Verifies the non-JIT Pulley fallback engine initializes a usable
+	/// tree-sitter [`WasmStore`] without requesting executable JIT memory
+	/// (required under Bun AOT `PR_SET_MDWE` and RHEL `SELinux` `deny_execmem`).
+	#[test]
+	fn pulley_engine_creates_wasm_store() {
+		let engine = pulley_engine().expect("wasmtime pulley target must be enabled");
+		let _store =
+			WasmStore::new(&engine).expect("pulley engine must initialize tree-sitter WasmStore");
+	}
 }

@@ -484,6 +484,9 @@ ast-grep-core = { version = "0.41", default-features = false, features = [
    "tree-sitter",
 ] }
 tree-sitter = "0.26"
+# Enables Wasmtime's Pulley bytecode interpreter fallback for tree-sitter WASM
+# grammars under execmem-restricted hosts (Bun AOT PR_SET_MDWE, RHEL SELinux).
+wasmtime = { version = "36", default-features = false, features = ["pulley"] }
 tree-sitter-bash = "0.25"
 tree-sitter-c = "0.24"
 tree-sitter-c-sharp = "0.23.5"

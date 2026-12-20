@@ -15,7 +15,7 @@ default = ["wasm"]
 # Grammars outside the linked set load as WebAssembly (src/language/grammar.rs).
 # Pulls wasmtime + cranelift (and cmake at build time); off, such grammars report
 # `GrammarError::Invalid` and the 17 linked grammars work unchanged.
-wasm = ["tree-sitter/wasm"]
+wasm = ["tree-sitter/wasm", "dep:wasmtime"]
 
 [dependencies]
 anyhow.workspace = true
@@ -45,6 +45,7 @@ tree-sitter-rust.workspace = true
 tree-sitter-toml-ng.workspace = true
 tree-sitter-typescript.workspace = true
 tree-sitter-yaml.workspace = true
+wasmtime = { workspace = true, optional = true }
 xutf.workspace = true
 xxhash-rust.workspace = true
 

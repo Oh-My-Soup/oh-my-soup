@@ -6193,6 +6193,7 @@ dependencies = [
  "tree-sitter-verilog",
  "tree-sitter-xml",
  "tree-sitter-yaml",
+ "wasmtime",
  "xutf",
  "xxhash-rust",
 ]

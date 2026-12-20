@@ -1,4 +1,4 @@
-import { getManagedBunEnv } from "@oh-my-soup/pi-utils";
+import { getManagedBunEnv, resolveBunCliInvocation } from "@oh-my-soup/pi-utils";
 import { resolveExecutablePath } from "../../subprocess/worker-client";
 
 /** Exit code and captured output of one Bun package-manager invocation. */
@@ -11,16 +11,19 @@ export interface BunCliResult {
 /**
  * Runs Bun's CLI (`bun <args>`) in `cwd` for plugin install/update/uninstall.
  *
- * Re-enters the running executable with `BUN_BE_BUN=1` instead of resolving
- * `bun` from `$PATH`: source and bundle installs already run under Bun, and the
- * standalone `oms` binary embeds Bun, so plugin installs never require a
- * separately installed Bun (#15480). Same mechanism as
- * `eval/js/package-installer.ts` and `@oh-my-soup/pi-utils` runtime installs.
+ * Uses `resolveBunCliInvocation`: source/bundle installs run under `bun`,
+ * non-AOT compiled binaries re-enter with `BUN_BE_BUN=1` (#15480), and native
+ * Bun AOT binaries (which omit the Bun CLI frontend) resolve an external `bun`.
  */
 export async function runBunCli(args: readonly string[], cwd: string): Promise<BunCliResult> {
-	const proc = Bun.spawn([resolveExecutablePath(), ...args], {
+	const managedEnv = getManagedBunEnv();
+	const invocation = resolveBunCliInvocation({
+		compiledExecutable: resolveExecutablePath(),
+		env: managedEnv,
+	});
+	const proc = Bun.spawn([invocation.executable, ...args], {
 		cwd,
-		env: { ...getManagedBunEnv(), BUN_BE_BUN: "1" },
+		env: { ...managedEnv, ...invocation.env },
 		stdin: "ignore",
 		stdout: "pipe",
 		stderr: "pipe",

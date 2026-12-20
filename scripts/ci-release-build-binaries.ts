@@ -3,6 +3,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { compileCodingAgent } from "../packages/coding-agent/scripts/compile-binary";
+import { policyForMode, verifyLinuxElf } from "./check-linux-elf";
 
 interface BinaryTarget {
 	id: string;
@@ -134,15 +135,20 @@ async function buildBinary(target: BinaryTarget): Promise<void> {
 		return;
 	}
 
+	const outfile = path.join(repoRoot, target.outfile);
 	await compileCodingAgent({
 		repoRoot,
 		entrypoint,
-		outfile: path.join(repoRoot, target.outfile),
+		outfile,
 		native: target,
 		target: target.target,
+		aot: false,
 		minifyIdentifiers: true,
 		skipBuiltinCodesign: shouldAdhocSignDarwinBinary(target),
 	});
+	if (target.platform === "linux") {
+		await verifyLinuxElf(outfile, policyForMode("binary"));
+	}
 	// Bun 1.3.12 emits a truncated Mach-O signature on darwin builds.
 	if (shouldAdhocSignDarwinBinary(target)) {
 		await runCommand(
@@ -153,7 +159,7 @@ async function buildBinary(target: BinaryTarget): Promise<void> {
 				"-",
 				"--entitlements",
 				path.join(repoRoot, "scripts", "macos-entitlements.plist"),
-				path.join(repoRoot, target.outfile),
+				outfile,
 			],
 			repoRoot,
 		);

@@ -36,6 +36,7 @@ import {
 	declareWorkerHostEntry,
 	installWorkerInbox,
 	isWorkerHostSelector,
+	PTREE_SUBREAPER_SELECTOR,
 	SHELL_PROCESS_SELECTOR,
 } from "@oh-my-soup/pi-utils/worker-host";
 import { installSqliteLockShim } from "@oh-my-soup/pi-natives/sqlite-locks";
@@ -243,6 +244,18 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestBlobBroker();
 		await smokeTestTextPredictDaemon();
 		await smokeTestSubagentWorker();
+		// On Linux, prove `ptree` subreaper supervision works without `BUN_BE_BUN=1`
+		// (Bun AOT binaries strip the Bun CLI and dispatch PTREE_SUBREAPER_SELECTOR).
+		if (process.platform === "linux") {
+			const ptree = await import("@oh-my-soup/pi-utils/ptree");
+			const subreaperResult = await ptree.exec(["/bin/sh", "-c", "printf subreaper-ok"], {
+				subreaper: true,
+				timeout: 15_000,
+			});
+			if (subreaperResult.stdout !== "subreaper-ok") {
+				throw new Error(`smoke-test: Linux subreaper returned unexpected output: ${subreaperResult.stdout}`);
+			}
+		}
 		// Compiled binaries must prove that the compressed helper is extracted,
 		// executable, and able to initialize native TLS without contacting Google.
 		// Static imports would initialize the provider before profile bootstrap on
@@ -590,6 +603,12 @@ export async function runCli(argv: string[]): Promise<void> {
 	// prepaint, network setup and the command table.
 	if (isNativeShell(argv[0])) {
 		await runNativeShell(argv);
+	}
+	// Linux child-subreaper supervisor for `ptree.spawn(..., { subreaper: true })`
+	// in compiled binaries: dispatch before profile bootstrap or native addon load.
+	if (argv[0] === PTREE_SUBREAPER_SELECTOR) {
+		const { runLinuxSubreaper } = await import("@oh-my-soup/pi-utils/linux-subreaper");
+		await runLinuxSubreaper();
 	}
 	// A shell process (a named service, a pty command): the argv after the
 	// selector is its own, its command's flags included, so it dispatches

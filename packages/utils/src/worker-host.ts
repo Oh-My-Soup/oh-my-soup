@@ -10,6 +10,12 @@ export const WORKER_HOST_SELECTOR_PREFIX = "__oms_worker_";
  */
 export const SHELL_PROCESS_SELECTOR = "__oms_worker_shell_process";
 
+/**
+ * Selector of the Linux child-subreaper supervisor used by `ptree.spawn(..., { subreaper: true })`
+ * in compiled binaries, avoiding `BUN_BE_BUN=1 -e` (unsupported in Bun AOT executables).
+ */
+export const PTREE_SUBREAPER_SELECTOR = "__oms_worker_ptree_subreaper";
+
 /** Whether an argv value selects a worker hosted by the shared CLI entrypoint. */
 export function isWorkerHostSelector(value: string | undefined): value is string {
 	return value?.startsWith(WORKER_HOST_SELECTOR_PREFIX) ?? false;

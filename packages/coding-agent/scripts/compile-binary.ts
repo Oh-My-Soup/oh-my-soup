@@ -3,6 +3,7 @@ import * as path from "node:path";
 // absent on cross-compiling release runners.
 import { APP_NAME, USER_AGENT, VERSION } from "@oh-my-soup/pi-utils/dirs";
 import { $ } from "bun";
+import { detectHostMusl } from "../../../scripts/host-detect";
 import { embeddedAgyTransportFiles } from "../../ai/scripts/embed-agy-transport";
 import { embeddedAddonFiles, type NativeEmbedTarget } from "../../natives/scripts/embed-native";
 import { author } from "../package.json" with { type: "json" };
@@ -30,10 +31,63 @@ export interface CodingAgentCompileOptions {
 	readonly target?: Bun.Build.CompileTarget;
 	/** Optional unmodified Bun executable used as the standalone runtime template. */
 	readonly executablePath?: string;
+	/** Explicit AOT override; defaults to false (AOT is opt-in). */
+	readonly aot?: boolean;
 	/** Match release builds that minify identifiers while retaining names. */
 	readonly minifyIdentifiers?: boolean;
 	/** Disable Bun's built-in Darwin signing before the caller re-signs. */
 	readonly skipBuiltinCodesign?: boolean;
+}
+
+/** Host identity used to decide whether a Bun compile target can build natively with AOT. */
+export interface CompileHostInfo {
+	readonly platform: string;
+	readonly arch: string;
+	readonly musl: boolean;
+}
+
+/**
+ * Whether `target` matches the running host's OS, architecture, and Linux libc
+ * so Bun AOT (`--aot --trim`) can compile it natively without cross-compilation.
+ */
+export function isNativeCompileTarget(
+	target: Bun.Build.CompileTarget | undefined,
+	host: CompileHostInfo = { platform: process.platform, arch: process.arch, musl: detectHostMusl() },
+): boolean {
+	if (!target) return true;
+	if (host.platform === "linux") {
+		if (host.arch === "x64") {
+			return host.musl
+				? target === "bun-linux-x64-musl" ||
+						target === "bun-linux-x64-baseline-musl" ||
+						target === "bun-linux-x64-modern-musl"
+				: target === "bun-linux-x64" || target === "bun-linux-x64-baseline" || target === "bun-linux-x64-modern";
+		}
+		if (host.arch === "arm64") {
+			return host.musl ? target === "bun-linux-arm64-musl" : target === "bun-linux-arm64";
+		}
+		return false;
+	}
+	if (host.platform === "darwin") {
+		if (host.arch === "arm64") return target === "bun-darwin-arm64";
+		if (host.arch === "x64") return target === "bun-darwin-x64";
+		return false;
+	}
+	if (host.platform === "win32") {
+		if (host.arch === "arm64") return target === "bun-windows-arm64";
+		if (host.arch === "x64") return target === "bun-windows-x64";
+		return false;
+	}
+	return false;
+}
+
+/**
+ * Resolve whether AOT compilation should be enabled. Disabled by default so
+ * local and release builds ship the standard standalone executable unless the
+ * caller explicitly opts in with `aot: true`.
+ */
+export function resolveAotEnabled(options: Pick<CodingAgentCompileOptions, "aot">): boolean {
+	return options.aot === true;
 }
 
 /** oms's Windows executable identity, stamped over Bun's. */
@@ -54,16 +108,25 @@ const OMS_WINDOWS_BRANDING: WindowsBranding = {
  * Windows executables get oms's icon and version resources in place of Bun's.
  */
 export async function compileCodingAgent(options: CodingAgentCompileOptions): Promise<void> {
-	// Bun AOT requires the host runtime.
-	const aot = !options.target && !options.executablePath;
+	// Bun AOT is disabled by default (opt-in via `aot: true`). When opted in,
+	// it embeds the running host runtime and cannot cross-compile or use a
+	// custom runtime template.
+	const nativeTarget = isNativeCompileTarget(options.target);
+	const aot = resolveAotEnabled(options);
+	if (aot && options.executablePath) {
+		throw new Error("Bun AOT builds cannot use a custom executablePath template.");
+	}
+	if (aot && !nativeTarget) {
+		throw new Error(
+			`Bun AOT cannot cross-compile ${options.target ?? "unknown target"} from ${process.platform}-${process.arch}.`,
+		);
+	}
 	if (aot) {
 		// Older Bun versions silently ignore unknown Bun.build options.
 		const help = await $`${process.execPath} build --help`.text();
 		if (!help.includes("--aot ") || !help.includes("--trim ")) {
-			throw new Error("Upgrade Bun to a version supporting both --aot and --trim to build OMS.");
+			throw new Error("Upgrade Bun to a version supporting both --aot and --trim to build OMS with AOT.");
 		}
-	} else {
-		console.warn("Explicit Bun targets and runtime templates use the deprecated OMS JIT build.");
 	}
 
 	const previousCodesignSetting = Bun.env.BUN_NO_CODESIGN_MACHO_BINARY;
@@ -85,7 +148,12 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			...(aot ? { conditions: ["production"], deprecatedNamespaceObjectSetters: false } : {}),
 			files: { ...nativeFiles, ...agyFiles, ...relayExtensionFiles },
 			define: {
-				...(aot ? { "process.env.NODE_ENV": JSON.stringify("production") } : {}),
+				...(aot
+					? {
+							"process.env.NODE_ENV": JSON.stringify("production"),
+							"process.env.PI_AOT": JSON.stringify("true"),
+						}
+					: {}),
 				"process.env.PI_COMPILED": JSON.stringify("true"),
 				"process.env.PI_DOCS_EMBED": JSON.stringify((await buildDocsIndexPayload()).payload),
 			},
@@ -119,7 +187,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 				execArgv: [...(aot ? ["--smol"] : []), `--user-agent=${USER_AGENT}`],
 				...(options.executablePath
 					? { executablePath: options.executablePath }
-					: options.target
+					: !aot && options.target
 						? { target: options.target }
 						: {}),
 				outfile: options.outfile,
