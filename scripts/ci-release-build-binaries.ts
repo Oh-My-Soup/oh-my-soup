@@ -143,7 +143,6 @@ async function buildBinary(target: BinaryTarget): Promise<void> {
 		native: target,
 		target: target.target,
 		aot: false,
-		minifyIdentifiers: true,
 		skipBuiltinCodesign: shouldAdhocSignDarwinBinary(target),
 	});
 	if (target.platform === "linux") {

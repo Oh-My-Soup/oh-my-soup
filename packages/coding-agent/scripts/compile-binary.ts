@@ -33,8 +33,6 @@ export interface CodingAgentCompileOptions {
 	readonly executablePath?: string;
 	/** Explicit AOT override; defaults to false (AOT is opt-in). */
 	readonly aot?: boolean;
-	/** Match release builds that minify identifiers while retaining names. */
-	readonly minifyIdentifiers?: boolean;
 	/** Disable Bun's built-in Darwin signing before the caller re-signs. */
 	readonly skipBuiltinCodesign?: boolean;
 }
@@ -166,8 +164,10 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			// each source path so same-named modules in different directories never collide.
 			naming: { chunk: "chunks/[dir]/[name]-[hash].[ext]" },
 			bytecode: false,
+			// Bun 1.4 identifier minification produced platform-specific TUI crashes and ignored input
+			// in cross-target release binaries. AOT requires its full minifier; JIT releases do not.
 			minify: {
-				identifiers: aot || (options.minifyIdentifiers ?? false),
+				identifiers: aot,
 				syntax: aot,
 				whitespace: aot,
 				keepNames: true,

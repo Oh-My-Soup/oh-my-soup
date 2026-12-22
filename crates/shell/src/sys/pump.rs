@@ -607,7 +607,18 @@ mod tests {
 		);
 		drop(child_out);
 		let mut cx = Context::from_waker(Waker::noop());
-		pumps.poll(&mut cx, &tracker);
+		// Another test in this process may have forked between creating
+		// `child_out` and dropping it, keeping the O_CLOEXEC write end open
+		// until exec closes it and delaying EOF briefly.
+		let eof_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+		while tracker.lock().draining() > 3 {
+			assert!(
+				std::time::Instant::now() < eof_deadline,
+				"end of file never drained the first half"
+			);
+			pumps.poll(&mut cx, &tracker);
+			std::thread::yield_now();
+		}
 		pumps.poll(&mut cx, &tracker);
 		assert_eq!(tracker.lock().draining(), 3, "end of file drained one half, once");
 		drop(pumps);

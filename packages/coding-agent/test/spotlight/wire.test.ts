@@ -547,18 +547,18 @@ describe("spotlight access verdicts in agent.db", () => {
 				questions: { q: "probe" },
 			}),
 		).rejects.toMatchObject({ status: 403, code: "waitlisted" });
+		expect(deny).toHaveBeenCalledTimes(1);
 		expect([...rows.keys()].join(" ")).not.toContain(apiKey);
 
-		const unsent = vi.fn(deny);
 		await expect(
-			client(url, apiKey, storage, unsent as unknown as typeof fetch).rank({
+			client(url, apiKey, storage, deny as unknown as typeof fetch).rank({
 				state: {},
 				source: "test",
 				items: ["line"],
 				questions: { q: "probe" },
 			}),
 		).rejects.toMatchObject({ status: 403, code: "waitlisted" });
-		expect(unsent).not.toHaveBeenCalled();
+		expect(deny).toHaveBeenCalledTimes(1);
 		expect(spotlightAccess(url, apiKey, storage)).toBe("denied");
 	});
 });

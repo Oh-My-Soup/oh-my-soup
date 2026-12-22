@@ -32,6 +32,7 @@ on:
          # release retagged onto such a commit never triggered its run.
          - "bun.lock"
          - "bunfig.toml"
+         - ".bun-version"
          - "package.json"
          - "patches/**"
          - ".github/**"
@@ -63,6 +64,7 @@ on:
          - "types/**"
          - "bun.lock"
          - "bunfig.toml"
+         - ".bun-version"
          - "package.json"
          - "patches/**"
          - ".github/**"
@@ -245,7 +247,7 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.5
+              bun-version-file: .bun-version
          - name: Check crate_universe entry
            run: bun scripts/gen-bazel-lock.ts --check
          - name: Refresh MODULE.bazel.lock
@@ -449,7 +451,7 @@ jobs:
          - name: Setup Bun for ELF verification
            uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.5
+              bun-version-file: .bun-version
          - name: Verify Linux native addon ELF portability
            run: bun scripts/check-linux-elf.ts --mode=addon "$PWD/ci-natives/natives-linux-x64/pi_natives.linux-x64.node"
          # Only main saves: an entry saved on any other ref is readable by
@@ -569,7 +571,7 @@ jobs:
            if: startsWith(matrix.target, 'natives-linux-')
            uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.5
+              bun-version-file: .bun-version
          - name: Verify Linux native addon ELF portability
            if: startsWith(matrix.target, 'natives-linux-')
            run: bun scripts/check-linux-elf.ts --mode=addon ci-natives/${{ matrix.target }}/*.node
@@ -790,7 +792,7 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: latest
+              bun-version-file: .bun-version
          - run: bun install --frozen-lockfile
          # Consume this run's artifacts, never the previous release's addon.
          - uses: ./.github/actions/native-artifacts
@@ -957,7 +959,7 @@ jobs:
            if: runner.os == 'Linux'
            uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.5
+              bun-version-file: .bun-version
          - name: Verify Linux transport ELF portability
            if: runner.os == 'Linux'
            run: bun scripts/check-linux-elf.ts --mode=transport "ci-agy-transport/${{ matrix.filename }}"
@@ -1048,7 +1050,7 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.5
+              bun-version-file: .bun-version
          - name: Restore bun store
            id: bun-cache
            uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -1126,13 +1128,12 @@ jobs:
               key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/bun.lock') }}
 
    # Every release binary is cross-built on Linux (release_binary); this runs
-   # each one on its own platform before anything publishes: download the
-   # artifact, then `--version` and `--smoke-test` in a throwaway home. macOS
-   # legs first run Apple's own signature check, and launch under the final
-   # signature (hardened runtime and entitlements included when signed).
-   # Also exercise the exact helper artifact embedded by release_binary:
-   # protobuf serialization, native TLS initialization, authenticated loopback
-   # bridge validation, and shutdown on stdin EOF (no external provider needed).
+   # each one on its own platform before anything publishes. It checks the
+   # version and native surface (plus RHEL 8/9 containers for Linux GNU), then
+   # drives the exact artifact through a PTY: resume a transcript, render it,
+   # submit `/exit`, and stop cleanly. macOS launches under the final signature.
+   # The embedded transport artifact also gets protobuf, native TLS,
+   # authenticated-loopback, and EOF-shutdown probes.
    release_smoke:
       name: "Smoke release binary: ${{ matrix.target_id }}"
       if: ${{ needs.release_metadata.outputs.is-release == 'true' && !cancelled() &&
@@ -1146,19 +1147,46 @@ jobs:
                - { os: ubuntu-24.04-arm, target_id: linux-arm64, binary: oms-linux-arm64 }
                # musl binaries need the musl loader, which glibc runners lack:
                # they run in an Alpine container of the runner's arch.
-               - { os: ubuntu-22.04, target_id: linux-musl-x64, binary: oms-linux-musl-x64, alpine: true }
-               - { os: ubuntu-24.04-arm, target_id: linux-musl-arm64, binary: oms-linux-musl-arm64, alpine: true }
+               - {
+                    os: ubuntu-22.04,
+                    target_id: linux-musl-x64,
+                    binary: oms-linux-musl-x64,
+                    native_targets: linux-x64,
+                    alpine: true,
+                 }
+               - {
+                    os: ubuntu-24.04-arm,
+                    target_id: linux-musl-arm64,
+                    binary: oms-linux-musl-arm64,
+                    native_targets: linux-arm64,
+                    alpine: true,
+                 }
                - { os: macos-15-intel, target_id: darwin-x64, binary: oms-darwin-x64 }
                - { os: macos-15, target_id: darwin-arm64, binary: oms-darwin-arm64 }
                - { os: windows-2025, target_id: win32-x64, binary: oms-windows-x64.exe }
+               - {
+                    os: windows-2025,
+                    target_id: win32-x64-modern,
+                    artifact_id: win32-x64,
+                    transport_id: win32-x64,
+                    binary: oms-windows-x64-modern.exe,
+                    native_targets: win32-x64,
+                 }
                - { os: windows-11-arm, target_id: win32-arm64, binary: oms-windows-arm64.exe }
       runs-on: ${{ matrix.os }}
       permissions:
          contents: read
       steps:
+         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version-file: .bun-version
+         - uses: ./.github/actions/native-artifacts
+           with:
+              targets: ${{ matrix.native_targets || matrix.target_id }}
          - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
            with:
-              name: oms-binary-${{ matrix.target_id }}
+              name: oms-binary-${{ matrix.artifact_id || matrix.target_id }}
               path: binaries
          - name: Smoke release binary
            if: runner.os != 'Windows' && !matrix.alpine
@@ -1242,10 +1270,19 @@ jobs:
                 Write-Output "::warning::--smoke-test left no native addon under $runtimeDir to check"
               }
               foreach ($addon in $addons) { Assert-StencilSigned $addon.FullName }
+         - name: Smoke interactive release artifact
+           shell: bash
+           env:
+              BINARY: binaries/${{ matrix.binary }}
+              ALPINE: ${{ matrix.alpine == true }}
+           run: |
+              args=("$BINARY")
+              if [ "$ALPINE" = true ]; then args+=(--alpine); fi
+              bun scripts/ci-release-interactive-smoke.ts "${args[@]}"
          - name: Download target transport helper
            uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
            with:
-              name: agy-transport-${{ matrix.target_id }}
+              name: agy-transport-${{ matrix.transport_id || matrix.target_id }}
               path: transport
          - name: Smoke transport helper on target platform
            shell: bash
@@ -1347,7 +1384,7 @@ jobs:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.5
+              bun-version-file: .bun-version
          - name: Generate release notes from CHANGELOGs
            env:
               # `gh release list` (used to find the latest published GitHub
@@ -1456,7 +1493,7 @@ jobs:
            if: env.HAS_TAP_KEY == 'true'
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
            with:
-              bun-version: 1.4.5
+              bun-version-file: .bun-version
            if: env.HAS_TAP_KEY == 'true'
          - name: Check out the Homebrew tap
            if: env.HAS_TAP_KEY == 'true'

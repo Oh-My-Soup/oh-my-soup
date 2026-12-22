@@ -23,14 +23,18 @@ const antigravityModel: Model<"google-gemini-cli"> = buildModel({
 // This file exercises endpoint failover; pinning the client version keeps the
 // manifest lookup off the injected fetch, which only models CCA endpoints.
 const savedAntigravityVersion = process.env.PI_AI_ANTIGRAVITY_VERSION;
+const savedFirstEventTimeout = process.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS;
 beforeEach(() => {
 	process.env.PI_AI_ANTIGRAVITY_VERSION = "2.19.1";
+	delete process.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS;
 });
 
 afterEach(() => {
 	vi.useRealTimers();
 	if (savedAntigravityVersion === undefined) delete process.env.PI_AI_ANTIGRAVITY_VERSION;
 	else process.env.PI_AI_ANTIGRAVITY_VERSION = savedAntigravityVersion;
+	if (savedFirstEventTimeout === undefined) delete process.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS;
+	else process.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS = savedFirstEventTimeout;
 });
 
 function endpointFromInput(input: Parameters<FetchImpl>[0]): string {
@@ -67,16 +71,21 @@ test("Antigravity Flash fails over when headers arrive without a first SSE event
 
 		return responseWithUrl(
 			new Response(
-				new ReadableStream({
-					pull() {
-						dailyBodyReadStarted.resolve();
-						return dailyBodyStall.promise;
+				new ReadableStream(
+					{
+						pull() {
+							dailyBodyReadStarted.resolve();
+							return dailyBodyStall.promise;
+						},
+						cancel() {
+							dailyBodyStall.resolve();
+							dailyBodyCancelled = true;
+						},
 					},
-					cancel() {
-						dailyBodyStall.resolve();
-						dailyBodyCancelled = true;
-					},
-				}),
+					// Zero highWaterMark keeps `pull()` off stream construction so `dailyBodyReadStarted`
+					// resolves only once `iterateWithIdleTimeout` begins reading the body.
+					{ highWaterMark: 0 },
+				),
 				{ status: 200, headers: { "content-type": "text/event-stream" } },
 			),
 			endpoint,
