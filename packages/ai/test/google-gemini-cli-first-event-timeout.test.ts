@@ -86,6 +86,7 @@ test("Antigravity Flash fails over when headers arrive without a first SSE event
 	const stream = streamGoogleGeminiCli(antigravityModel, context, {
 		apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 		antigravityEndpointMode: "auto",
+		streamFirstEventTimeoutMs: FLASH_FIRST_EVENT_TIMEOUT_MS,
 		fetch: fetchMock,
 	});
 	const resultPromise = stream.result();

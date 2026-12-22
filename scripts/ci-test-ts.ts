@@ -66,20 +66,14 @@ const validModes: Record<Mode, true> = {
 	"coding-agent-heavy": true,
 };
 
-// `chunkSize` caps how many files of a bucket share one `bun test` child process.
-// A fresh process per chunk resets Bun's heap and reaps any dangling spawned
-// children between groups, keeping peak RSS under the CI runner's OOM ceiling (a
-// single 170–370-file invocation gets SIGKILLed at 137). A bucket always gets
-// `ceil(files / chunkSize)` chunks. Which files share a chunk comes from the
-// timing history (see TimingHistory): files are dealt heaviest-first onto the
-// lightest chunk with room, so slow suites spread out instead of clustering in
-// one alphabetical run (ten `cli-*` files once made a 67s chunk beside a 5s
-// median), and chunks are numbered heaviest-first. With no history for any of a
-// bucket's files the plan falls back to consecutive alphabetical runs. The
-// singleton/global-state bucket chunks like the rest: its suites mutate
-// process-wide state (Settings, env, fake timers), so files within a process
-// run one at a time (`parallel: 1`), while separate chunk processes cannot
-// share that state. As one 166-file process it outgrew the 600 s chunk watchdog.
+// `chunkSize` caps how many files one bucket command covers. `--isolate`
+// resets each file's test environment, but Bun plugins, mocked modules and a
+// few provider/test registries remain process-wide. Files listed in
+// `processIsolatedTestFiles` therefore get a one-file command and a fresh
+// process. Other files stay serial inside a chunk (`parallel: 1`), while
+// separate chunk processes bound heap growth and reap dangling children.
+// Timing history deals the heaviest files onto the lightest chunk with room,
+// then starts heavier chunks first.
 //
 // The UI/TUI bucket uses a smaller chunk (5) than the others: its suites build up
 // native ghostty-vt cells, and bun 1.3.14's GC aborts (SIGTRAP/SIGABRT, exit
@@ -124,6 +118,23 @@ const projectToolTestCommand: TestCommand = {
 // Packages the CI buckets deliberately skip but a local full run should still
 // cover. roboms-web lives under python/roboms and is outside every CI TS bucket.
 const localOnlyWorkspacePackages = ["python/roboms/web"];
+
+// These suites install or mutate state Bun cannot reset between files, even
+// with `bun test --isolate`: process-wide plugins/module mocks, fake-timer
+// transports, or module-level account/model caches.
+const processIsolatedTestFiles = new Set([
+	"packages/ai/test/auth-gateway-rerank.test.ts",
+	"packages/ai/test/auth-gateway-transcriptions.test.ts",
+	"packages/ai/test/google-function-calling-matching.test.ts",
+	"packages/ai/test/google-gemini-cli-first-event-timeout.test.ts",
+	"packages/coding-agent/test/cache-warmer.test.ts",
+	"packages/coding-agent/test/extensibility/legacy-pi-ai-type-remap.test.ts",
+	"packages/coding-agent/test/spotlight/wire.test.ts",
+]);
+
+function requiresProcessIsolation(cwd: string, testFile: string): boolean {
+	return processIsolatedTestFiles.has(path.posix.join(cwd, testFile));
+}
 
 const codingAgentNativePathPatterns = [
 	/(^|\/)[^/]*(bash|native|browser|cmux|mnemopi|hindsight|memory)[^/]*\.test\.ts$/i,
@@ -348,21 +359,34 @@ async function getCodingAgentTestPartition(): Promise<CodingAgentTestPartition> 
 	return codingAgentTestPartitionPromise;
 }
 
-// Fixed-size consecutive chunks of `testFiles` appended to `base`'s argv; used
-// for suites that are chunked only to bound each process's heap.
+// Fixed-size consecutive chunks of `testFiles` appended to `base`'s argv.
+// A process-isolated file flushes the current chunk and occupies one command.
 function testFileCommands(base: TestCommand, testFiles: string[], chunkSize: number): TestCommand[] {
-	const chunkCount = Math.ceil(testFiles.length / chunkSize);
-	const commands: TestCommand[] = [];
-	for (let i = 0; i < testFiles.length; i += chunkSize) {
-		const chunk = testFiles.slice(i, i + chunkSize);
-		const chunkLabel = chunkCount > 1 ? ` chunk ${commands.length + 1}/${chunkCount}` : "";
-		commands.push({
-			...base,
-			label: `${base.label} (${testFiles.length} files${chunkLabel}; ${chunk.length} files)`,
-			command: [...base.command, ...chunk],
-		});
+	const chunks: string[][] = [];
+	let chunk: string[] = [];
+	const flush = () => {
+		if (chunk.length === 0) return;
+		chunks.push(chunk);
+		chunk = [];
+	};
+	for (const testFile of testFiles) {
+		if (requiresProcessIsolation(base.cwd, testFile)) {
+			flush();
+			chunks.push([testFile]);
+			continue;
+		}
+		chunk.push(testFile);
+		if (chunk.length === chunkSize) flush();
 	}
-	return commands;
+	flush();
+	return chunks.map((files, index) => {
+		const chunkLabel = chunks.length > 1 ? ` chunk ${index + 1}/${chunks.length}` : "";
+		return {
+			...base,
+			label: `${base.label} (${testFiles.length} files${chunkLabel}; ${files.length} files)`,
+			command: [...base.command, ...files],
+		};
+	});
 }
 
 // Keep the finite numeric entries of an untrusted JSON object.
@@ -569,13 +593,17 @@ async function codingAgentTestCommands(bucket: CodingAgentBucket): Promise<TestC
 	const plan = codingAgentBucketPlans[bucket];
 	const chunkSize = plan.chunkSize ?? testFiles.length;
 	const weights = bucketFileWeights(testFiles, await getTimingHistory());
-	const chunks = weights ? balancedChunks(testFiles, chunkSize, weights) : consecutiveChunks(testFiles, chunkSize);
+	const isolated = testFiles.filter(file => requiresProcessIsolation(codingAgentCwd, file));
+	const grouped = testFiles.filter(file => !requiresProcessIsolation(codingAgentCwd, file));
+	const chunks = weights ? balancedChunks(grouped, chunkSize, weights) : consecutiveChunks(grouped, chunkSize);
+	for (const file of isolated) chunks.push({ files: [file], seconds: weights?.get(file) });
+	if (weights) chunks.sort((a, b) => (b.seconds ?? 0) - (a.seconds ?? 0));
 	return chunks.map((chunk, index) => {
 		const chunkLabel = chunks.length > 1 ? ` chunk ${index + 1}/${chunks.length}` : "";
 		return {
 			label: `packages/coding-agent (${plan.label}; ${testFiles.length} files; parallel=${plan.parallel}${chunkLabel}; ${chunk.files.length} files)`,
 			cwd: codingAgentCwd,
-			command: ["bun", "test", ...onlyFailuresArgs, ...chunk.files],
+			command: ["bun", "test", "--isolate", ...onlyFailuresArgs, ...chunk.files],
 			parallel: plan.parallel,
 			estimatedSeconds: chunk.seconds === undefined ? undefined : roundSeconds(chunk.seconds),
 		};
