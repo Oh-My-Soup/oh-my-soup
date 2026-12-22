@@ -138,7 +138,6 @@ const env = cleanEnvironment({
 	XDG_DATA_HOME: dataHome,
 	XDG_CONFIG_HOME: configHome,
 	XDG_CACHE_HOME: cacheHome,
-	OMS_SERVICE_CHILD: "1",
 	TERM: "xterm-256color",
 });
 
@@ -186,5 +185,8 @@ try {
 	throw error;
 } finally {
 	if (pty.pid() !== null) pty.kill();
-	await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+	// The Windows service daemon keeps the launch directory open until runner teardown.
+	if (process.platform !== "win32") {
+		await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+	}
 }
