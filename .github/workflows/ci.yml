@@ -324,7 +324,7 @@ jobs:
    # Job name says "bazel" for continuity with required checks.
    native_addons:
       name: Build native addons (bazel)
-      runs-on: ${{ github.event_name != 'pull_request' && vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
+      runs-on: ${{ github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
       # actions: write lets main prune superseded addon cache entries.
       permissions:
          contents: read
@@ -524,7 +524,7 @@ jobs:
       name: Build native addon (bazel, ${{ matrix.target }})
       needs: release_metadata
       if: github.event_name != 'pull_request'
-      runs-on: ${{ github.event_name != 'pull_request' && vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
+      runs-on: ${{ github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && vars.OMS_CI_RUNNER || 'ubuntu-22.04' }}
       strategy:
          fail-fast: false
          matrix:
