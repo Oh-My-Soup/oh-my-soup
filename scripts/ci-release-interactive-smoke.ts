@@ -184,5 +184,6 @@ try {
 	if (outcome) await outcome;
 	throw error;
 } finally {
-	await fs.rm(root, { recursive: true, force: true });
+	pty.kill();
+	await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 }

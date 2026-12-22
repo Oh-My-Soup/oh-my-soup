@@ -1386,7 +1386,7 @@ jobs:
          matrix:
             include:
                - { os: ubuntu-24.04-arm, target_id: linux-arm64, artifact_id: linux-arm64, native_target: linux-arm64, binary: oms-linux-arm64 }
-               - { os: ubuntu-24.04-arm, target_id: linux-musl-arm64, artifact_id: linux-musl-arm64, native_target: linux-musl-arm64, binary: oms-linux-musl-arm64, alpine: true }
+               - { os: ubuntu-24.04-arm, target_id: linux-musl-arm64, artifact_id: linux-musl-arm64, native_target: linux-arm64, binary: oms-linux-musl-arm64, alpine: true }
                - { os: windows-2025, target_id: win32-x64, artifact_id: win32-x64, native_target: win32-x64, binary: oms-windows-x64.exe }
                - { os: windows-2025, target_id: win32-x64-modern, artifact_id: win32-x64, native_target: win32-x64, binary: oms-windows-x64-modern.exe }
                - { os: windows-11-arm, target_id: win32-arm64, artifact_id: win32-arm64, native_target: win32-arm64, binary: oms-windows-arm64.exe }
