@@ -837,7 +837,7 @@ jobs:
    # Each artifact carries its Rust triple; the bundler rejects a mismatch.
    release_agy_transport:
       name: "Release transport: ${{ matrix.target_id }}"
-      if: needs.release_metadata.outputs.is-release == 'true'
+      if: needs.release_metadata.outputs.is-release == 'true' || github.event_name == 'workflow_dispatch'
       needs: [release_metadata]
       strategy:
          fail-fast: false
@@ -977,8 +977,8 @@ jobs:
    # (plus RHEL 8/9 containers for Linux GNU) before publication.
    release_binary:
       name: "Release binary: ${{ matrix.target_id }}"
-      if: ${{ needs.release_metadata.outputs.is-release == 'true' && !cancelled() &&
-         needs.native_addons.result == 'success' &&
+      if: ${{ (needs.release_metadata.outputs.is-release == 'true' || github.event_name == 'workflow_dispatch') &&
+         !cancelled() && needs.native_addons.result == 'success' &&
          needs.native_addons_cross.result == 'success' &&
          needs.release_agy_transport.result == 'success' }}
       needs: [release_metadata, native_addons, native_addons_cross, release_agy_transport]
@@ -1136,8 +1136,8 @@ jobs:
    # authenticated-loopback, and EOF-shutdown probes.
    release_smoke:
       name: "Smoke release binary: ${{ matrix.target_id }}"
-      if: ${{ needs.release_metadata.outputs.is-release == 'true' && !cancelled() &&
-         needs.release_binary.result == 'success' }}
+      if: ${{ (needs.release_metadata.outputs.is-release == 'true' || github.event_name == 'workflow_dispatch') &&
+         !cancelled() && needs.release_binary.result == 'success' }}
       needs: [release_metadata, release_binary]
       strategy:
          fail-fast: false
@@ -1176,6 +1176,7 @@ jobs:
       runs-on: ${{ matrix.os }}
       permissions:
          contents: read
+         actions: read
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -1188,6 +1189,12 @@ jobs:
            with:
               name: oms-binary-${{ matrix.artifact_id || matrix.target_id }}
               path: binaries
+         - name: Download v19.8.0 baseline artifact
+           if: github.event_name == 'workflow_dispatch'
+           env:
+              GH_TOKEN: ${{ github.token }}
+              ARTIFACT_ID: ${{ matrix.artifact_id || matrix.target_id }}
+           run: gh run download 50360504850 --repo "$GITHUB_REPOSITORY" --name "oms-binary-$ARTIFACT_ID" --dir baseline
          - name: Smoke release binary
            if: runner.os != 'Windows' && !matrix.alpine
            env:
@@ -1284,6 +1291,41 @@ jobs:
                 for image in almalinux:8 almalinux:9; do
                   bun scripts/ci-release-interactive-smoke.ts "$BINARY" --container "$image"
                 done
+              fi
+         - name: Compare v19.8.0 interactive behavior
+           if: github.event_name == 'workflow_dispatch'
+           shell: bash
+           env:
+              BASELINE: baseline/${{ matrix.binary }}
+              ALPINE: ${{ matrix.alpine == true }}
+           run: |
+              set -euo pipefail
+              if [ "$RUNNER_OS" != Windows ]; then chmod +x "$BASELINE"; fi
+              run_baseline() {
+                local environment=$1
+                shift
+                set +e
+                bun scripts/ci-release-interactive-smoke.ts "$BASELINE" "$@"
+                local status=$?
+                set -e
+                local result=PASS
+                if [ "$status" -ne 0 ]; then result=FAIL; fi
+                echo "baseline-result target=${{ matrix.target_id }} environment=$environment result=$result status=$status"
+                printf '| `%s` | `%s` | %s |\n' "${{ matrix.target_id }}" "$environment" "$result" >> "$GITHUB_STEP_SUMMARY"
+              }
+              {
+                echo "### v19.8.0 interactive baseline"
+                echo "| Target | Environment | Result |"
+                echo "|---|---|---|"
+              } >> "$GITHUB_STEP_SUMMARY"
+              if [ "$ALPINE" = true ]; then
+                run_baseline alpine-3.22 --alpine
+              else
+                run_baseline host
+                if [ "$RUNNER_OS" = Linux ]; then
+                  run_baseline almalinux-8 --container almalinux:8
+                  run_baseline almalinux-9 --container almalinux:9
+                fi
               fi
          - name: Download target transport helper
            uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
