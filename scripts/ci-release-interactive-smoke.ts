@@ -25,7 +25,7 @@ interface RunOutcome {
 }
 
 function usage(): never {
-	throw new Error("Usage: bun scripts/ci-release-interactive-smoke.ts <binary> [--alpine]");
+	throw new Error("Usage: bun scripts/ci-release-interactive-smoke.ts <binary> [--alpine | --container <image>]");
 }
 
 function cleanEnvironment(overrides: Record<string, string>): Record<string, string> {
@@ -62,10 +62,12 @@ async function waitForTranscript(outcome: Promise<RunOutcome>, output: () => str
 }
 
 const [binaryArg, ...flags] = process.argv.slice(2);
-if (!binaryArg || flags.some(flag => flag !== "--alpine") || flags.filter(flag => flag === "--alpine").length > 1) {
-	usage();
-}
-const alpine = flags.includes("--alpine");
+let containerImage: string | undefined;
+if (flags.length === 1 && flags[0] === "--alpine") containerImage = "alpine:3.22";
+else if (flags.length === 2 && flags[0] === "--container" && flags[1]) containerImage = flags[1];
+else if (flags.length !== 0) usage();
+if (!binaryArg) usage();
+const alpine = containerImage?.startsWith("alpine:") ?? false;
 const binary = path.resolve(binaryArg);
 await fs.access(binary);
 
@@ -84,7 +86,7 @@ await Promise.all([
 ]);
 
 const sessionPath = path.join(root, "release-smoke.jsonl");
-const sessionCwd = alpine ? "/work" : root;
+const sessionCwd = containerImage ? "/work" : root;
 const timestamp = "2026-01-01T00:00:00.000Z";
 await fs.writeFile(
 	sessionPath,
@@ -111,8 +113,9 @@ await fs.writeFile(
 	].join("\n"),
 );
 
-const application = alpine ? "docker" : binary;
-const args = alpine
+const application = containerImage ? "docker" : binary;
+const containerSetup = alpine ? "apk add --no-cache ca-certificates libstdc++ libgcc >/dev/null; " : "";
+const args = containerImage
 	? [
 			"run",
 			"--rm",
@@ -122,10 +125,10 @@ const args = alpine
 			`${binary}:/usr/local/bin/oms:ro`,
 			"-v",
 			`${root}:/work`,
-			"alpine:3.22",
+			containerImage,
 			"sh",
 			"-ec",
-			"apk add --no-cache ca-certificates libstdc++ libgcc >/dev/null; mkdir -p /tmp/home /tmp/xdg; exec env HOME=/tmp/home XDG_DATA_HOME=/tmp/xdg TERM=xterm-256color oms --resume /work/release-smoke.jsonl",
+			`${containerSetup}mkdir -p /tmp/home /tmp/xdg /tmp/config /tmp/cache; exec env HOME=/tmp/home XDG_DATA_HOME=/tmp/xdg XDG_CONFIG_HOME=/tmp/config XDG_CACHE_HOME=/tmp/cache TERM=xterm-256color oms --resume /work/release-smoke.jsonl`,
 		]
 	: ["--resume", sessionPath];
 const env = cleanEnvironment({
