@@ -755,7 +755,7 @@ async function runInteractiveMode(
 		);
 		startupLease?.adopt();
 	} catch (error) {
-		startupLease?.dispose();
+		await startupLease?.dispose();
 		throw error;
 	}
 
@@ -1940,7 +1940,7 @@ export async function runRootCommand(
 			exitWithoutTerminal();
 		}
 		setInteractiveHost(isInteractive);
-		if (!isInteractive) stopPendingStartupComposer();
+		if (!isInteractive) await stopPendingStartupComposer();
 		let settingsInstance: Settings;
 		let authStorage: AuthStorage;
 		try {
@@ -2856,7 +2856,7 @@ export async function runRootCommand(
 					initialAudios,
 				);
 			} finally {
-				startupLease?.dispose();
+				await startupLease?.dispose();
 			}
 		} else {
 			stopStartupWatchdog();
@@ -2883,7 +2883,7 @@ export async function runRootCommand(
 			await postmortem.quit(exitCode);
 		}
 	} catch (error) {
-		stopPendingStartupComposer();
+		await stopPendingStartupComposer();
 		stopStartupWatchdog();
 		throw error;
 	}

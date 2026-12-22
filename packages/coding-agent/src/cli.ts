@@ -127,6 +127,20 @@ function getWorkerParentPort(): MessagePort | null {
 async function beginPrepaint(argv: readonly string[]): Promise<boolean> {
 	const { mode, safe, overlays } = scanPrepaintArgv(argv);
 	if (mode === "off" || (mode === "on" && !safe)) return false;
+	// A zero-argument TTY launch routes to the persistent OMS service when one is
+	// listening; skip starting a local prepaint frame that would immediately probe
+	// and tear down the terminal before the service relay attaches.
+	if (argv.length === 0) {
+		try {
+			const [{ probeEndpoint }, { servicePaths }] = await Promise.all([
+				import("./service/endpoint"),
+				import("./service/paths"),
+			]);
+			if ((await probeEndpoint(servicePaths().endpoint)) === "listening") return false;
+		} catch {
+			// Let attachServiceTerminal surface endpoint errors on its normal path.
+		}
+	}
 	// Intentional exception to the static-import convention: this latency boundary
 	// keeps the TUI graph out of worker, subcommand, help, and version launches.
 	// Loading it statically would erase the measured cold-start improvement.
@@ -747,7 +761,7 @@ export async function runCli(argv: string[]): Promise<void> {
 	// A failed install is reported once the launch has a warning sink (`main.ts`,
 	// `ensureSqliteLockShim`); this module stays free of pi-utils' env snapshot.
 	if (isProcessEntry && !helpOrVersion) installSqliteLockShim();
-	let stopStartupComposer: (() => void) | undefined;
+	let stopStartupComposer: (() => Promise<void>) | undefined;
 	if (
 		!process.env.PI_TIMING &&
 		process.stdin.isTTY === true &&
@@ -780,7 +794,7 @@ export async function runCli(argv: string[]): Promise<void> {
 		runningCommand = resolved.argv[0];
 		await run({ bin: APP_NAME, version: VERSION, argv: resolved.argv, commands, metadataHelp: showHelp });
 	} finally {
-		stopStartupComposer?.();
+		await stopStartupComposer?.();
 	}
 }
 

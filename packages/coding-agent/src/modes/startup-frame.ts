@@ -52,10 +52,10 @@ export class ComposerLease {
 	}
 
 	/** Stop an unadopted frame when startup exits before InteractiveMode. */
-	dispose(): void {
-		if (this.#adopted) return;
+	dispose(): Promise<void> {
+		if (this.#adopted) return Promise.resolve();
 		this.#releaseKeys();
-		void this.frame.shell.stop();
+		return this.frame.shell.stop();
 	}
 }
 
@@ -67,12 +67,12 @@ export function takeStartupComposerLease(): ComposerLease | undefined {
 }
 
 /** Stop and forget a prepaint frame that never reached InteractiveMode. */
-export function stopPendingStartupComposer(): void {
+export function stopPendingStartupComposer(): Promise<void> {
 	const current = pending;
-	if (!current) return;
+	if (!current) return Promise.resolve();
 	pending = undefined;
 	current.releaseKeys();
-	void current.frame.shell.stop();
+	return current.frame.shell.stop();
 }
 
 /** Apply the resolved settings to the pending frame and cache them for the next first frame. */

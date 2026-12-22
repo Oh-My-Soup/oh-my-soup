@@ -63,15 +63,23 @@ type RelayEnd = "service" | "detach" | "terminal";
  * throws so the caller never silently starts a second, local session.
  */
 export async function tryAttachService(cwd: string, sessionPath?: string): Promise<boolean> {
-	const socket = await connectService();
+	let socket: net.Socket | undefined;
+	try {
+		socket = await connectService();
+	} catch (error) {
+		await stopPendingStartupComposer();
+		throw error;
+	}
 	if (!socket) return false;
 	try {
 		// A plain interactive launch is exactly the argv cli.ts speculatively
-		// prepaints, and that composer owns stdin/raw mode until stopped. The
-		// service now owns this launch: release it before reporting any error or
-		// taking the terminal. Without a service (ENOENT above) it stays live for
-		// the local InteractiveMode.
-		stopPendingStartupComposer();
+		// prepaints, and that composer owns stdin, raw mode, and the fd-1/fd-2
+		// terminal output guard until its async hand-back completes. Wait for the
+		// full stop before reporting any error or taking the terminal: otherwise
+		// the prepaint teardown pauses stdin, disables raw mode, and leaves
+		// stdout redirected into the log file after the service relay attaches.
+		// Without a service (ENOENT above) it stays live for local InteractiveMode.
+		await stopPendingStartupComposer();
 		const token = await readServiceToken();
 		if (socket.destroyed) throw new Error("OMS service closed the connection before accepting the terminal");
 		await relay(socket, token, cwd, sessionPath);
