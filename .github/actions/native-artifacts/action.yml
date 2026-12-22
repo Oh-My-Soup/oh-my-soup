@@ -36,8 +36,10 @@ runs:
                *) artifacts+=("natives-$t") ;;
              esac
            done
-           # PR runs publish only the linux-x64 artifact.
-           if [ "${#artifacts[@]}" -gt 0 ] && [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+           # Ordinary PRs publish only linux-x64. The release A/B validation
+           # branch deliberately builds and consumes the full cross matrix.
+           if [ "${#artifacts[@]}" -gt 0 ] && [ "$GITHUB_EVENT_NAME" = pull_request ] &&
+              [ "$GITHUB_HEAD_REF" != fix/release-artifact-pty-smoke ]; then
              echo "::error::PR runs only publish natives-linux-x64; targets outside linux-x64 are unavailable: $NATIVE_TARGETS"
              exit 1
            fi
