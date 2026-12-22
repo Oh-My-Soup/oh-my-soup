@@ -138,6 +138,7 @@ const env = cleanEnvironment({
 	XDG_DATA_HOME: dataHome,
 	XDG_CONFIG_HOME: configHome,
 	XDG_CACHE_HOME: cacheHome,
+	OMS_SERVICE_CHILD: "1",
 	TERM: "xterm-256color",
 });
 
@@ -184,6 +185,6 @@ try {
 	if (outcome) await outcome;
 	throw error;
 } finally {
-	pty.kill();
+	if (pty.pid() !== null) pty.kill();
 	await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 }
