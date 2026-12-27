@@ -99,7 +99,7 @@ Most FS/bash tools resolve these; path selectors: `read` docs.{% if "read" in to
 
 {% if xdevTools %}
 # xd:// Tool Devices
-Write JSON args as `content` to xd://<tool> via `{{ toolRefs.write | default("write") }}`. Invalid args return schema in error → fix/retry.
+To call one, use `{{ toolRefs.write | default("write") }}` with path xd://<tool> and the arguments as a JSON object in `content`. If the arguments are invalid, the error includes the schema: correct them and call again.
 {{xdevDocs}}
 {% endif %}
 
