@@ -848,7 +848,9 @@ jobs:
                - { os: ubuntu-22.04, target_id: linux-musl-x64, triple: x86_64-unknown-linux-musl, image: "alpine:3.22", filename: agy-transport }
                - { os: ubuntu-24.04-arm, target_id: linux-musl-arm64, triple: aarch64-unknown-linux-musl, image: "alpine:3.22", filename: agy-transport }
                - { os: macos-15-intel, target_id: darwin-x64, triple: x86_64-apple-darwin, filename: agy-transport }
-               - { os: macos-15, target_id: darwin-arm64, triple: aarch64-apple-darwin, filename: agy-transport }
+               # Blacksmith Apple Silicon: GitHub's macos-15 pool can fail to
+               # assign a runner at all, which cancels the release.
+               - { os: blacksmith-6vcpu-macos-26, target_id: darwin-arm64, triple: aarch64-apple-darwin, filename: agy-transport }
                - { os: windows-2025, target_id: win32-x64, triple: x86_64-pc-windows-msvc, msvc_arch: x64, filename: agy-transport.exe }
                # Windows-host cross-architecture MSVC is supported by btls-sys;
                # keep x64 rustc/libclang together, then smoke on Windows ARM64.
@@ -1162,7 +1164,7 @@ jobs:
                     alpine: true,
                  }
                - { os: macos-15-intel, target_id: darwin-x64, binary: oms-darwin-x64 }
-               - { os: macos-15, target_id: darwin-arm64, binary: oms-darwin-arm64 }
+               - { os: blacksmith-6vcpu-macos-26, target_id: darwin-arm64, binary: oms-darwin-arm64 }
                - { os: windows-2025, target_id: win32-x64, binary: oms-windows-x64.exe }
                - {
                     os: windows-2025,
@@ -1452,7 +1454,7 @@ jobs:
       if: ${{ needs.release_metadata.outputs.is-release == 'true' && !cancelled() &&
          needs.release_github.result == 'success' }}
       needs: [release_metadata, release_github]
-      runs-on: macos-15
+      runs-on: blacksmith-6vcpu-macos-26
       permissions:
          contents: read
       env:
