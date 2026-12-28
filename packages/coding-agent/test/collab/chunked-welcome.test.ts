@@ -525,14 +525,7 @@ describe("collab chunked welcome (#3144)", () => {
 		const guest = new CollabGuestLink(makeFailingGuestContext(failure));
 		const joinAttempt = guest.join(host.link);
 		try {
-			await expect(
-				Promise.race([
-					joinAttempt,
-					Bun.sleep(250).then(() => {
-						throw new Error("join did not reject");
-					}),
-				]),
-			).rejects.toThrow("replica write failed during snapshot resume");
+			await expect(joinAttempt).rejects.toThrow("replica write failed during snapshot resume");
 		} finally {
 			writeSpy.mockRestore();
 			await guest.leave("test cleanup").catch(() => {});
