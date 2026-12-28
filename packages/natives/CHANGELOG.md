@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.9.0] - 2026-12-28
+
 ### Fixed
 
 - Linux builds now run on RHEL 8 and later, on both x64 and ARM64, including kernels without `pidfd_open`.
@@ -2371,19 +2373,4 @@
 - Removed `PhotonImage` class, `ImageFormat` enum, and `SamplingFilter` enum from native exports. General-purpose image decode/resize/encode now uses [`Bun.Image`](https://bun.com/docs/runtime/image), which ships in Bun 1.3.14+ with statically-linked libjpeg-turbo, libspng, and libwebp plus SIMD geometry kernels — same operations, zero native-addon footprint. `encodeSixel` stays (no Bun equivalent for the SIXEL terminal protocol).
 - Removed `webp` Rust workspace dependency along with `PhotonImage`'s WebP encoder.
 
-## [14.9.9] - 2026-05-12
-
-### Breaking Changes
-
-- Removed `projfsOverlayProbe`, `projfsOverlayStart`, and `projfsOverlayStop` overlays APIs and `ProjfsOverlayProbeResult` type from the public natives interface
-
-### Added
-
-- Added unified isolation APIs `isoBackend`, `isoProbe`, `isoResolve`, `isoStart`, `isoStop`, `isoDiff`, and `isoIsUnavailableError` for selecting, probing, resolving, starting, stopping, and diffing isolated filesystems
-- Added `IsoBackendKind`, `IsoChangeKind`, `IsoDiff`, `IsoFileChange`, `IsoProbeResult`, and `IsoResolveResult` type exports to describe isolation backend capabilities and diff outcomes
-
-### Changed
-
-- Changed `native` exports to remove the platform-specific ProjFS-only overlay surface in favor of generic isolation controls
-
-Older entries are archived in [packages/natives/CHANGELOG.md@1270d6e21652](https://github.com/pickpocket/oh-my-soup/blob/1270d6e216522f2b2a5cdd444ad247e65abb3eae/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@05d4f918c508](https://github.com/pickpocket/oh-my-soup/blob/05d4f918c508fb6de5d9dbbb7a2c96b852852e08/packages/natives/CHANGELOG.md).

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.9.0] - 2026-12-28
+
 ### Added
 
 - Turn on `thinkingTitles` to see short live titles of what the model is working on instead of thinking summaries (Claude 4 and later on the Anthropic API; beta, off by default).

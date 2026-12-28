@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.9.0] - 2026-12-28
+
 ### Added
 
 - Added the `thinkingTitles` stream option, which requests short live titles instead of reasoning summaries from Anthropic models that support them. Title blocks carry `titles: true` on `ThinkingContent`.
@@ -2319,10 +2321,4 @@
 
 - Added `retryTransientCompletion` for bounded, replay-safe oneshot LLM retries. It handles resolved `stopReason: "error"` messages and thrown transient failures, honors provider retry hints, preserves final failures unchanged, and never changes side-effecting streaming-turn recovery.
 
-## [17.3.3] - 2026-08-14
-
-### Fixed
-
-- Distinguished Gemini thought-only `STOP` responses from empty transports, avoiding repeated identical reasoning requests and duplicate Antigravity endpoint streams while surfacing the missing final output for session-level recovery.
-
-Older entries are archived in [packages/ai/CHANGELOG.md@1270d6e21652](https://github.com/pickpocket/oh-my-soup/blob/1270d6e216522f2b2a5cdd444ad247e65abb3eae/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@05d4f918c508](https://github.com/pickpocket/oh-my-soup/blob/05d4f918c508fb6de5d9dbbb7a2c96b852852e08/packages/ai/CHANGELOG.md).

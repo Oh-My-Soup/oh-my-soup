@@ -6152,7 +6152,7 @@ dependencies = [
 
 [[package]]
 name = "oms-ast"
-version = "19.8.0"
+version = "19.9.0"
 dependencies = [
  "anyhow",
  "ast-grep-core",
@@ -6200,7 +6200,7 @@ dependencies = [
 
 [[package]]
 name = "oms-builtins"
-version = "19.8.0"
+version = "19.9.0"
 dependencies = [
  "anyhow",
  "ast-grep-config",
@@ -6294,7 +6294,7 @@ dependencies = [
 
 [[package]]
 name = "oms-diff"
-version = "19.8.0"
+version = "19.9.0"
 dependencies = [
  "anyhow",
  "oms-vulkan",
@@ -6303,7 +6303,7 @@ dependencies = [
 
 [[package]]
 name = "oms-edit"
-version = "19.8.0"
+version = "19.9.0"
 dependencies = [
  "async-trait",
  "oms-ast",
@@ -6347,7 +6347,7 @@ dependencies = [
 
 [[package]]
 name = "oms-iso"
-version = "19.8.0"
+version = "19.9.0"
 dependencies = [
  "async-trait",
  "libc",
@@ -6360,7 +6360,7 @@ dependencies = [
 
 [[package]]
 name = "oms-natives"
-version = "19.8.0"
+version = "19.9.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -6457,7 +6457,7 @@ dependencies = [
 
 [[package]]
 name = "oms-predict"
-version = "19.8.0"
+version = "19.9.0"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -6476,7 +6476,7 @@ dependencies = [
 
 [[package]]
 name = "oms-shell"
-version = "19.8.0"
+version = "19.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6514,7 +6514,7 @@ dependencies = [
 
 [[package]]
 name = "oms-vcs"
-version = "19.8.0"
+version = "19.9.0"
 dependencies = [
  "futures",
  "gix",
@@ -6532,7 +6532,7 @@ dependencies = [
 
 [[package]]
 name = "oms-vfs"
-version = "19.8.0"
+version = "19.9.0"
 dependencies = [
  "async-trait",
  "libc",
@@ -6546,7 +6546,7 @@ dependencies = [
 
 [[package]]
 name = "oms-voice"
-version = "19.8.0"
+version = "19.9.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6564,7 +6564,7 @@ dependencies = [
 
 [[package]]
 name = "oms-vulkan"
-version = "19.8.0"
+version = "19.9.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -6572,7 +6572,7 @@ dependencies = [
 
 [[package]]
 name = "oms-web"
-version = "19.8.0"
+version = "19.9.0"
 dependencies = [
  "base64 0.23.1",
  "encoding_rs",
@@ -6590,7 +6590,7 @@ dependencies = [
 
 [[package]]
 name = "oms-xfs"
-version = "19.8.0"
+version = "19.9.0"
 dependencies = [
  "async-trait",
  "flume",
