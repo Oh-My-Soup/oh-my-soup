@@ -847,7 +847,6 @@ jobs:
                - { os: ubuntu-24.04-arm, target_id: linux-arm64, triple: aarch64-unknown-linux-gnu, image: "almalinux:8", filename: agy-transport }
                - { os: ubuntu-22.04, target_id: linux-musl-x64, triple: x86_64-unknown-linux-musl, image: "alpine:3.22", filename: agy-transport }
                - { os: ubuntu-24.04-arm, target_id: linux-musl-arm64, triple: aarch64-unknown-linux-musl, image: "alpine:3.22", filename: agy-transport }
-               - { os: macos-15-intel, target_id: darwin-x64, triple: x86_64-apple-darwin, filename: agy-transport }
                # Blacksmith Apple Silicon: GitHub's macos-15 pool can fail to
                # assign a runner at all, which cancels the release.
                - { os: blacksmith-6vcpu-macos-26, target_id: darwin-arm64, triple: aarch64-apple-darwin, filename: agy-transport }
@@ -990,12 +989,6 @@ jobs:
             include:
                # Addons cross-built by Bazel (clang + ld64.lld against the
                # Command Line Tools SDK) in native_addons_cross.
-               - {
-                    platform: darwin,
-                    target_id: darwin-x64,
-                    binary_path: packages/coding-agent/binaries/oms-darwin-x64,
-                    native_targets: darwin-x64,
-                 }
                - {
                     platform: darwin,
                     target_id: darwin-arm64,
@@ -1163,7 +1156,6 @@ jobs:
                     native_targets: linux-arm64,
                     alpine: true,
                  }
-               - { os: macos-15-intel, target_id: darwin-x64, binary: oms-darwin-x64 }
                - { os: blacksmith-6vcpu-macos-26, target_id: darwin-arm64, binary: oms-darwin-arm64 }
                - { os: windows-2025, target_id: win32-x64, binary: oms-windows-x64.exe }
                - {

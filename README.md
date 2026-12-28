@@ -140,7 +140,7 @@ Flake consumers can use `packages.<system>.oms`, `overlays.default`, `nixosModul
 }
 ```
 
-The installers, Homebrew, and mise download the same self-contained binary from the [GitHub release](https://github.com/Oh-My-Soup/oh-my-soup/releases/latest) for macOS, Linux (glibc and musl), and Windows, x64 and arm64. On Windows x64 the installer tries the AVX2 build first and falls back to the baseline build when the CPU cannot run it. There is no npm package for this fork; `bun install -g` / `npm install -g` are not install paths here.
+The installers, Homebrew, and mise download the same self-contained binary from the [GitHub release](https://github.com/Oh-My-Soup/oh-my-soup/releases/latest) for macOS (Apple Silicon only), Linux (glibc and musl, x64 and arm64), and Windows (x64 and arm64). On Windows x64 the installer tries the AVX2 build first and falls back to the baseline build when the CPU cannot run it. There is no npm package for this fork; `bun install -g` / `npm install -g` are not install paths here.
 
 The installers check SHA-256 before installation. Pin a release with `--ref v<version>` (PowerShell: `-Ref v<version>`).
 
@@ -246,8 +246,8 @@ Reference: [disasm](docs/tools/disasm.md), [Binary Ninja backend](docs/tools/dis
 
 ### Distribution
 
-- **Standalone binaries only.** Releases ship nine executables (`oms-darwin-{arm64,x64}`, `oms-linux-{arm64,x64}`, `oms-linux-musl-{arm64,x64}`, `oms-windows-{arm64,x64}.exe`, plus `oms-windows-x64-modern.exe` built for AVX2) with `SHA256SUMS.txt` and the browser relay extension. Nothing is published to npm; the installers, `oms update`, Homebrew, and mise all resolve GitHub releases. `oms update --canary` tracks prereleases and `update.auto` installs discovered updates in the background on compiled builds.
-- **Install verification in CI.** `verify-install.yml` runs every documented install method against the published release on Linux x64/arm64, Alpine, macOS arm64/Intel, and Windows; the main pipeline runs on hosted runners with Bazel disk caches and updates the `pickpocket/homebrew-tap` formula after the macOS binary is verified.
+- **Standalone binaries only.** Releases ship eight executables (`oms-darwin-arm64`, `oms-linux-{arm64,x64}`, `oms-linux-musl-{arm64,x64}`, `oms-windows-{arm64,x64}.exe`, plus `oms-windows-x64-modern.exe` built for AVX2) with `SHA256SUMS.txt` and the browser relay extension. Nothing is published to npm; the installers, `oms update`, Homebrew, and mise all resolve GitHub releases. `oms update --canary` tracks prereleases and `update.auto` installs discovered updates in the background on compiled builds.
+- **Install verification in CI.** `verify-install.yml` runs every documented install method against the published release on Linux x64/arm64, Alpine, macOS arm64, and Windows; the main pipeline runs on hosted runners with Bazel disk caches and updates the `pickpocket/homebrew-tap` formula after the macOS binary is verified.
 - **Branding.** The `soup` theme, the noodle-bowl pixel logo, and a Discord invite at startup.
 
 ## Features

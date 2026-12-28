@@ -77,11 +77,6 @@ function renderFormula(version: string, sums: Record<string, string>): string {
           using: :nounzip
       sha256 "${sums["oms-darwin-arm64"]}"
     end
-    on_intel do
-      url "https://github.com/${REPO}/releases/download/v#{version}/oms-darwin-x64",
-          using: :nounzip
-      sha256 "${sums["oms-darwin-x64"]}"
-    end
   end
 
   on_linux do
@@ -117,7 +112,7 @@ async function main(): Promise<void> {
 	const version = tag.replace(/^v/, "");
 	const assets = await fetchAssets(tag);
 
-	const targets = ["oms-darwin-arm64", "oms-darwin-x64", "oms-linux-arm64", "oms-linux-x64"];
+	const targets = ["oms-darwin-arm64", "oms-linux-arm64", "oms-linux-x64"];
 	const sums: Record<string, string> = {};
 	for (const name of targets) sums[name] = sha256For(assets, name);
 

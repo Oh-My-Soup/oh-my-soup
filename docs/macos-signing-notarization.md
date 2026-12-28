@@ -31,8 +31,8 @@ script signs with the Developer ID and notarizes; with none, it signs ad hoc
    - packages the binary in a ZIP and submits it with
      `rcodesign notary-submit --wait`, retrying a failed submission up to three
      times. Credential files are removed on exit.
-3. `release_smoke` runs each binary on its own hardware (`macos-15-intel`,
-   `macos-15`) before anything publishes: `codesign --verify --strict`,
+3. `release_smoke` runs the arm64 binary on Apple Silicon
+   (`blacksmith-6vcpu-macos-26`) before anything publishes: `codesign --verify --strict`,
    then `--version` and `--smoke-test` under the final signature, which is the
    hardened-runtime launch check. `release_github` publishes these same
    artifacts after the validation gate and smoke matrix pass.

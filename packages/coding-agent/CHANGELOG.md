@@ -19,6 +19,10 @@
 - Fixed `oms` leaving the terminal without keyboard input or visible output when it attached to a running OMS service at startup.
 - Claude 5.6 turns that fail strict tool-schema enforcement are now retried up to three times instead of ending the turn.
 
+### Removed
+
+- Removed the prebuilt Intel Mac binary (`oms-darwin-x64`). On Intel Macs, stay on 18.20.11 or build from source; Apple Silicon is unaffected.
+
 ## [19.7.1] - 2026-12-18
 
 ### Breaking Changes

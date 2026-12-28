@@ -28,7 +28,7 @@ jobs:
       strategy:
          fail-fast: false
          matrix:
-            os: [ubuntu-22.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+            os: [ubuntu-22.04, ubuntu-24.04-arm, macos-15]
       runs-on: ${{ matrix.os }}
       steps:
          - name: curl install.sh | sh
@@ -119,7 +119,7 @@ jobs:
       strategy:
          fail-fast: false
          matrix:
-            os: [macos-15, macos-15-intel]
+            os: [macos-15]
       runs-on: ${{ matrix.os }}
       steps:
          - name: brew install pickpocket/tap/oms
