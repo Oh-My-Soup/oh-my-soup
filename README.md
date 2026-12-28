@@ -51,7 +51,7 @@
 | Background services | A shared daemon handles prediction and blob serving. | Worker threads inside `oms` handle prediction, blob serving, shared LSP routing and Slang inference. Language servers still run separately. |
 | TypeScript and shaders | The native TypeScript server uses `tsc` from TypeScript 7+. | OMS prefers [`tsrs`](docs/lsp-config.md) for TypeScript and JavaScript and can launch `slangd` for `.slang` files. |
 | Patch placement | Hashline edits reject stale anchors and conflicting ranges. | [`oms-edit`](#edit-engine) also checks ambiguous patch placement and suggests candidate lines instead of guessing. |
-| Standalone builds | Bun bundles precompiled bytecode. | [Native host builds](#development) compile to machine code ahead of time and trim unused runtime APIs. Cross-compiled releases and Nix still use the JIT. |
+| Standalone builds | Bun bundles precompiled bytecode. | [`bun run build:aot`](#development) compiles to machine code ahead of time and trims unused runtime APIs. The default build, releases and Nix use the JIT. |
 | Distribution | Standalone downloads and npm packages. | [GitHub release binaries](#distribution) only, with a separate AVX2 build for Windows x64. No npm release. |
 
 Comparison: [Oh My Pi 19.7.1](https://github.com/can1357/oh-my-pi/tree/745aa29ba5db65fc6d744c539f344581a7f47d78) and [Oh My Soup 19.7.1](packages/coding-agent/CHANGELOG.md#1971---2026-12-17).
@@ -468,12 +468,13 @@ bun dev       # run the CLI from source
 | `bun dev -- --version` | Non-interactive smoke check |
 | `bun check` | Typecheck (never use `tsc` directly) |
 | `bun run build:native` | Rebuild the Rust/N-API addon after crate changes |
-| `bun --cwd=packages/coding-agent run build` | Build the host standalone executable at `packages/coding-agent/dist/oms` (`oms.exe` on Windows); set `OMS_AOT=1` with Bun 1.5.0+ to opt into experimental [ahead-of-time compilation](https://bun.com/docs/compiler/aot) |
+| `bun --cwd=packages/coding-agent run build` | Build the host standalone executable at `packages/coding-agent/dist/oms` (`oms.exe` on Windows) |
+| `bun run build:aot` | Experimental [ahead-of-time build](https://bun.com/docs/compiler/aot) at `packages/coding-agent/dist/oms-aot`; needs Bun 1.5.0+ |
 | `bun run test:rs` | Rust tests (`cargo nextest` plus a doctest pass) |
 | `bun run gen:compat` | Recompile the KDL model-policy tree into `rules.json` |
 | `bash crates/edit/fuzz/run.sh smoke 50` | Regenerate fixture-based edit seeds, sample staging success, and run both coverage-guided fuzz targets |
 
-After `bun setup`, `bun --cwd=packages/coding-agent run build` produces a standard standalone executable (AOT is disabled by default; set `OMS_AOT=1` on Bun 1.5.0+ to opt in). Windows builds use Visual Studio C++ Build Tools with the Windows SDK, CMake, Ninja, LLVM and (on x64) NASM. No WSL is required. Run `packages/coding-agent/dist/oms --smoke-test` to check the embedded assets and workers.
+After `bun setup`, `bun --cwd=packages/coding-agent run build` produces a standalone executable. Windows builds use Visual Studio C++ Build Tools with the Windows SDK, CMake, Ninja, LLVM and (on x64) NASM. No WSL is required. Run `packages/coding-agent/dist/oms --smoke-test` to check the embedded assets and workers.
 
 For a hosted build, select **Actions → Build native OMS binary → Run workflow** and choose a native runner. The workflow builds portable Linux native addons (Bazel, glibc 2.17) and transport helpers (AlmaLinux 8, glibc 2.28), verifies ELF symbol/alignment floors, and uploads the smoke-tested executable as a seven-day artifact (`.exe` on Windows, `.tar.gz` on Linux and macOS). It does not publish a release.
 

@@ -53,11 +53,12 @@ async function runCommand(command: string[]): Promise<void> {
 
 async function main(): Promise<void> {
 	const crossBuild = resolveCrossBuild(Bun.env.CROSS_TARGET);
+	const aot = Bun.argv.includes("--aot");
 	const shouldAdhocSign =
 		process.platform === "darwin" &&
 		(!crossBuild || crossBuild.platform === "darwin") &&
 		Bun.env.BUN_NO_CODESIGN_MACHO_BINARY !== "1";
-	const outName = crossBuild ? `oms-${crossBuild.id}` : "oms";
+	const outName = crossBuild ? `oms-${crossBuild.id}` : aot ? "oms-aot" : "oms";
 	const outputPath = path.join(packageDir, "dist", outName);
 	// Generate inside the try so the finally always restores the empty checked-in
 	// placeholders (stats client archive, docs index) even on failure.
@@ -70,7 +71,7 @@ async function main(): Promise<void> {
 			native: crossBuild ?? { platform: process.platform, arch: process.arch },
 			target: crossBuild?.target,
 			executablePath: Bun.env.BUN_COMPILE_EXECUTABLE_PATH || undefined,
-			aot: Bun.env.OMS_AOT === "1",
+			aot,
 			skipBuiltinCodesign: shouldAdhocSign,
 		});
 

@@ -113,8 +113,6 @@ jobs:
                 echo "OMS_AGY_TRANSPORT_TRIPLE=$triple"
               } >> "$GITHUB_ENV"
          - name: Build standalone binary
-           env:
-              OMS_AOT: "0"
            run: bun --cwd=packages/coding-agent run build
          - name: Verify Linux binary ELF portability
            if: runner.os == 'Linux'

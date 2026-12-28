@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Ahead-of-time builds are now `bun run build:aot` (writes `dist/oms-aot`) instead of `OMS_AOT=1`; `bun run build` always produces the standard `bun build --compile` executable.
+
 ## [19.7.1] - 2026-12-18
 
 ### Breaking Changes
