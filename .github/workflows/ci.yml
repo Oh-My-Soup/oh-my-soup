@@ -1306,8 +1306,9 @@ jobs:
 
               helper = str(pathlib.Path(sys.argv[1]).resolve())
               payload = b'{"model":"release-smoke","project":"release-smoke"}'
+              # AlmaLinux 8 ships Python 3.6, which predates `capture_output`.
               result = subprocess.run(
-                  [helper, "--serialize"], input=payload, capture_output=True, timeout=30, check=True
+                  [helper, "--serialize"], input=payload, stdout=subprocess.PIPE, timeout=30, check=True
               )
               if json.loads(result.stdout) != json.loads(payload):
                   raise RuntimeError(f"transport serializer changed smoke request: {result.stdout!r}")

@@ -61,6 +61,18 @@ async function waitForTranscript(outcome: Promise<RunOutcome>, output: () => str
 	}
 }
 
+async function removeTempRoot(dir: string): Promise<void> {
+	try {
+		await fs.rm(dir, { recursive: true, force: true });
+	} catch (error) {
+		// Windows refuses to delete files a background oms process still has
+		// loaded. That is leftover temp data, not a failed smoke test.
+		const code = (error as NodeJS.ErrnoException).code;
+		if (process.platform !== "win32" || (code !== "EPERM" && code !== "EBUSY")) throw error;
+		console.warn(`release-interactive-smoke: left ${dir} behind (${code})`);
+	}
+}
+
 const [binaryArg, ...flags] = process.argv.slice(2);
 let containerImage: string | undefined;
 if (flags.length === 1 && flags[0] === "--alpine") containerImage = "alpine:3.22";
@@ -71,7 +83,10 @@ const alpine = containerImage?.startsWith("alpine:") ?? false;
 const binary = path.resolve(binaryArg);
 await fs.access(binary);
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), "oms-release-interactive-"));
+// macOS caps Unix socket paths at 104 bytes, and its per-user TMPDIR alone uses
+// about half of that before `home/.oms/agent/service/service.sock` is appended.
+const tempRoot = process.platform === "darwin" ? "/tmp" : os.tmpdir();
+const root = await fs.mkdtemp(path.join(tempRoot, "oms-release-interactive-"));
 const home = path.join(root, "home");
 const localAppData = path.join(root, "local");
 const dataHome = path.join(root, "xdg");
@@ -184,5 +199,5 @@ try {
 	if (outcome) await outcome;
 	throw error;
 } finally {
-	await fs.rm(root, { recursive: true, force: true });
+	await removeTempRoot(root);
 }
