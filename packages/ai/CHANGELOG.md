@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `thinkingTitles` stream option, which requests short live titles instead of reasoning summaries from Anthropic models that support them. Title blocks carry `titles: true` on `ThinkingContent`.
+
+### Fixed
+
+- Claude 5.6 streams no longer count as stalled while the model thinks silently before sending a summary.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Claude Opus 5.6 and Claude Sonnet 5.6.
+
+### Changed
+
+- Claude Opus 5.6 is now the default model for Anthropic, Bifrost, Cursor, Kilo, LiteLLM, OpenCode Zen and Vercel AI Gateway, and Claude Sonnet 5.6 for Command Code.
+
 ## [19.7.1] - 2026-12-18
 
 ### Added

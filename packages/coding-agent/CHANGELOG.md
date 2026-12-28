@@ -2,9 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- Turn on `thinkingTitles` to see short live titles of what the model is working on instead of thinking summaries (Claude 4 and later on the Anthropic API; beta, off by default).
+
 ### Changed
 
 - Ahead-of-time builds are now `bun run build:aot` (writes `dist/oms-aot`) instead of `OMS_AOT=1`; `bun run build` always produces the standard `bun build --compile` executable.
+- With no advisor or `slow` model configured, the advisor now prefers GPT-5.6 Sol or Claude Fable 5.2 over Claude Opus 5.6, so it differs from Anthropic's default main model.
+- Reworded the edit and `xd://` tool instructions so cheaper models follow them more reliably.
+
+### Fixed
+
+- Fixed `oms` leaving the terminal without keyboard input or visible output when it attached to a running OMS service at startup.
+- Claude 5.6 turns that fail strict tool-schema enforcement are now retried up to three times instead of ending the turn.
 
 ## [19.7.1] - 2026-12-18
 

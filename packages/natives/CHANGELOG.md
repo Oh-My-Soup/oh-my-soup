@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux builds now run on RHEL 8 and later, on both x64 and ARM64, including kernels without `pidfd_open`.
+- Syntax grammars now load on hosts that forbid executable memory mappings, such as SELinux with `deny_execmem`.
+
 ## [19.7.1] - 2026-12-17
 
 ### Fixed
